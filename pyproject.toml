@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "TinyRobots"
+version = "0.2.0"
+description = "TinyRobots: QQ Official Bot with human-like multimodal AI chat, long-term memory & affinity, meme duel, image generation/editing, district-level weather reminders, Codex/Antigravity quota reset monitoring, and Web Admin Console."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.27.0,<1.0.0",
+  "pyyaml>=6.0.1,<7.0.0",
+  "cryptography>=42.0.0",
+  "websockets>=12.0",
+  "fastapi>=0.111.0",
+  "uvicorn>=0.30.0",
+  "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+socks = ["socksio>=1.0.0"]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+tinyrobots = "tinyrobots.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tinyrobots = ["web/static/*.html"]
+"tinyrobots.web" = ["static/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

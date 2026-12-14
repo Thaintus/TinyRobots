@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+
+# Local secrets & runtime state
+.env
+docker-compose.override.yml
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db

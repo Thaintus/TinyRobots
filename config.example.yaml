@@ -1,0 +1,271 @@
+# Codex / Antigravity 全局额度重置监控服务配置
+# 支持 ${ENV_VAR} 与 ${ENV_VAR:-default} 环境变量替换（会自动加载同目录 .env 文件）
+
+app:
+  # SQLite 状态库路径（记录已见事件、ETag、动态订阅者、推送日志）
+  db_path: "data/tinyrobots.db"
+  # 日志级别: DEBUG / INFO / WARNING / ERROR
+  log_level: "INFO"
+  # 展示时区（IANA 名称）
+  timezone: "Asia/Shanghai"
+  # 主调度心跳秒数（决定检查各源是否到期轮询的粒度）
+  tick_seconds: 15
+  # 并发抓取上限
+  max_concurrency: 6
+  # 单次 HTTP 请求超时（秒）
+  http_timeout_seconds: 15
+  # 可选代理，例如 http://127.0.0.1:7890；留空时自动读取 HTTP_PROXY / HTTPS_PROXY
+  proxy: "${HTTPS_PROXY:-}"
+
+behavior:
+  # 首次运行某个数据源时，仅记录历史条目作为基线而不推送，防止首次启动刷屏
+  seed_on_first_run: true
+  # 忽略发布时间早于 N 小时的旧条目（避免历史回填误报）
+  max_event_age_hours: 72
+  # 仅推送达到最低置信度的事件: high / medium / low
+  # 专源 (official) 默认为 high；社区源由关键词规则评分 (medium/high)
+  min_confidence: "medium"
+  # 跨源去重：同产品已有权威源 (official) 推送后，N 小时内抑制社区源 (community) 重复转发
+  community_cooldown_hours: 12
+  # 社区源之间同产品去重冷却（小时）；设为 0 表示只按 URL / Tweet ID / 标题去重
+  community_self_cooldown_hours: 3
+  # 可选静默时段（北京时间，如 "01:00-07:00"）；留空表示 24 小时实时推送
+  # 静默时段内的事件会入队，时段结束后自动补发
+  quiet_hours: ""
+  # 推送失败重试次数与最大队列保留小时数
+  max_push_retries: 5
+  retry_window_hours: 24
+
+qq:
+  # 未填 AppID / ClientSecret 时会自动退化为 dry_run（仅打印日志，不调用 QQ 接口）
+  enabled: true
+  dry_run: false
+  app_id: "${QQ_APP_ID:-}"
+  client_secret: "${QQ_CLIENT_SECRET:-}"
+  sandbox: "${QQ_SANDBOX:-false}"
+  # 凭证接口地址（默认官方标准域名；如需兼容旧文档可改为 https://bots.qq.com/app/getAppAccessToken）
+  token_url: "https://api.bot.qq.com/app/getAppAccessToken"
+  # 交互接入模式:
+  # - websocket: 推荐！程序主动连接 QQ 网关，无需公网 IP / 域名 / HTTPS 证书
+  # - webhook:   启动本地 HTTP 回调服务（需配合公网 HTTPS 反代），完整支持 op=13 与 Ed25519 验签
+  # - push_only: 仅做定时轮询与主动推送，不接收 QQ 指令（需手动填写静态 openid）
+  mode: "websocket"
+  # 静态推送目标（可与 /subscribe 动态订阅叠加使用）
+  c2c_openids: "${QQ_C2C_OPENIDS:-}"
+  group_openids: "${QQ_GROUP_OPENIDS:-}"
+  channel_ids: "${QQ_CHANNEL_IDS:-}"
+  # 是否允许用户在 QQ 里通过 /subscribe 自助订阅
+  allow_self_subscribe: true
+  # 订阅与 /check 指令口令；留空表示不校验口令（仅建议在个人私用/沙箱阶段留空）
+  subscribe_token: "${QQ_SUBSCRIBE_TOKEN:-}"
+  # 单聊主动消息 URL 处理策略（QQ 官方纯文本 msg_type=0 对外部 URL 有风控限制）:
+  # - omit: 推荐！不附带裸链接，保留来源名称与原文 ID（如推文 ID），送达最稳
+  # - raw:  附带完整原始链接（适用于 QQ 频道或确认可发送链接的场景）
+  url_mode: "omit"
+  # 当 url_mode=raw 发送被 QQ 拒绝时，是否自动改用无链接文本重发一次
+  fallback_without_url: true
+  # 是否在单聊主动推送失败且允许召回时尝试 is_wakeup=true（仅做显式开关，默认关闭）
+  use_wakeup_on_active_c2c: false
+  # 每个目标每分钟最多发送条数（QQ 官方单用户/单群限制为 20/分钟）
+  max_messages_per_minute: 15
+  # Webhook 监听配置（mode=webhook 时生效）
+  webhook:
+    host: "${WEBHOOK_HOST:-0.0.0.0}"
+    port: "${WEBHOOK_PORT:-8080}"
+    path: "/qq/webhook"
+
+# 内置 Web 管理控制台（用于配置 AI 聊天模型供应商、人设、在线试聊与查看监控概览）
+web:
+  enabled: true
+  host: "0.0.0.0"
+  port: 8080
+  # 管理员登录密码（请在 .env 中配置 ADMIN_PASSWORD；留空时所有管理接口返回 503 锁定）
+  admin_password: "${ADMIN_PASSWORD:-}"
+  session_secret: "${WEB_SESSION_SECRET:-}"
+  # 可选：直接由 uvicorn 提供 HTTPS（例如挂载 Let's Encrypt 证书）
+  ssl_certfile: "${WEB_SSL_CERTFILE:-}"
+  ssl_keyfile: "${WEB_SSL_KEYFILE:-}"
+  session_ttl_hours: 168
+
+# 数据源列表（可自由增删；单源失败不会影响其他源）
+# tier:
+#   - official:  权威专源/官方状态源（默认高置信度，且会触发社区源去重冷却）
+#   - community: 聚合资讯与社区讨论源（经双语规则过滤，补充国内首发与中文解读）
+sources:
+  # ==================== P0: 权威专源（最快、几乎零误报） ====================
+  - name: "antigravity_resets"
+    label: "Antigravity Resets 专源"
+    type: "antigravity_resets"
+    tier: "official"
+    enabled: true
+    interval_seconds: 60
+    url: "https://antigravity-resets.com/api/v1/resets"
+    # 仅信任置信度达标的记录；设为 false 可接收全部条目
+    only_verified: false
+
+  - name: "resetbeacon_codex"
+    label: "Reset Beacon (Codex 专源)"
+    type: "resetbeacon"
+    tier: "official"
+    enabled: true
+    interval_seconds: 60
+    url: "https://resetbeacon.com/api/history"
+    # 是否在事件状态变化（如 scheduled -> completed）时再次推送提醒
+    notify_on_status_change: true
+    # 可选：过滤 eventKind（默认跟踪官方意向/计划/完成；如需政策变动可取消注释 policy_change）
+    include_event_kinds:
+      - "intent"
+      - "scheduled"
+      - "started"
+      - "rolling_out"
+      - "in_progress"
+      - "completed"
+      - "announced"
+      - "credit_granted"
+      # - "policy_change"
+
+  - name: "codexreset_in"
+    label: "Codex Reset Tracker (备用专源)"
+    type: "json_api"
+    tier: "official"
+    enabled: false  # 实测 2026-12 期间偶发 503，恢复后可改为 true
+    interval_seconds: 120
+    url: "https://codexreset.in/api/v1/resets"
+    default_product: "codex"
+    items_path: "resets"
+    id_field: "id"
+    title_field: "title"
+    summary_field: "summary"
+    url_field: "url"
+    time_field: "timestamp"
+    skip_keyword_filter: true
+
+  # ==================== P1: 中文聚合与社区源 ====================
+  - name: "aihot_antigravity"
+    label: "AIHOT 中文资讯 (Antigravity)"
+    type: "aihot"
+    tier: "community"
+    enabled: true
+    # AIHOT 官方 API 要求同一端点轮询间隔 >= 60 秒
+    interval_seconds: 180
+    url: "https://aihot.news/api/v1/items"
+    query: "antigravity"
+    mode: "all"
+    window: "24h"
+    limit: 20
+
+  - name: "aihot_codex"
+    label: "AIHOT 中文资讯 (Codex)"
+    type: "aihot"
+    tier: "community"
+    enabled: true
+    interval_seconds: 180
+    url: "https://aihot.news/api/v1/items"
+    query: "codex"
+    mode: "all"
+    window: "24h"
+    limit: 20
+
+  - name: "v2ex_latest"
+    label: "V2EX 最新主题"
+    type: "v2ex"
+    tier: "community"
+    enabled: true
+    interval_seconds: 300
+    url: "https://www.v2ex.com/api/topics/latest.json"
+
+  - name: "nodeseek_rss"
+    label: "NodeSeek 社区"
+    type: "rss"
+    tier: "community"
+    enabled: true
+    interval_seconds: 300
+    url: "https://rss.nodeseek.com/"
+
+  - name: "linuxdo_rss"
+    label: "LINUX DO 社区 (需自备 RSSHub/可访问源)"
+    type: "rss"
+    tier: "community"
+    enabled: false  # 直连可能遇到 Cloudflare 403，请替换为可用的 RSS 地址后开启
+    interval_seconds: 300
+    url: "https://linux.do/latest.rss"
+
+  # ==================== P2: 海外官方与 RSS 扩展源 ====================
+  - name: "openai_status"
+    label: "OpenAI Status"
+    type: "rss"
+    tier: "official"
+    enabled: true
+    interval_seconds: 300
+    url: "https://status.openai.com/history.rss"
+    # Status 页同时包含 API/ChatGPT 普通故障，保留关键词过滤仅抓 Codex 额度/重置相关
+    skip_keyword_filter: false
+
+  - name: "openai_codex_releases"
+    label: "OpenAI Codex Releases"
+    type: "rss"
+    tier: "official"
+    enabled: true
+    interval_seconds: 600
+    url: "https://github.com/openai/codex/releases.atom"
+    default_product: "codex"
+    skip_keyword_filter: false
+
+  # 以下 X/Twitter 与 Reddit 源默认关闭；如部署了自建 RSSHub / Nitter，替换 URL 并改 enabled: true 即可
+  - name: "x_mohansolo"
+    label: "X @_mohansolo (Antigravity 负责人)"
+    type: "rss"
+    tier: "official"
+    enabled: false
+    interval_seconds: 120
+    url: "https://rsshub.example.com/twitter/user/_mohansolo"
+    default_product: "antigravity"
+    skip_keyword_filter: false
+
+  - name: "x_antigravity"
+    label: "X @antigravity (官方账号)"
+    type: "rss"
+    tier: "official"
+    enabled: false
+    interval_seconds: 120
+    url: "https://rsshub.example.com/twitter/user/antigravity"
+    default_product: "antigravity"
+    skip_keyword_filter: false
+
+  - name: "x_thsottiaux"
+    label: "X @thsottiaux (Codex 负责人)"
+    type: "rss"
+    tier: "official"
+    enabled: false
+    interval_seconds: 120
+    url: "https://rsshub.example.com/twitter/user/thsottiaux"
+    default_product: "codex"
+    skip_keyword_filter: false
+
+  - name: "x_openai_devs"
+    label: "X @OpenAIDevs"
+    type: "rss"
+    tier: "official"
+    enabled: false
+    interval_seconds: 180
+    url: "https://rsshub.example.com/twitter/user/OpenAIDevs"
+    skip_keyword_filter: false
+
+  - name: "reddit_google_antigravity"
+    label: "Reddit r/google_antigravity"
+    type: "rss"
+    tier: "community"
+    enabled: false  # Reddit 匿名 RSS 易触发 429，建议通过 RSSHub 或拉长间隔启用
+    interval_seconds: 600
+    url: "https://www.reddit.com/r/google_antigravity/new.rss"
+    default_product: "antigravity"
+    skip_keyword_filter: false
+
+  - name: "reddit_openai"
+    label: "Reddit r/OpenAI"
+    type: "rss"
+    tier: "community"
+    enabled: false
+    interval_seconds: 600
+    url: "https://www.reddit.com/r/OpenAI/new.rss"
+    skip_keyword_filter: false
