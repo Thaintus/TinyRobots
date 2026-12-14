@@ -1868,6 +1868,11 @@
           .replace(/'/g, "&#39;");
       }
 
+      function shortId(str) {
+        const s = String(str ?? "").trim();
+        return s.length > 14 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s;
+      }
+
       function toast(msg, kind = "ok") {
         const el = document.createElement("div");
         el.className = `toast ${kind}`;
