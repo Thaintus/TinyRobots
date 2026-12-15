@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 import websockets
@@ -31,11 +32,20 @@ class QQWebSocketRunner:
         self._session_id: str | None = None
         self._last_seq: int | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._missed_hb_acks: int = 0
+
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("QQ WebSocket dispatch task failed: %s", exc)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         if not self.service.config.qq.has_credentials:
@@ -43,26 +53,42 @@ class QQWebSocketRunner:
             return
 
         backoff = 2.0
-        while not stop_event.is_set():
-            try:
-                gateway_url = await self.service.qq_client.get_gateway_url()
-                logger.info("Connecting to QQ Bot WebSocket gateway: %s", gateway_url)
-                await self._connect_once(gateway_url, stop_event)
-                backoff = 2.0
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                logger.warning("QQ WebSocket disconnected: %s (reconnecting in %.1fs)", exc, backoff)
+        try:
+            while not stop_event.is_set():
+                started = time.monotonic()
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                except asyncio.TimeoutError:
-                    pass
-                backoff = min(60.0, backoff * 2)
-
-        for task in list(self._bg_tasks):
-            task.cancel()
-        if self._bg_tasks:
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+                    gateway_url = await self.service.qq_client.get_gateway_url()
+                    logger.info("Connecting to QQ Bot WebSocket gateway: %s", gateway_url)
+                    await self._connect_once(gateway_url, stop_event)
+                    if stop_event.is_set():
+                        break
+                    # Avoid tight reconnect storms when gateway repeatedly returns op=9 or closes immediately
+                    if (time.monotonic() - started) >= 15.0:
+                        backoff = 2.0
+                    else:
+                        logger.info("QQ WebSocket session ended quickly; waiting %.1fs before reconnect", backoff)
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                        except asyncio.TimeoutError:
+                            pass
+                        backoff = min(60.0, backoff * 2)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    if (time.monotonic() - started) >= 15.0:
+                        backoff = 2.0
+                    logger.warning("QQ WebSocket disconnected: %s (reconnecting in %.1fs)", exc, backoff)
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                    except asyncio.TimeoutError:
+                        pass
+                    backoff = min(60.0, backoff * 2)
+        finally:
+            for task in list(self._bg_tasks):
+                task.cancel()
+            if self._bg_tasks:
+                await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+            await self.commands.close()
 
     async def _connect_once(self, gateway_url: str, stop_event: asyncio.Event) -> None:
         async with websockets.connect(gateway_url, ping_interval=None, max_size=4 * 1024 * 1024) as ws:
@@ -108,29 +134,44 @@ class QQWebSocketRunner:
                     )
                 )
 
+            self._missed_hb_acks = 0
             hb_task = asyncio.create_task(self._heartbeat_loop(ws, heartbeat_interval, stop_event))
+            stop_task = asyncio.create_task(stop_event.wait())
+            recv_task: asyncio.Task[Any] | None = None
             try:
                 while not stop_event.is_set():
                     recv_task = asyncio.create_task(ws.recv())
-                    stop_task = asyncio.create_task(stop_event.wait())
-                    done, pending = await asyncio.wait(
-                        {recv_task, stop_task},
+                    done, _ = await asyncio.wait(
+                        {recv_task, hb_task, stop_task},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
-                    for p in pending:
-                        p.cancel()
                     if stop_task in done:
+                        recv_task.cancel()
+                        await asyncio.gather(recv_task, return_exceptions=True)
+                        recv_task = None
                         await ws.close()
                         return
+                    if hb_task in done:
+                        recv_task.cancel()
+                        await asyncio.gather(recv_task, return_exceptions=True)
+                        recv_task = None
+                        # Propagate heartbeat send/ACK timeout error so run() reconnects cleanly
+                        hb_task.result()
+                        return
                     raw_msg = recv_task.result()
+                    recv_task = None
                     payload = json.loads(raw_msg)
                     should_reconnect = self._handle_frame(payload)
                     if should_reconnect:
                         await ws.close()
                         return
             finally:
-                hb_task.cancel()
-                await asyncio.gather(hb_task, return_exceptions=True)
+                for t in (recv_task, hb_task, stop_task):
+                    if t is not None and not t.done():
+                        t.cancel()
+                pending_all = [t for t in (recv_task, hb_task, stop_task) if t is not None]
+                if pending_all:
+                    await asyncio.gather(*pending_all, return_exceptions=True)
 
     async def _heartbeat_loop(self, ws: Any, interval: float, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -138,6 +179,9 @@ class QQWebSocketRunner:
                 await asyncio.wait_for(stop_event.wait(), timeout=interval)
                 return
             except asyncio.TimeoutError:
+                if self._missed_hb_acks >= 2:
+                    raise TimeoutError("QQ WebSocket heartbeat ACK timeout (missed 2 ACKs)")
+                self._missed_hb_acks += 1
                 await ws.send(json.dumps({"op": 1, "d": self._last_seq}))
 
     def _handle_frame(self, payload: dict[str, Any]) -> bool:
@@ -147,6 +191,7 @@ class QQWebSocketRunner:
             self._last_seq = seq
 
         if op == 11:  # Heartbeat ACK
+            self._missed_hb_acks = 0
             return False
         if op == 7:  # Reconnect
             logger.info("QQ Gateway requested reconnect (op=7)")

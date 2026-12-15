@@ -53,7 +53,6 @@ class AIHotFetcher(BaseFetcher):
             title = clean_text(item.get("title") or "", max_len=200)
             original_title = clean_text(item.get("originalTitle") or "", max_len=200)
             summary = clean_text(item.get("summary") or "", max_len=450)
-            match_body = f"{original_title}\n{summary}".strip()
 
             if skip_filter:
                 product: Product = dp or "unknown"

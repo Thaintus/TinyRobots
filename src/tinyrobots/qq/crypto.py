@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import hmac
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 _ED25519_SEED_SIZE = 32
 
 
+@lru_cache(maxsize=8)
 def derive_private_key(client_secret: str) -> Ed25519PrivateKey:
     """Derive QQ Official Bot Ed25519 private key from client_secret (repeat & truncate to 32 bytes)."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -20,6 +22,11 @@ def derive_private_key(client_secret: str) -> Ed25519PrivateKey:
     while len(seed) < _ED25519_SEED_SIZE:
         seed = seed + seed
     return Ed25519PrivateKey.from_private_bytes(seed[:_ED25519_SEED_SIZE])
+
+
+@lru_cache(maxsize=8)
+def _derive_public_key(client_secret: str) -> Ed25519PublicKey:
+    return derive_private_key(client_secret).public_key()
 
 
 def sign_webhook_validation(client_secret: str, event_ts: str, plain_token: str) -> str:
@@ -47,7 +54,7 @@ def verify_webhook_signature(
     from cryptography.exceptions import InvalidSignature
 
     try:
-        public_key = derive_private_key(client_secret).public_key()
+        public_key = _derive_public_key(client_secret)
         message = timestamp.encode("utf-8") + raw_body
         public_key.verify(signature, message)
         return True

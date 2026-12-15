@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone, tzinfo
+from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .models import EVENT_KIND_LABELS, PRODUCT_LABELS, ResetEvent
@@ -10,6 +11,7 @@ _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _MAX_QQ_TEXT_LEN = 1200
 
 
+@lru_cache(maxsize=16)
 def get_zone(tz_name: str) -> tzinfo:
     try:
         return ZoneInfo(tz_name)

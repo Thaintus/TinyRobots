@@ -4,7 +4,7 @@ import base64
 import hashlib
 import hmac
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 
 SESSION_COOKIE_NAME = "rm_session"
 
@@ -63,30 +63,42 @@ def check_password(expected: str, provided: str) -> bool:
 
 
 class LoginRateLimiter:
-    """Sliding-window brute-force protection for admin login attempts."""
+    """Sliding-window brute-force protection for admin login attempts (memory-bounded)."""
 
-    def __init__(self, *, max_failures: int = 8, window_seconds: int = 300) -> None:
+    def __init__(self, *, max_failures: int = 8, window_seconds: int = 300, max_ips: int = 2048) -> None:
         self.max_failures = max_failures
         self.window_seconds = window_seconds
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._max_ips = max(64, int(max_ips))
+        self._failures: OrderedDict[str, deque[float]] = OrderedDict()
 
-    def _prune(self, ip: str, now: float) -> deque[float]:
-        bucket = self._failures[ip]
+    def _prune(self, ip: str, now: float) -> deque[float] | None:
+        bucket = self._failures.get(ip)
+        if bucket is None:
+            return None
         while bucket and (now - bucket[0]) >= self.window_seconds:
             bucket.popleft()
+        if not bucket:
+            self._failures.pop(ip, None)
+            return None
+        self._failures.move_to_end(ip)
         return bucket
 
     def retry_after_seconds(self, ip: str, *, now: float | None = None) -> int:
         ts = time.monotonic() if now is None else now
         bucket = self._prune(ip, ts)
-        if len(bucket) < self.max_failures:
+        if bucket is None or len(bucket) < self.max_failures:
             return 0
         return max(1, int(self.window_seconds - (ts - bucket[0])))
 
     def record_failure(self, ip: str, *, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
         bucket = self._prune(ip, ts)
+        if bucket is None:
+            bucket = deque()
+            self._failures[ip] = bucket
         bucket.append(ts)
+        while len(self._failures) > self._max_ips:
+            self._failures.popitem(last=False)
 
     def reset(self, ip: str) -> None:
         self._failures.pop(ip, None)

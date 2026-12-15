@@ -14,7 +14,7 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
@@ -22,6 +22,7 @@ from .formatter import format_local_time, get_zone
 from .models import EVENT_KIND_LABELS, PRODUCT_LABELS
 from .store import (
     DEFAULT_AFFINITY,
+    DEFAULT_SYSTEM_PROMPT,
     ChatMessage,
     ChatSettings,
     LLMProvider,
@@ -243,7 +244,7 @@ def _is_disallowed_ip_host(hostname: str) -> bool:
         return True
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+        return (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
     except ValueError:
         pass
     try:
@@ -256,7 +257,7 @@ def _is_disallowed_ip_host(hostname: str) -> bool:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        if (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
             return True
     return False
 
@@ -324,55 +325,70 @@ async def download_image_as_input(
     timeout_seconds: float = 20.0,
     allow_gif_first_frame: bool = True,
 ) -> ImageInput:
-    """Download a QQ attachment image safely with size limits and convert to base64 ImageInput."""
+    """Download a QQ attachment image safely with hop-by-hop SSRF checks and size limits."""
     url = normalize_attachment_url(raw_url)
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-        raise LLMError("图片链接格式无效")
-    if await asyncio.to_thread(_is_disallowed_ip_host, parsed.hostname):
-        raise LLMError("拒绝访问内网或本地图片地址")
-
     limit_err = f"图片过大（超过 {max_bytes // (1024 * 1024)}MB 上限）"
     headers = {"User-Agent": "TinyRobots/0.2"}
     buf = bytearray()
     resp_mime = ""
     raw: bytes | None = None
+    oversized = False
     try:
-        async with client.stream("GET", url, headers=headers, timeout=timeout_seconds, follow_redirects=True) as resp:
-            if resp.status_code >= 400:
-                raise LLMError(f"下载图片失败 (HTTP {resp.status_code})")
-            resp_mime = resp.headers.get("content-type", "")
-            maybe_gif = allow_gif_first_frame and (
-                "gif" in (declared_mime or "").lower()
-                or "gif" in resp_mime.lower()
-                or filename.lower().endswith(".gif")
-            )
-            cl = resp.headers.get("content-length")
-            cl_int = int(cl) if (cl and cl.isdigit()) else 0
-            oversized = cl_int > max_bytes
-            if oversized and not maybe_gif:
-                raise LLMError(limit_err)
-            scan_cap = min(max_bytes, _GIF_FIRST_FRAME_SCAN_CAP) if oversized else max_bytes
-            async for chunk in resp.aiter_bytes(chunk_size=65536):
-                buf.extend(chunk)
-                if oversized:
-                    if len(buf) >= 6 and buf[:6] not in (b"GIF87a", b"GIF89a"):
-                        raise LLMError(limit_err)
-                    frame = extract_gif_first_frame(buf)
-                    if frame is not None and len(frame) <= max_bytes:
-                        raw = frame
-                        logger.info("Extracted first frame from oversized GIF (%dB -> %dB)", cl_int, len(frame))
-                        break
-                    if len(buf) > scan_cap:
-                        raise LLMError(limit_err)
-                elif len(buf) > max_bytes:
-                    if allow_gif_first_frame:
+        current_url = url
+        for _hop in range(5):
+            parsed = urlparse(current_url)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                raise LLMError("图片链接格式无效")
+            if await asyncio.to_thread(_is_disallowed_ip_host, parsed.hostname):
+                raise LLMError("拒绝访问内网或本地图片地址")
+            buf.clear()
+            oversized = False
+            async with client.stream(
+                "GET", current_url, headers=headers, timeout=timeout_seconds, follow_redirects=False
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = (resp.headers.get("location") or "").strip()
+                    if not loc:
+                        raise LLMError("图片重定向地址为空")
+                    current_url = urljoin(current_url, loc)
+                    continue
+                if resp.status_code >= 400:
+                    raise LLMError(f"下载图片失败 (HTTP {resp.status_code})")
+                resp_mime = resp.headers.get("content-type", "")
+                maybe_gif = allow_gif_first_frame and (
+                    "gif" in (declared_mime or "").lower()
+                    or "gif" in resp_mime.lower()
+                    or filename.lower().endswith(".gif")
+                )
+                cl = resp.headers.get("content-length")
+                cl_int = int(cl) if (cl and cl.isdigit()) else 0
+                oversized = cl_int > max_bytes
+                if oversized and not maybe_gif:
+                    raise LLMError(limit_err)
+                scan_cap = min(max_bytes, _GIF_FIRST_FRAME_SCAN_CAP) if oversized else max_bytes
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    buf.extend(chunk)
+                    if oversized:
+                        if len(buf) >= 6 and buf[:6] not in (b"GIF87a", b"GIF89a"):
+                            raise LLMError(limit_err)
                         frame = extract_gif_first_frame(buf)
                         if frame is not None and len(frame) <= max_bytes:
                             raw = frame
-                            logger.info("Extracted first frame from streamed oversized GIF (>%dB -> %dB)", max_bytes, len(frame))
+                            logger.info("Extracted first frame from oversized GIF (%dB -> %dB)", cl_int, len(frame))
                             break
-                    raise LLMError(limit_err)
+                        if len(buf) > scan_cap:
+                            raise LLMError(limit_err)
+                    elif len(buf) > max_bytes:
+                        if allow_gif_first_frame:
+                            frame = extract_gif_first_frame(buf)
+                            if frame is not None and len(frame) <= max_bytes:
+                                raw = frame
+                                logger.info("Extracted first frame from streamed oversized GIF (>%dB -> %dB)", max_bytes, len(frame))
+                                break
+                        raise LLMError(limit_err)
+                break
+        else:
+            raise LLMError("下载图片重定向次数过多")
     except LLMError:
         raise
     except httpx.TimeoutException as exc:
@@ -380,22 +396,24 @@ async def download_image_as_input(
     except httpx.HTTPError as exc:
         raise LLMError(f"下载图片失败：{type(exc).__name__}") from exc
 
-    if raw is None:
-        if oversized:
-            raise LLMError(limit_err)
-        raw = bytes(buf)
-    if not raw:
+    if raw is None and oversized:
+        raise LLMError(limit_err)
+    payload_view = raw if raw is not None else buf
+    size_bytes = len(payload_view)
+    if not size_bytes:
         raise LLMError("下载到的图片为空")
 
-    mime = detect_image_mime(raw, declared_mime=declared_mime or resp_mime, filename=filename)
+    mime = detect_image_mime(bytes(payload_view[:32]), declared_mime=declared_mime or resp_mime, filename=filename)
     if not mime or not mime.startswith("image/"):
         raise LLMError(f"附件不是受支持的图片格式（{declared_mime or resp_mime or 'unknown'}）")
 
+    data_b64 = base64.b64encode(payload_view).decode("ascii")
+    buf.clear()
     return ImageInput(
-        data_b64=base64.b64encode(raw).decode("ascii"),
+        data_b64=data_b64,
         mime_type=mime,
         filename=filename,
-        size_bytes=len(raw),
+        size_bytes=size_bytes,
     )
 
 
@@ -408,8 +426,9 @@ def parse_data_url_image(data_url: str, *, filename: str = "", max_bytes: int = 
     if ";base64" not in header.lower():
         raise ValueError("仅支持 base64 编码的图片数据")
     declared = header[5:].split(";", 1)[0].strip()
+    clean_b64 = "".join(b64_part.split())
     try:
-        raw = base64.b64decode(b64_part, validate=True)
+        raw = base64.b64decode(clean_b64, validate=True)
     except Exception as exc:
         raise ValueError("图片 base64 解码失败") from exc
     if not raw:
@@ -420,7 +439,7 @@ def parse_data_url_image(data_url: str, *, filename: str = "", max_bytes: int = 
     if not mime or not mime.startswith("image/"):
         raise ValueError("不支持的图片格式（支持 PNG / JPG / GIF / WEBP）")
     return ImageInput(
-        data_b64=base64.b64encode(raw).decode("ascii"),
+        data_b64=clean_b64,
         mime_type=mime,
         filename=filename,
         size_bytes=len(raw),
@@ -1089,6 +1108,7 @@ class LLMClient:
         self._proxied = proxy_client
         self._owns_proxied = False
         self._openai_quirks: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._no_thinking_models: set[tuple[str, str, str, str]] = set()
 
     def _get_client(self, use_proxy: bool) -> httpx.AsyncClient:
         if use_proxy and self.proxy:
@@ -1314,7 +1334,8 @@ class LLMClient:
                     "max_tokens": max_tokens,
                     "messages": ant_msgs,
                 }
-                if desired_effort in _ANTHROPIC_THINKING_BUDGETS:
+                ant_tkey = ("anthropic", url, model.lower(), desired_effort)
+                if desired_effort in _ANTHROPIC_THINKING_BUDGETS and ant_tkey not in self._no_thinking_models:
                     budget = _ANTHROPIC_THINKING_BUDGETS[desired_effort]
                     body["thinking"] = {"type": "enabled", "budget_tokens": budget}
                     # Anthropic requires max_tokens > budget_tokens and omits temperature != 1 when thinking is enabled
@@ -1336,6 +1357,10 @@ class LLMClient:
                         body["temperature"] = temperature
                         applied_effort = "off"
                         resp = await client.post(url, json=body, headers=headers, timeout=timeout_seconds)
+                        if resp.status_code < 400:
+                            if len(self._no_thinking_models) > 256:
+                                self._no_thinking_models.clear()
+                            self._no_thinking_models.add(ant_tkey)
                 if resp.status_code >= 400:
                     err_msg = _extract_error_message(resp)
                     if img_list and resp.status_code in (400, 422) and _looks_like_vision_unsupported(err_msg):
@@ -1378,7 +1403,8 @@ class LLMClient:
                     "temperature": temperature,
                     "maxOutputTokens": max_tokens,
                 }
-                t_cfg = _gemini_thinking_config(model_clean, desired_effort)
+                gem_tkey = ("gemini", url, model_clean.lower(), desired_effort)
+                t_cfg = None if gem_tkey in self._no_thinking_models else _gemini_thinking_config(model_clean, desired_effort)
                 if t_cfg is not None:
                     gen_cfg["thinkingConfig"] = t_cfg
                 else:
@@ -1397,6 +1423,10 @@ class LLMClient:
                         gen_cfg.pop("thinkingConfig", None)
                         applied_effort = "off"
                         resp = await client.post(url, json=body, headers=headers, timeout=timeout_seconds)
+                        if resp.status_code < 400:
+                            if len(self._no_thinking_models) > 256:
+                                self._no_thinking_models.clear()
+                            self._no_thinking_models.add(gem_tkey)
                 if resp.status_code >= 400:
                     err_msg = _extract_error_message(resp)
                     if img_list and resp.status_code in (400, 422) and _looks_like_vision_unsupported(err_msg):
@@ -2318,19 +2348,36 @@ class ChatService:
         self.llm = llm_client
         self.remote_memes = remote_memes
         self.tz_name = tz_name
-        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._recent_images: OrderedDict[str, tuple[float, list[ImageInput]]] = OrderedDict()
         # Tracks consecutive single-bubble turns per session; defaults ready to allow occasional split
-        self._turns_since_split: dict[str, int] = {}
+        self._turns_since_split: OrderedDict[str, int] = OrderedDict()
         # Tracks consecutive non-meme turns per session for anti-spam cooldown
-        self._turns_since_meme: dict[str, int] = {}
+        self._turns_since_meme: OrderedDict[str, int] = OrderedDict()
         # Active fire-and-forget background tasks (e.g. memory curation)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._curating_sessions: set[str] = set()
         self._compacting_sessions: set[str] = set()
-        self._persona_backfill_attempted: set[str] = set()
+        self._persona_backfill_attempted: OrderedDict[str, None] = OrderedDict()
         self._image_sem = asyncio.Semaphore(2)
         self._last_idle_check: float = 0.0
+
+    def _get_session_lock(self, session_key: str) -> asyncio.Lock:
+        lk = self._locks.get(session_key)
+        if lk is None:
+            lk = asyncio.Lock()
+            self._locks[session_key] = lk
+        else:
+            self._locks.move_to_end(session_key)
+        return lk
+
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Background task %s failed: %s", task.get_name(), exc)
 
     async def close(self) -> None:
         if not self._bg_tasks:
@@ -2363,29 +2410,46 @@ class ChatService:
         return list(imgs)
 
     def purge_expired_images(self) -> None:
-        """Drop expired recent-image buffers and idle session locks to cap idle RAM."""
+        """Drop expired recent-image buffers and idle session locks safely to cap idle RAM."""
         if self._recent_images:
             cutoff = time.monotonic() - _RECENT_IMAGE_TTL_SECONDS
             stale = [k for k, (ts, _) in self._recent_images.items() if ts < cutoff]
             for k in stale:
                 self._recent_images.pop(k, None)
         if len(self._locks) > 64:
-            idle = [k for k, lk in self._locks.items() if not lk.locked()]
-            for k in idle[: len(self._locks) - 32]:
+            # Never evict a lock that is locked OR has queued waiters (prevents mutual-exclusion race)
+            idle = [k for k, lk in self._locks.items() if not lk.locked() and not getattr(lk, "_waiters", None)]
+            for k in idle[: max(0, len(self._locks) - 32)]:
                 self._locks.pop(k, None)
                 self._turns_since_split.pop(k, None)
                 self._turns_since_meme.pop(k, None)
+        while len(self._turns_since_split) > 128:
+            self._turns_since_split.popitem(last=False)
+        while len(self._turns_since_meme) > 128:
+            self._turns_since_meme.popitem(last=False)
 
     def _remember_images(self, session_key: str, images: list[ImageInput]) -> None:
         if not images:
             return
         self.purge_expired_images()
-        total_bytes = sum(img.size_bytes for img in images)
-        if total_bytes > _RECENT_IMAGE_MAX_TOTAL_BYTES:
+        # Account for actual base64 memory footprint (~1.33x raw bytes) across ALL cached sessions
+        item_mem = sum(max(img.size_bytes, len(img.data_b64)) for img in images)
+        if item_mem > _RECENT_IMAGE_MAX_TOTAL_BYTES:
+            # Drop stale previous image for this session so follow-ups don't recall the wrong image
+            self._recent_images.pop(session_key, None)
             return
         self._recent_images[session_key] = (time.monotonic(), list(images))
         self._recent_images.move_to_end(session_key)
         while len(self._recent_images) > _RECENT_IMAGE_MAX_SESSIONS:
+            self._recent_images.popitem(last=False)
+        while len(self._recent_images) > 1:
+            total_mem = sum(
+                max(img.size_bytes, len(img.data_b64))
+                for _, imgs in self._recent_images.values()
+                for img in imgs
+            )
+            if total_mem <= _RECENT_IMAGE_MAX_TOTAL_BYTES:
+                break
             self._recent_images.popitem(last=False)
 
     def _recall_images(self, session_key: str, user_text: str) -> list[ImageInput]:
@@ -2420,21 +2484,9 @@ class ChatService:
         # Static prefix FIRST so OpenAI/DeepSeek/Claude prefix Prompt Caching hits across turns
         lines = [base_prompt.strip()]
         if human_mode:
-            lines.extend(
-                [
-                    "",
-                    _HUMAN_CHAT_RULES,
-                    _SPLIT_BUBBLE_HINT if allow_split_hint else _SINGLE_BUBBLE_HINT,
-                ]
-            )
+            lines.extend(["", _HUMAN_CHAT_RULES])
         else:
             lines.append("请结合当前时间段与上下文自然回应，避免在回复结尾主动罗列“如果您需要，我还能帮您…”这类客服功能菜单。")
-            if allow_split_hint:
-                lines.append("（偶尔确实需要停顿补一句时，可用 `||` 拆成 2 条，平时保持 1 条。）")
-        if has_images:
-            lines.extend(["", _IMAGE_REPLY_GUIDANCE])
-            if recalled_images:
-                lines.append("（补充：用户正在追问刚才发过的图片，已重新附上供你直接查看并回答。）")
 
         # Once-per-day consistent bot state (changes 1x/24h -> keeps prefix Prompt Cache hot all day)
         if daily_state:
@@ -2500,6 +2552,15 @@ class ChatService:
             )
 
         # Dynamic per-turn blocks AT THE TAIL to protect prefix cache
+        if human_mode:
+            lines.extend(["", _SPLIT_BUBBLE_HINT if allow_split_hint else _SINGLE_BUBBLE_HINT])
+        elif allow_split_hint:
+            lines.extend(["", "（偶尔确实需要停顿补一句时，可用 `||` 拆成 2 条，平时保持 1 条。）"])
+        if has_images:
+            lines.extend(["", _IMAGE_REPLY_GUIDANCE])
+            if recalled_images:
+                lines.append("（补充：用户正在追问刚才发过的图片，已重新附上供你直接查看并回答。）")
+
         if recalled_history:
             rec_eps = recalled_history.get("episodes") or []
             rec_msgs = recalled_history.get("messages") or []
@@ -2646,7 +2707,7 @@ class ChatService:
             raise LLMError("DAILY_IMAGE_LIMIT")
         if (
             settings.daily_token_limit > 0
-            and self.store.get_today_usage_stats(tz_name=self.tz_name)["tokens"] >= settings.daily_token_limit
+            and self.store.get_today_total_tokens(tz_name=self.tz_name) >= settings.daily_token_limit
         ):
             raise LLMError("DAILY_TOKEN_LIMIT")
         prov, model = resolved
@@ -2695,7 +2756,7 @@ class ChatService:
         clean_p = " ".join((prompt or "").split()).strip()[:500]
         if not clean_p:
             raise LLMError("EMPTY_DRAW_PROMPT")
-        async with self._locks[session_key]:
+        async with self._get_session_lock(session_key):
             raw_bytes, mime, pname, model, latency_ms, is_edit = await self._run_image_gen(
                 session_key,
                 clean_p,
@@ -3138,7 +3199,7 @@ class ChatService:
             name=f"mem-compact-{session_key[:20]}",
         )
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
         return True
 
     def schedule_session_curation(
@@ -3164,7 +3225,7 @@ class ChatService:
             name=f"mem-curate-{session_key[:20]}",
         )
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
         return True
 
     def schedule_idle_curation(self, *, check_interval_seconds: float = 60.0) -> int:
@@ -3178,7 +3239,7 @@ class ChatService:
             return 0
         if (
             settings.daily_token_limit > 0
-            and self.store.get_today_usage_stats(tz_name=self.tz_name)["tokens"] >= settings.daily_token_limit
+            and self.store.get_today_total_tokens(tz_name=self.tz_name) >= settings.daily_token_limit
         ):
             return 0
         due = self.store.list_sessions_due_for_curation(
@@ -3192,8 +3253,10 @@ class ChatService:
         for skey in self.store.list_sessions_missing_persona(min_messages=4, limit=4):
             if skey in self._persona_backfill_attempted:
                 continue
-            self._persona_backfill_attempted.add(skey)
             if self.schedule_session_curation(skey, min_messages=1, refresh_persona_if_empty=True):
+                self._persona_backfill_attempted[skey] = None
+                while len(self._persona_backfill_attempted) > 256:
+                    self._persona_backfill_attempted.popitem(last=False)
                 return 1
         return 0
 
@@ -3312,7 +3375,7 @@ class ChatService:
         if prov is None:
             return fallback
         if settings.daily_token_limit > 0:
-            if self.store.get_today_usage_stats(tz_name=self.tz_name)["tokens"] >= settings.daily_token_limit:
+            if self.store.get_today_total_tokens(tz_name=self.tz_name) >= settings.daily_token_limit:
                 return fallback
 
         base_persona = (settings.system_prompt or "").strip() or DEFAULT_SYSTEM_PROMPT
@@ -3418,7 +3481,7 @@ class ChatService:
             else (f"[图片×{len(new_images)}]" if new_images else raw_text)
         )
 
-        lock = self._locks[session_key]
+        lock = self._get_session_lock(session_key)
         async with lock:
             settings = self.store.get_chat_settings()
             if not settings.enabled:
@@ -3435,7 +3498,7 @@ class ChatService:
                 raise LLMError("DAILY_USER_LIMIT")
             if (
                 settings.daily_token_limit > 0
-                and self.store.get_today_usage_stats(tz_name=self.tz_name)["tokens"] >= settings.daily_token_limit
+                and self.store.get_today_total_tokens(tz_name=self.tz_name) >= settings.daily_token_limit
             ):
                 raise LLMError("DAILY_TOKEN_LIMIT")
 
@@ -3684,8 +3747,10 @@ class ChatService:
             has_any_meme = chosen_meme_id is not None or ephemeral_bytes is not None
             if has_any_meme:
                 self._turns_since_meme[session_key] = 0
+                self._turns_since_meme.move_to_end(session_key)
             elif settings.meme_enabled:
                 self._turns_since_meme[session_key] = min(turns_since_meme + 1, meme_cd + 4)
+                self._turns_since_meme.move_to_end(session_key)
 
             if not stripped_text and not has_any_meme and meme_search_query:
                 stripped_text = "（本来想甩你张表情包，结果没搜到合适的）"
@@ -3693,8 +3758,10 @@ class ChatService:
             bubbles = split_human_bubbles(stripped_text, allow_split=can_split_this_turn, max_bubbles=2)
             if len(bubbles) > 1:
                 self._turns_since_split[session_key] = 0
+                self._turns_since_split.move_to_end(session_key)
             else:
                 self._turns_since_split[session_key] = min(turns_since + 1, _SPLIT_COOLDOWN_TURNS + 1)
+                self._turns_since_split.move_to_end(session_key)
 
             clean_text = "\n".join(bubbles) if bubbles else stripped_text.strip()
             reply.text = clean_text
@@ -3736,7 +3803,7 @@ class ChatService:
             # Trigger non-blocking rolling summary only once the active sliding window has overflowed
             within_budget = (
                 settings.daily_token_limit <= 0
-                or self.store.get_today_usage_stats(tz_name=self.tz_name)["tokens"] < settings.daily_token_limit
+                or self.store.get_today_total_tokens(tz_name=self.tz_name) < settings.daily_token_limit
             )
             if (
                 within_budget

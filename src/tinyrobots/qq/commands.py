@@ -123,6 +123,7 @@ class _DebounceBatch:
     latest_msg_id: str
     gen: int = 0
     count: int = 0
+    waiter: asyncio.Task[Any] | None = None
 
 # QQ C2C allows up to 4 passive replies per msg_id within 60 min; keep chunks <= 3
 _CHUNK_MAX_LEN = 950
@@ -279,10 +280,33 @@ class CommandHandler:
     ) -> None:
         self.service = service
         self._media_client = media_client
+        self._owned_media_client: httpx.AsyncClient | None = None
         self._bubble_delay = bubble_delay
         self._debounce_enabled = bubble_delay if debounce_enabled is None else bool(debounce_enabled)
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._pending_batches: dict[str, _DebounceBatch] = {}
+
+    async def close(self) -> None:
+        for batch in list(self._pending_batches.values()):
+            if batch.waiter is not None and not batch.waiter.done():
+                batch.waiter.cancel()
+        self._pending_batches.clear()
+        if self._owned_media_client is not None:
+            await self._owned_media_client.aclose()
+            self._owned_media_client = None
+
+    def _get_media_client(self) -> httpx.AsyncClient:
+        if self._media_client is not None:
+            return self._media_client
+        if self._owned_media_client is None:
+            # Direct pooled client avoids proxy interference and per-message SSL/TCP setup overhead
+            self._owned_media_client = httpx.AsyncClient(
+                timeout=20.0,
+                trust_env=False,
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=15.0),
+            )
+        return self._owned_media_client
 
     def _mark_msg_seen(self, msg_id: str) -> bool:
         """Return True if msg_id was already seen recently."""
@@ -341,13 +365,7 @@ class CommandHandler:
                     )
                     errors.append(str(res))
 
-        if self._media_client is not None:
-            await _fetch_all(self._media_client)
-        else:
-            # Direct download avoids proxy interference with Tencent QQ image CDN
-            async with httpx.AsyncClient(timeout=20.0, trust_env=False, follow_redirects=True) as client:
-                await _fetch_all(client)
-
+        await _fetch_all(self._get_media_client())
         return images, errors, non_images
 
     def _check_token(self, provided: str) -> bool:
@@ -385,20 +403,22 @@ class CommandHandler:
     ) -> None:
         meme_item = self.service.store.get_meme(meme_id) if meme_id else None
         meme_bytes: bytes | None = None
+        meme_path = None
         cache_key = meme_cache_key
         if meme_item is not None and meme_item.enabled:
             try:
                 p = self.service.store.get_meme_path(meme_item)
                 if p.is_file():
-                    meme_bytes = p.read_bytes()
+                    meme_path = p
                     cache_key = meme_item.sha256
             except Exception as exc:
-                logger.warning("Failed reading meme #%d from disk: %s", meme_item.id, exc)
+                logger.warning("Failed locating meme #%d on disk: %s", meme_item.id, exc)
         elif meme_raw_bytes:
             meme_bytes = meme_raw_bytes
 
+        has_meme = bool(meme_bytes or meme_path is not None)
         # Reserve 1 passive slot when sending a follow-up meme (QQ C2C limit <= 4 per msg_id)
-        text_slot_cap = (_MAX_REPLY_CHUNKS - 1) if meme_bytes else _MAX_REPLY_CHUNKS
+        text_slot_cap = (_MAX_REPLY_CHUNKS - 1) if has_meme else _MAX_REPLY_CHUNKS
         sent_any_text = False
 
         if bubbles and len(bubbles) > 1:
@@ -414,7 +434,7 @@ class CommandHandler:
                     await self._send_single_chunk(target, part, msg_id=msg_id)
                     sent_any_text = True
                 except Exception as exc:
-                    if idx == 0 and not meme_bytes:
+                    if idx == 0 and not has_meme:
                         raise
                     logger.warning("Failed to send follow-up bubble %d/%d: %s", idx + 1, len(parts), exc)
                     break
@@ -423,16 +443,27 @@ class CommandHandler:
                 await self._send_single_chunk(target, chunk, msg_id=msg_id)
                 sent_any_text = True
 
-        if meme_bytes:
+        if has_meme:
             if sent_any_text and self._bubble_delay:
                 await asyncio.sleep(0.45)
             try:
-                await self.service.qq_client.send_image(
-                    target,
-                    meme_bytes,
-                    cache_key=cache_key,
-                    msg_id=msg_id,
-                )
+                if meme_path is not None:
+                    # Atomic cache lookup inside send_image loads disk bytes off-loop only on cache miss/retry
+                    p_local = meme_path
+                    await self.service.qq_client.send_image(
+                        target,
+                        None,
+                        image_loader=lambda: asyncio.to_thread(p_local.read_bytes),
+                        cache_key=cache_key,
+                        msg_id=msg_id,
+                    )
+                else:
+                    await self.service.qq_client.send_image(
+                        target,
+                        meme_bytes,
+                        cache_key=cache_key,
+                        msg_id=msg_id,
+                    )
                 if meme_item is not None:
                     self.service.store.increment_meme_use(meme_item.id)
             except Exception as exc:
@@ -459,7 +490,9 @@ class CommandHandler:
         if is_cmd:
             first_tok = incoming.text.strip().split(None, 1)[0].lower() if incoming.text.strip() else ""
             if first_tok in _CLEAR_CMDS and not incoming.attachments:
-                self._pending_batches.pop(session_key, None)
+                old_batch = self._pending_batches.pop(session_key, None)
+                if old_batch is not None and old_batch.waiter is not None and not old_batch.waiter.done():
+                    old_batch.waiter.cancel()
         elif self._debounce_enabled:
             debounce_sec = float(self.service.store.get_chat_settings().debounce_seconds)
             if debounce_sec > 0:
@@ -483,8 +516,22 @@ class CommandHandler:
                 batch.count += 1
                 batch.gen += 1
                 my_gen = batch.gen
+                prev_waiter = batch.waiter
+                if prev_waiter is not None and not prev_waiter.done():
+                    prev_waiter.cancel()
                 if batch.count < _DEBOUNCE_MAX_MESSAGES:
-                    await asyncio.sleep(debounce_sec)
+                    sleep_task = asyncio.create_task(asyncio.sleep(debounce_sec))
+                    batch.waiter = sleep_task
+                    try:
+                        await sleep_task
+                    except asyncio.CancelledError:
+                        # Either superseded by a newer message in the same burst, or cancelled externally
+                        if self._pending_batches.get(session_key) is batch and batch.gen == my_gen:
+                            self._pending_batches.pop(session_key, None)
+                        cur_task = asyncio.current_task()
+                        if cur_task is not None and cur_task.cancelling() > 0:
+                            raise
+                        return None
                     if self._pending_batches.get(session_key) is not batch or batch.gen != my_gen:
                         return None
                 if self._pending_batches.get(session_key) is batch:

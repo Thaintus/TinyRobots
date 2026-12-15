@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import logging
+import sys
 import time as _time
 from datetime import datetime, time, timedelta, timezone
+from typing import Any
 
 import httpx
 
@@ -14,10 +18,32 @@ from .llm import ChatService, LLMClient
 from .meme_sources import RemoteMemeClient
 from .models import FetchResult, PollSummary, PushTarget, ResetEvent, confidence_meets, ensure_utc
 from .qq.client import QQBotClient
-from .store import Store
-from .weather import WeatherError, fetch_weather, format_weather_push, summarize_day
+from .store import SourceState, Store
+from .weather import WeatherError, WeatherReport, fetch_weather, format_weather_push, summarize_day
 
 logger = logging.getLogger(__name__)
+
+_LIBC_MALLOC_TRIM: Any = None
+if sys.platform == "linux":
+    try:
+        _libc = ctypes.CDLL("libc.so.6")
+        _fn = getattr(_libc, "malloc_trim", None)
+        if _fn is not None:
+            _fn.argtypes = [ctypes.c_size_t]
+            _fn.restype = ctypes.c_int
+            _LIBC_MALLOC_TRIM = _fn
+    except OSError:
+        _LIBC_MALLOC_TRIM = None
+
+
+def _trim_process_memory() -> None:
+    """Reclaim unreachable Python objects and ask glibc to return idle heap pages to the OS."""
+    gc.collect()
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
 
 
 def is_in_quiet_hours(now_utc: datetime, window: tuple[time, time] | None, tz_name: str) -> bool:
@@ -70,7 +96,11 @@ class MonitorService:
         self._owns_qq_client = qq_client is None
         self.llm_client = llm_client or LLMClient(proxy=config.app.proxy)
         self._owns_llm_client = llm_client is None
-        self.remote_memes = remote_memes or RemoteMemeClient(proxy=config.app.proxy)
+        # Share the pooled fetch_client with RemoteMemeClient in production to save a duplicate SSLContext/pool
+        self.remote_memes = remote_memes or RemoteMemeClient(
+            proxy=config.app.proxy,
+            client=self.fetch_client if self._owns_fetch_client else None,
+        )
         self._owns_remote_memes = remote_memes is None
         self.chat_service = ChatService(
             self.store,
@@ -80,6 +110,7 @@ class MonitorService:
         )
         self._poll_lock = asyncio.Lock()
         self._last_weather_tick: float = 0.0
+        self._last_trim_tick: float = _time.monotonic()
         self._weather_fail_until: dict[str, float] = {}
 
     async def close(self) -> None:
@@ -120,7 +151,15 @@ class MonitorService:
         overrides = self.store.get_source_overrides()
         return [src for src in self.config.sources if self.is_source_enabled(src, overrides)]
 
-    def _select_due_sources(self, now: datetime, *, force_all: bool, source_names: set[str] | None = None) -> list[SourceConfig]:
+    def _select_due_sources(
+        self,
+        now: datetime,
+        *,
+        force_all: bool,
+        source_names: set[str] | None = None,
+        states: dict[str, SourceState] | None = None,
+    ) -> list[SourceConfig]:
+        state_map = states if states is not None else self.store.list_source_states()
         due: list[SourceConfig] = []
         for src in self.get_enabled_sources():
             if source_names and src.name not in source_names:
@@ -128,8 +167,8 @@ class MonitorService:
             if force_all:
                 due.append(src)
                 continue
-            state = self.store.get_source_state(src.name)
-            if state.last_checked_at is None:
+            state = state_map.get(src.name)
+            if state is None or state.last_checked_at is None:
                 due.append(src)
                 continue
             elapsed = (now - state.last_checked_at).total_seconds()
@@ -185,10 +224,16 @@ class MonitorService:
 
         return None
 
-    async def fetch_source(self, source: SourceConfig, *, use_cache: bool = True) -> FetchResult:
+    async def fetch_source(
+        self,
+        source: SourceConfig,
+        *,
+        use_cache: bool = True,
+        state: SourceState | None = None,
+    ) -> FetchResult:
         fetcher = create_fetcher(source)
-        state = self.store.get_source_state(source.name) if use_cache else None
-        return await fetcher.fetch(self.fetch_client, state)
+        eff_state = (state if state is not None else self.store.get_source_state(source.name)) if use_cache else None
+        return await fetcher.fetch(self.fetch_client, eff_state)
 
     async def poll_once(
         self,
@@ -203,14 +248,15 @@ class MonitorService:
         async with self._poll_lock:
             ts = ensure_utc(now)
             summary = PollSummary()
-            due_sources = self._select_due_sources(ts, force_all=force_all, source_names=source_names)
+            state_map = self.store.list_source_states()
+            due_sources = self._select_due_sources(ts, force_all=force_all, source_names=source_names, states=state_map)
 
             if due_sources:
                 sem = asyncio.Semaphore(self.config.app.max_concurrency)
 
                 async def _run_one(src: SourceConfig) -> tuple[SourceConfig, FetchResult]:
                     async with sem:
-                        res = await self.fetch_source(src, use_cache=not seed_only)
+                        res = await self.fetch_source(src, use_cache=not seed_only, state=state_map.get(src.name))
                         return src, res
 
                 pairs = await asyncio.gather(*(_run_one(s) for s in due_sources))
@@ -239,8 +285,10 @@ class MonitorService:
                         )
                         continue
 
-                    prev_state = self.store.get_source_state(src.name)
-                    is_seeding = seed_only or (self.config.behavior.seed_on_first_run and not prev_state.initialized)
+                    prev_state = state_map.get(src.name)
+                    is_seeding = seed_only or (
+                        self.config.behavior.seed_on_first_run and (prev_state is None or not prev_state.initialized)
+                    )
 
                     # Sort oldest -> newest so notifications arrive chronologically
                     ordered_events = sorted(res.events, key=lambda e: e.published_at)
@@ -431,32 +479,52 @@ class MonitorService:
         today_str = local_now.strftime("%Y-%m-%d")
         cur_hhmm = local_now.strftime("%H:%M")
         stats = {"checked": 0, "sent": 0, "skipped": 0, "failed": 0}
-        if not force and cur_hhmm >= "22:00":
-            return stats
-
         subs = self.store.list_weather_subscriptions(only_enabled=True)
+        active_keys = {s.session_key for s in subs}
+        for stale_k in [k for k in self._weather_fail_until if k not in active_keys]:
+            self._weather_fail_until.pop(stale_k, None)
+
+        tick_reports: dict[tuple[float, float], WeatherReport] = {}
         for sub in subs:
             if not force:
                 if sub.last_checked_date >= today_str:
+                    continue
+                # Avoid blasting missed daytime reminders late at night, while honoring explicit >=22:00 schedules
+                if cur_hhmm >= "22:00" and sub.notify_time < "22:00":
                     continue
                 if sub.notify_time > cur_hhmm:
                     continue
                 if self._weather_fail_until.get(sub.session_key, 0.0) > now_m:
                     continue
             stats["checked"] += 1
-            try:
-                report = await fetch_weather(
-                    self.fetch_client,
-                    sub.latitude,
-                    sub.longitude,
+            coord_key = (round(sub.latitude, 3), round(sub.longitude, 3))
+            cached_rep = tick_reports.get(coord_key)
+            if cached_rep is not None:
+                report = WeatherReport(
                     location_name=sub.location_name,
-                    tz_name=tz_name,
+                    current_temp=cached_rep.current_temp,
+                    apparent_temp=cached_rep.apparent_temp,
+                    humidity=cached_rep.humidity,
+                    current_label=cached_rep.current_label,
+                    current_emoji=cached_rep.current_emoji,
+                    today=cached_rep.today,
+                    tomorrow=cached_rep.tomorrow,
                 )
-            except WeatherError as exc:
-                stats["failed"] += 1
-                self._weather_fail_until[sub.session_key] = now_m + 300.0
-                logger.warning("Weather check failed for %s (%s): %s", sub.session_key, sub.location_name, exc)
-                continue
+            else:
+                try:
+                    report = await fetch_weather(
+                        self.fetch_client,
+                        sub.latitude,
+                        sub.longitude,
+                        location_name=sub.location_name,
+                        tz_name=tz_name,
+                    )
+                    tick_reports[coord_key] = report
+                except WeatherError as exc:
+                    stats["failed"] += 1
+                    self._weather_fail_until[sub.session_key] = now_m + 300.0
+                    logger.warning("Weather check failed for %s (%s): %s", sub.session_key, sub.location_name, exc)
+                    continue
 
             self._weather_fail_until.pop(sub.session_key, None)
             summary = summarize_day(report.today)
@@ -513,8 +581,12 @@ class MonitorService:
             try:
                 self.chat_service.purge_expired_images()
                 self.chat_service.schedule_idle_curation()
-                await self.check_weather_reminders(dry_run=dry_run)
                 await self.poll_once(dry_run=dry_run)
+                await self.check_weather_reminders(dry_run=dry_run)
+                now_m = _time.monotonic()
+                if (now_m - self._last_trim_tick) >= 600.0:
+                    self._last_trim_tick = now_m
+                    _trim_process_memory()
             except asyncio.CancelledError:
                 break
             except Exception:

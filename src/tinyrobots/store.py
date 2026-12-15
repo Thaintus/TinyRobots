@@ -378,14 +378,20 @@ class Store:
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA cache_size=-1024")
-        self._conn.execute("PRAGMA temp_store=FILE")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("PRAGMA mmap_size=0")
         self._conn.execute("PRAGMA wal_autocheckpoint=128")
         self._conn.execute("PRAGMA journal_size_limit=1048576")
         self._init_schema()
 
     def close(self) -> None:
+        try:
+            self._conn.execute("PRAGMA optimize")
+        except sqlite3.Error:
+            pass
         self._conn.close()
 
     def _init_schema(self) -> None:
@@ -421,6 +427,7 @@ class Store:
             CREATE INDEX IF NOT EXISTS idx_seen_canonical_url ON seen_events(canonical_url);
             CREATE INDEX IF NOT EXISTS idx_seen_product_tier_pub ON seen_events(product, tier, published_at);
             CREATE INDEX IF NOT EXISTS idx_seen_status_first ON seen_events(status, first_seen_at);
+            CREATE INDEX IF NOT EXISTS idx_seen_published_at ON seen_events(published_at DESC);
 
             CREATE TABLE IF NOT EXISTS source_state (
                 source_name TEXT PRIMARY KEY,
@@ -519,6 +526,7 @@ class Store:
             );
 
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_key, id);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session_role_time ON chat_messages(session_key, role, created_at);
 
             CREATE TABLE IF NOT EXISTS session_labels (
                 session_key TEXT PRIMARY KEY,
@@ -542,6 +550,7 @@ class Store:
             );
 
             CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_time ON llm_usage_logs(provider_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_logs(created_at);
 
             CREATE TABLE IF NOT EXISTS user_memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1306,36 +1315,40 @@ class Store:
 
         has_any = self._conn.execute("SELECT 1 FROM llm_providers LIMIT 1").fetchone() is not None
         activate = bool(set_active or not has_any)
-        if activate:
-            self._conn.execute("UPDATE llm_providers SET is_active = 0")
+        try:
+            if activate:
+                self._conn.execute("UPDATE llm_providers SET is_active = 0")
 
-        cur = self._conn.execute(
-            """
-            INSERT INTO llm_providers (
-                name, protocol, base_url, api_key, model,
-                models_json, extra_headers_json, use_proxy, is_active,
-                thinking_enabled, thinking_effort, model_thinking_json,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                name.strip(),
-                protocol.strip().lower(),
-                base_url.strip(),
-                api_key.strip(),
-                model.strip(),
-                json.dumps(clean_models, ensure_ascii=False),
-                json.dumps(extra_headers or {}, ensure_ascii=False),
-                1 if use_proxy else 0,
-                1 if activate else 0,
-                1 if thinking_enabled else 0,
-                clean_effort,
-                json.dumps(clean_mt, ensure_ascii=False),
-                now,
-                now,
-            ),
-        )
-        self._conn.commit()
+            cur = self._conn.execute(
+                """
+                INSERT INTO llm_providers (
+                    name, protocol, base_url, api_key, model,
+                    models_json, extra_headers_json, use_proxy, is_active,
+                    thinking_enabled, thinking_effort, model_thinking_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name.strip(),
+                    protocol.strip().lower(),
+                    base_url.strip(),
+                    api_key.strip(),
+                    model.strip(),
+                    json.dumps(clean_models, ensure_ascii=False),
+                    json.dumps(extra_headers or {}, ensure_ascii=False),
+                    1 if use_proxy else 0,
+                    1 if activate else 0,
+                    1 if thinking_enabled else 0,
+                    clean_effort,
+                    json.dumps(clean_mt, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         created = self.get_provider(int(cur.lastrowid or 0))
         assert created is not None
         return created
@@ -1381,48 +1394,52 @@ class Store:
 
         now = _iso(datetime.now(timezone.utc)) or ""
         is_active = existing.is_active
-        if set_active is True:
-            self._conn.execute("UPDATE llm_providers SET is_active = 0")
-            is_active = True
-        elif set_active is False:
-            is_active = False
+        try:
+            if set_active is True:
+                self._conn.execute("UPDATE llm_providers SET is_active = 0")
+                is_active = True
+            elif set_active is False:
+                is_active = False
 
-        self._conn.execute(
-            """
-            UPDATE llm_providers SET
-                name = ?,
-                protocol = ?,
-                base_url = ?,
-                api_key = ?,
-                model = ?,
-                models_json = ?,
-                extra_headers_json = ?,
-                use_proxy = ?,
-                is_active = ?,
-                thinking_enabled = ?,
-                thinking_effort = ?,
-                model_thinking_json = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                name.strip(),
-                protocol.strip().lower(),
-                base_url.strip(),
-                final_key,
-                model.strip(),
-                json.dumps(clean_models, ensure_ascii=False),
-                json.dumps(extra_headers or {}, ensure_ascii=False),
-                1 if use_proxy else 0,
-                1 if is_active else 0,
-                1 if final_thinking_enabled else 0,
-                final_thinking_effort,
-                json.dumps(final_mt, ensure_ascii=False),
-                now,
-                provider_id,
-            ),
-        )
-        self._conn.commit()
+            self._conn.execute(
+                """
+                UPDATE llm_providers SET
+                    name = ?,
+                    protocol = ?,
+                    base_url = ?,
+                    api_key = ?,
+                    model = ?,
+                    models_json = ?,
+                    extra_headers_json = ?,
+                    use_proxy = ?,
+                    is_active = ?,
+                    thinking_enabled = ?,
+                    thinking_effort = ?,
+                    model_thinking_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name.strip(),
+                    protocol.strip().lower(),
+                    base_url.strip(),
+                    final_key,
+                    model.strip(),
+                    json.dumps(clean_models, ensure_ascii=False),
+                    json.dumps(extra_headers or {}, ensure_ascii=False),
+                    1 if use_proxy else 0,
+                    1 if is_active else 0,
+                    1 if final_thinking_enabled else 0,
+                    final_thinking_effort,
+                    json.dumps(final_mt, ensure_ascii=False),
+                    now,
+                    provider_id,
+                ),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         return self.get_provider(provider_id)
 
     def update_provider_thinking(
@@ -1520,10 +1537,11 @@ class Store:
     def get_provider_usage_summary(
         self,
         *,
+        provider_id: int | None = None,
         tz_name: str = "Asia/Shanghai",
         now: datetime | None = None,
     ) -> dict[int, dict[str, Any]]:
-        """Aggregate local token & request counts per provider_id (total, today, month, by_model)."""
+        """Aggregate local token & request counts per provider_id in a single GROUP BY scan."""
         tz = get_zone(tz_name)
         now_local = ensure_utc(now).astimezone(tz)
         today_start_utc = _iso(now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)) or ""
@@ -1541,11 +1559,27 @@ class Store:
             }
 
         summary: dict[int, dict[str, Any]] = {}
+        where_sql = "provider_id = ?" if provider_id is not None else "provider_id IS NOT NULL"
+        params: list[Any] = [
+            today_start_utc,
+            today_start_utc,
+            today_start_utc,
+            today_start_utc,
+            today_start_utc,
+            month_start_utc,
+            month_start_utc,
+            month_start_utc,
+            month_start_utc,
+            month_start_utc,
+        ]
+        if provider_id is not None:
+            params.append(int(provider_id))
 
         rows = self._conn.execute(
-            """
+            f"""
             SELECT
                 provider_id,
+                model,
                 COUNT(*) AS calls,
                 SUM(prompt_tokens) AS p_tok,
                 SUM(completion_tokens) AS c_tok,
@@ -1563,69 +1597,15 @@ class Store:
                 SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END) AS month_t,
                 MAX(created_at) AS last_used_at
             FROM llm_usage_logs
-            WHERE provider_id IS NOT NULL
-            GROUP BY provider_id
+            WHERE {where_sql}
+            GROUP BY provider_id, model
+            ORDER BY t_tok DESC, calls DESC
             """,
-            (
-                today_start_utc,
-                today_start_utc,
-                today_start_utc,
-                today_start_utc,
-                today_start_utc,
-                month_start_utc,
-                month_start_utc,
-                month_start_utc,
-                month_start_utc,
-                month_start_utc,
-            ),
+            params,
         ).fetchall()
 
         for r in rows:
             pid = int(r["provider_id"])
-            summary[pid] = {
-                "total": {
-                    "calls": int(r["calls"] or 0),
-                    "prompt_tokens": int(r["p_tok"] or 0),
-                    "completion_tokens": int(r["c_tok"] or 0),
-                    "reasoning_tokens": int(r["r_tok"] or 0),
-                    "total_tokens": int(r["t_tok"] or 0),
-                },
-                "today": {
-                    "calls": int(r["today_calls"] or 0),
-                    "prompt_tokens": int(r["today_p"] or 0),
-                    "completion_tokens": int(r["today_c"] or 0),
-                    "reasoning_tokens": int(r["today_r"] or 0),
-                    "total_tokens": int(r["today_t"] or 0),
-                },
-                "month": {
-                    "calls": int(r["month_calls"] or 0),
-                    "prompt_tokens": int(r["month_p"] or 0),
-                    "completion_tokens": int(r["month_c"] or 0),
-                    "reasoning_tokens": int(r["month_r"] or 0),
-                    "total_tokens": int(r["month_t"] or 0),
-                },
-                "by_model": [],
-                "last_used_at": str(r["last_used_at"] or ""),
-            }
-
-        mrows = self._conn.execute(
-            """
-            SELECT
-                provider_id,
-                model,
-                COUNT(*) AS calls,
-                SUM(prompt_tokens) AS p_tok,
-                SUM(completion_tokens) AS c_tok,
-                SUM(reasoning_tokens) AS r_tok,
-                SUM(total_tokens) AS t_tok
-            FROM llm_usage_logs
-            WHERE provider_id IS NOT NULL
-            GROUP BY provider_id, model
-            ORDER BY t_tok DESC, calls DESC
-            """
-        ).fetchall()
-        for mr in mrows:
-            pid = int(mr["provider_id"])
             entry = summary.setdefault(
                 pid,
                 {
@@ -1636,14 +1616,44 @@ class Store:
                     "last_used_at": "",
                 },
             )
+            calls = int(r["calls"] or 0)
+            p_tok = int(r["p_tok"] or 0)
+            c_tok = int(r["c_tok"] or 0)
+            r_tok = int(r["r_tok"] or 0)
+            t_tok = int(r["t_tok"] or 0)
+            tot = entry["total"]
+            tot["calls"] += calls
+            tot["prompt_tokens"] += p_tok
+            tot["completion_tokens"] += c_tok
+            tot["reasoning_tokens"] += r_tok
+            tot["total_tokens"] += t_tok
+
+            tod = entry["today"]
+            tod["calls"] += int(r["today_calls"] or 0)
+            tod["prompt_tokens"] += int(r["today_p"] or 0)
+            tod["completion_tokens"] += int(r["today_c"] or 0)
+            tod["reasoning_tokens"] += int(r["today_r"] or 0)
+            tod["total_tokens"] += int(r["today_t"] or 0)
+
+            mon = entry["month"]
+            mon["calls"] += int(r["month_calls"] or 0)
+            mon["prompt_tokens"] += int(r["month_p"] or 0)
+            mon["completion_tokens"] += int(r["month_c"] or 0)
+            mon["reasoning_tokens"] += int(r["month_r"] or 0)
+            mon["total_tokens"] += int(r["month_t"] or 0)
+
+            last_used = str(r["last_used_at"] or "")
+            if last_used > entry["last_used_at"]:
+                entry["last_used_at"] = last_used
+
             entry["by_model"].append(
                 {
-                    "model": str(mr["model"]),
-                    "calls": int(mr["calls"] or 0),
-                    "prompt_tokens": int(mr["p_tok"] or 0),
-                    "completion_tokens": int(mr["c_tok"] or 0),
-                    "reasoning_tokens": int(mr["r_tok"] or 0),
-                    "total_tokens": int(mr["t_tok"] or 0),
+                    "model": str(r["model"]),
+                    "calls": calls,
+                    "prompt_tokens": p_tok,
+                    "completion_tokens": c_tok,
+                    "reasoning_tokens": r_tok,
+                    "total_tokens": t_tok,
                 }
             )
         return summary
@@ -1661,36 +1671,44 @@ class Store:
         if existing is None:
             return None
         now = _iso(datetime.now(timezone.utc)) or ""
-        self._conn.execute("UPDATE llm_providers SET is_active = 0")
-        if model is not None and model.strip():
-            m = model.strip()
-            models = list(existing.models)
-            if m not in models:
-                models.insert(0, m)
-            self._conn.execute(
-                "UPDATE llm_providers SET is_active = 1, model = ?, models_json = ?, updated_at = ? WHERE id = ?",
-                (m, json.dumps(models, ensure_ascii=False), now, provider_id),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE llm_providers SET is_active = 1, updated_at = ? WHERE id = ?",
-                (now, provider_id),
-            )
-        self._conn.commit()
+        try:
+            self._conn.execute("UPDATE llm_providers SET is_active = 0")
+            if model is not None and model.strip():
+                m = model.strip()
+                models = list(existing.models)
+                if m not in models:
+                    models.insert(0, m)
+                self._conn.execute(
+                    "UPDATE llm_providers SET is_active = 1, model = ?, models_json = ?, updated_at = ? WHERE id = ?",
+                    (m, json.dumps(models, ensure_ascii=False), now, provider_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE llm_providers SET is_active = 1, updated_at = ? WHERE id = ?",
+                    (now, provider_id),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         return self.get_provider(provider_id)
 
     def delete_provider(self, provider_id: int) -> bool:
         existing = self.get_provider(provider_id)
         if existing is None:
             return False
-        self._conn.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
-        self._conn.execute("DELETE FROM llm_usage_logs WHERE provider_id = ?", (provider_id,))
-        self._conn.execute("UPDATE chat_settings SET memory_provider_id = NULL WHERE memory_provider_id = ?", (provider_id,))
-        if existing.is_active:
-            next_row = self._conn.execute("SELECT id FROM llm_providers ORDER BY id ASC LIMIT 1").fetchone()
-            if next_row:
-                self._conn.execute("UPDATE llm_providers SET is_active = 1 WHERE id = ?", (int(next_row["id"]),))
-        self._conn.commit()
+        try:
+            self._conn.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
+            self._conn.execute("DELETE FROM llm_usage_logs WHERE provider_id = ?", (provider_id,))
+            self._conn.execute("UPDATE chat_settings SET memory_provider_id = NULL WHERE memory_provider_id = ?", (provider_id,))
+            if existing.is_active:
+                next_row = self._conn.execute("SELECT id FROM llm_providers ORDER BY id ASC LIMIT 1").fetchone()
+                if next_row:
+                    self._conn.execute("UPDATE llm_providers SET is_active = 1 WHERE id = ?", (int(next_row["id"]),))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         return True
 
     # -------------------- Chat Settings & History --------------------
@@ -1996,6 +2014,15 @@ class Store:
         self._conn.commit()
         return payload
 
+    def get_today_total_tokens(self, *, tz_name: str = "Asia/Shanghai", now: datetime | None = None) -> int:
+        """Fast index-backed query for today's total LLM tokens without scanning chat_messages."""
+        start_utc, _, _ = self._local_day_bounds(tz_name, now)
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(total_tokens), 0) AS toks FROM llm_usage_logs WHERE created_at >= ?",
+            (start_utc,),
+        ).fetchone()
+        return int(row["toks"] or 0) if row else 0
+
     def get_today_usage_stats(self, *, tz_name: str = "Asia/Shanghai", now: datetime | None = None) -> dict[str, Any]:
         start_utc, today_str, _ = self._local_day_bounds(tz_name, now)
         row = self._conn.execute(
@@ -2057,28 +2084,33 @@ class Store:
         keep_max: int = 2000,
     ) -> None:
         now = _iso(datetime.now(timezone.utc)) or ""
-        self._conn.execute(
-            """
-            INSERT INTO chat_messages (session_key, role, content, provider_name, model, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (session_key, role, content, provider_name, model, now),
-        )
-        if keep_max > 0:
+        try:
             self._conn.execute(
                 """
-                DELETE FROM chat_messages
-                WHERE session_key = ?
-                  AND id NOT IN (
-                      SELECT id FROM chat_messages
-                      WHERE session_key = ?
-                      ORDER BY id DESC
-                      LIMIT ?
-                  )
+                INSERT INTO chat_messages (session_key, role, content, provider_name, model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (session_key, session_key, keep_max),
+                (session_key, role, content, provider_name, model, now),
             )
-        self._conn.commit()
+            if keep_max > 0:
+                cutoff = self._conn.execute(
+                    """
+                    SELECT id FROM chat_messages
+                    WHERE session_key = ?
+                    ORDER BY id DESC
+                    LIMIT 1 OFFSET ?
+                    """,
+                    (session_key, keep_max),
+                ).fetchone()
+                if cutoff is not None:
+                    self._conn.execute(
+                        "DELETE FROM chat_messages WHERE session_key = ? AND id <= ?",
+                        (session_key, int(cutoff["id"])),
+                    )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def get_chat_history(self, session_key: str, *, limit_messages: int = 20) -> list[ChatMessage]:
         if limit_messages <= 0:
@@ -2183,29 +2215,33 @@ class Store:
         """Set or clear (when blank) a custom human-readable remark for a session_key."""
         skey = session_key.strip()
         clean = " ".join((label or "").split())[:60]
-        if clean:
-            now = _iso(datetime.now(timezone.utc)) or ""
-            self._conn.execute(
-                """
-                INSERT INTO session_labels (session_key, label, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(session_key) DO UPDATE SET
-                    label = excluded.label,
-                    updated_at = excluded.updated_at
-                """,
-                (skey, clean, now),
-            )
-        else:
-            self._conn.execute("DELETE FROM session_labels WHERE session_key = ?", (skey,))
-
-        if ":" in skey:
-            ttype, tid = skey.split(":", 1)
-            if ttype in ("c2c", "group", "channel") and tid:
+        try:
+            if clean:
+                now = _iso(datetime.now(timezone.utc)) or ""
                 self._conn.execute(
-                    "UPDATE subscribers SET label = ? WHERE target_type = ? AND target_id = ?",
-                    (clean, ttype, tid),
+                    """
+                    INSERT INTO session_labels (session_key, label, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(session_key) DO UPDATE SET
+                        label = excluded.label,
+                        updated_at = excluded.updated_at
+                    """,
+                    (skey, clean, now),
                 )
-        self._conn.commit()
+            else:
+                self._conn.execute("DELETE FROM session_labels WHERE session_key = ?", (skey,))
+
+            if ":" in skey:
+                ttype, tid = skey.split(":", 1)
+                if ttype in ("c2c", "group", "channel") and tid:
+                    self._conn.execute(
+                        "UPDATE subscribers SET label = ? WHERE target_type = ? AND target_id = ?",
+                        (clean, ttype, tid),
+                    )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         return clean
 
     def list_chat_sessions(self) -> list[dict[str, Any]]:
@@ -2298,18 +2334,22 @@ class Store:
             )
 
     def clear_chat_history(self, session_key: str | None = None) -> int:
-        self._snapshot_familiarity_before_clear(session_key)
-        if session_key:
-            cur = self._conn.execute("DELETE FROM chat_messages WHERE session_key = ?", (session_key,))
-            # Keep familiarity counters & long-term persona_note across /clear; reset message cursor & rolling summary
-            self._conn.execute(
-                "UPDATE memory_cursor SET last_message_id = 0, rolling_summary = '', summary_through_id = 0 WHERE session_key = ?",
-                (session_key,),
-            )
-        else:
-            cur = self._conn.execute("DELETE FROM chat_messages")
-            self._conn.execute("UPDATE memory_cursor SET last_message_id = 0, rolling_summary = '', summary_through_id = 0")
-        self._conn.commit()
+        try:
+            self._snapshot_familiarity_before_clear(session_key)
+            if session_key:
+                cur = self._conn.execute("DELETE FROM chat_messages WHERE session_key = ?", (session_key,))
+                # Keep familiarity counters & long-term persona_note across /clear; reset message cursor & rolling summary
+                self._conn.execute(
+                    "UPDATE memory_cursor SET last_message_id = 0, rolling_summary = '', summary_through_id = 0 WHERE session_key = ?",
+                    (session_key,),
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM chat_messages")
+                self._conn.execute("UPDATE memory_cursor SET last_message_id = 0, rolling_summary = '', summary_through_id = 0")
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         return int(cur.rowcount)
 
     # -------------------- User Long-Term Memories (L1 Profile + L2 Episodes + L3 Recall) --------------------
@@ -2406,44 +2446,48 @@ class Store:
             row = self._conn.execute("SELECT * FROM user_memories WHERE id = ?", (int(existing["id"]),)).fetchone()
             return self._row_to_memory(row) if row else None
 
-        cur = self._conn.execute(
-            """
-            INSERT INTO user_memories (session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-            """,
-            (skey, clean, k, ev_date, fu, now, now),
-        )
-        mid = int(cur.lastrowid or 0)
-        if k == "fact" and max_per_session > 0:
-            self._conn.execute(
+        try:
+            cur = self._conn.execute(
                 """
-                DELETE FROM user_memories
-                WHERE session_key = ? AND kind = 'fact' AND archived = 0
-                  AND id NOT IN (
-                      SELECT id FROM user_memories
-                      WHERE session_key = ? AND kind = 'fact' AND archived = 0
-                      ORDER BY updated_at DESC, id DESC
-                      LIMIT ?
-                  )
+                INSERT INTO user_memories (session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?)
                 """,
-                (skey, skey, max_per_session),
+                (skey, clean, k, ev_date, fu, now, now),
             )
-        elif k == "episode":
-            # Keep top 20 active episodes; archive older ones for L3 recall instead of deleting
-            self._conn.execute(
-                """
-                UPDATE user_memories SET archived = 1, follow_up = 0
-                WHERE session_key = ? AND kind = 'episode' AND archived = 0
-                  AND id NOT IN (
-                      SELECT id FROM user_memories
-                      WHERE session_key = ? AND kind = 'episode' AND archived = 0
-                      ORDER BY follow_up DESC, event_date DESC, updated_at DESC, id DESC
-                      LIMIT 20
-                  )
-                """,
-                (skey, skey),
-            )
-        self._conn.commit()
+            mid = int(cur.lastrowid or 0)
+            if k == "fact" and max_per_session > 0:
+                self._conn.execute(
+                    """
+                    DELETE FROM user_memories
+                    WHERE session_key = ? AND kind = 'fact' AND archived = 0
+                      AND id NOT IN (
+                          SELECT id FROM user_memories
+                          WHERE session_key = ? AND kind = 'fact' AND archived = 0
+                          ORDER BY updated_at DESC, id DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (skey, skey, max_per_session),
+                )
+            elif k == "episode":
+                # Keep top 20 active episodes; archive older ones for L3 recall instead of deleting
+                self._conn.execute(
+                    """
+                    UPDATE user_memories SET archived = 1, follow_up = 0
+                    WHERE session_key = ? AND kind = 'episode' AND archived = 0
+                      AND id NOT IN (
+                          SELECT id FROM user_memories
+                          WHERE session_key = ? AND kind = 'episode' AND archived = 0
+                          ORDER BY follow_up DESC, event_date DESC, updated_at DESC, id DESC
+                          LIMIT 20
+                      )
+                    """,
+                    (skey, skey),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
         row = self._conn.execute("SELECT * FROM user_memories WHERE id = ?", (mid,)).fetchone()
         return self._row_to_memory(row) if row else None
 
@@ -2495,15 +2539,20 @@ class Store:
             )
             self._conn.commit()
         except sqlite3.IntegrityError:
+            self._conn.rollback()
             # Target text duplicates another row in this session: remove the superseded row cleanly
             dup = self._conn.execute(
                 "SELECT id FROM user_memories WHERE session_key = ? AND LOWER(fact) = LOWER(?) AND id != ? LIMIT 1",
                 (str(row["session_key"]), new_fact, int(memory_id)),
             ).fetchone()
             if dup:
-                self._conn.execute("DELETE FROM user_memories WHERE id = ?", (int(memory_id),))
-                self._conn.execute("UPDATE user_memories SET updated_at = ?, archived = ? WHERE id = ?", (now, new_arch, int(dup["id"])))
-                self._conn.commit()
+                try:
+                    self._conn.execute("DELETE FROM user_memories WHERE id = ?", (int(memory_id),))
+                    self._conn.execute("UPDATE user_memories SET updated_at = ?, archived = ? WHERE id = ?", (now, new_arch, int(dup["id"])))
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
                 memory_id = int(dup["id"])
             else:
                 raise
@@ -2829,17 +2878,21 @@ class Store:
         )
         aff_tier, aff_label = affinity_tier(aff)
 
-        # Backfill seamlessly for historical sessions created before memory_cursor existed
-        hist = self._conn.execute(
-            """
-            SELECT COUNT(*) AS u_cnt, COUNT(DISTINCT substr(created_at, 1, 10)) AS d_cnt
-            FROM chat_messages
-            WHERE session_key = ? AND role = 'user'
-            """,
-            (skey,),
-        ).fetchone()
-        days = max(c_days, int(hist["d_cnt"] or 0) if hist else 0)
-        turns = max(c_turns, int(hist["u_cnt"] or 0) if hist else 0)
+        # Backfill seamlessly only when memory_cursor has not yet tracked turns for this session
+        if c_turns > 0 and c_days > 0:
+            days = c_days
+            turns = c_turns
+        else:
+            hist = self._conn.execute(
+                """
+                SELECT COUNT(*) AS u_cnt, COUNT(DISTINCT substr(created_at, 1, 10)) AS d_cnt
+                FROM chat_messages
+                WHERE session_key = ? AND role = 'user'
+                """,
+                (skey,),
+            ).fetchone()
+            days = max(c_days, int(hist["d_cnt"] or 0) if hist else 0)
+            turns = max(c_turns, int(hist["u_cnt"] or 0) if hist else 0)
         if days >= 10 or turns >= 60:
             level, label = "close", "老铁"
         elif days >= 3 or turns >= 15:
@@ -2866,7 +2919,12 @@ class Store:
             "affinity_label": aff_label,
         }
         if window_messages is not None:
-            out["overflow_count"] = self.count_overflow_messages(skey, window_messages=window_messages)
+            win = max(0, int(window_messages))
+            ov_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_key = ? AND id > ?",
+                (skey, summary_through_id),
+            ).fetchone()
+            out["overflow_count"] = max(0, (int(ov_row["cnt"] or 0) if ov_row else 0) - win)
         return out
 
     def get_uncurated_messages(self, session_key: str, *, limit: int = 40) -> list[ChatMessage]:
@@ -2996,6 +3054,7 @@ class Store:
         lim_m = max(1, int(limit_messages))
 
         fts_toks = [t for t in toks if len(t) >= 3]
+        fts_failed = False
         if self._fts_enabled and fts_toks:
             match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in fts_toks)
             try:
@@ -3021,9 +3080,9 @@ class Store:
                     if len(msgs_out) >= lim_m:
                         break
             except sqlite3.OperationalError:
-                pass
+                fts_failed = True
 
-        short_toks = [t for t in toks if len(t) == 2] if self._fts_enabled else toks
+        short_toks = toks if (not self._fts_enabled or fts_failed) else [t for t in toks if len(t) == 2]
         if short_toks and len(msgs_out) < lim_m:
             m_ors = " OR ".join("INSTR(LOWER(content), LOWER(?)) > 0" for _ in short_toks)
             rows2 = self._conn.execute(
@@ -3169,6 +3228,7 @@ class Store:
             )
             self._conn.commit()
         except Exception:
+            self._conn.rollback()
             dest.unlink(missing_ok=True)
             raise
 

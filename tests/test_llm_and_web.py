@@ -2949,3 +2949,254 @@ async def test_openai_responses_protocol_and_web_ui(tmp_path: Path) -> None:
             assert cr.status_code == 200 and cr.json()["provider"]["protocol"] == "openai_responses"
         finally:
             await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_ponytail_perf_memory_and_safety_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import gzip
+    import sqlite3
+    from tinyrobots.config import SourceConfig
+    from tinyrobots.fetchers import create_fetcher
+    from tinyrobots.fetchers.base import MAX_RESPONSE_BYTES
+    from tinyrobots.llm import LLMError, download_image_as_input
+    from tinyrobots.weather import DayForecast, WeatherReport, fetch_weather
+    from tinyrobots.web.auth import LoginRateLimiter
+
+    # 1. LoginRateLimiter never allocates on read and caps tracked IPs
+    lim = LoginRateLimiter(max_failures=3, window_seconds=60, max_ips=64)
+    for i in range(100):
+        assert lim.retry_after_seconds(f"10.0.0.{i}", now=100.0) == 0
+    assert len(lim._failures) == 0
+    for i in range(120):
+        lim.record_failure(f"192.0.2.{i}", now=100.0)
+    assert len(lim._failures) <= 64
+    assert lim.retry_after_seconds("192.0.2.119", now=200.0) == 0
+    assert "192.0.2.119" not in lim._failures
+
+    # 2. Store rollback on IntegrityError keeps existing active provider intact
+    cfg = Config(
+        app=AppSettings(db_path=tmp_path / "pony.db", timezone="Asia/Shanghai"),
+        qq=QQSettings(mode="websocket", app_id="1001", client_secret="sec", dry_run=True),
+        web=WebSettings(enabled=True, host="127.0.0.1", port=18099, admin_password="pw", session_secret="s" * 32),
+        behavior=BehaviorSettings(),
+        sources=[],
+        config_path=tmp_path / "config.yaml",
+    )
+    seen_sys: list[str] = []
+
+    def mock_llm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_sys.append(str(body["messages"][0]["content"]))
+        return httpx.Response(200, json={"model": "gpt-4o", "choices": [{"message": {"role": "assistant", "content": "冷飕飕的，多穿点！"}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_llm_handler)) as mock_lc:
+        svc = MonitorService(cfg, llm_client=LLMClient(direct_client=mock_lc))
+        try:
+            p1 = svc.store.create_provider(name="Main", protocol="openai", base_url="https://m.test/v1", api_key="k", model="gpt-4o", set_active=True)
+            with pytest.raises(sqlite3.IntegrityError):
+                svc.store.create_provider(name="Main", protocol="openai", base_url="https://other.test/v1", api_key="k2", model="gpt-4o", set_active=True)
+            # Unrelated commit must NOT commit a dangling is_active=0
+            svc.store.append_chat_message("c2c:u1", "user", "hi")
+            active = svc.store.get_active_provider()
+            assert active is not None and active.id == p1.id and active.is_active is True
+
+            # 3. Single-scan usage summary & fast get_today_total_tokens
+            svc.store.record_llm_usage(provider_id=p1.id, provider_name="Main", model="gpt-4o", prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            assert svc.store.get_today_total_tokens() == 15
+            u_one = svc.store.get_provider_usage_summary(provider_id=p1.id)
+            assert u_one[p1.id]["total"]["total_tokens"] == 15 and u_one[p1.id]["by_model"][0]["model"] == "gpt-4o"
+
+            # 4. Web GZipMiddleware, ETag 304 revalidation & Cache-Control: no-cache
+            tc = TestClient(create_web_app(svc))
+            r_idx = tc.get("/", headers={"Accept-Encoding": "gzip"})
+            assert r_idx.status_code == 200 and r_idx.headers.get("cache-control") == "no-cache"
+            assert r_idx.headers.get("content-encoding") == "gzip"
+            etag = r_idx.headers.get("etag")
+            assert etag
+            r_304 = tc.get("/", headers={"If-None-Match": etag})
+            assert r_304.status_code == 304
+
+            # 4b. get_session_familiarity(window_messages=0) matches count_overflow_messages
+            assert (
+                svc.store.get_session_familiarity("c2c:u1", window_messages=0)["overflow_count"]
+                == svc.store.count_overflow_messages("c2c:u1", window_messages=0)
+                == 1
+            )
+
+            # 5. compose_weather_message with empty system_prompt (DEFAULT_SYSTEM_PROMPT import fix)
+            cs = svc.store.get_chat_settings()
+            svc.store.save_chat_settings(
+                enabled=cs.enabled,
+                system_prompt="   ",
+                temperature=cs.temperature,
+                max_tokens=cs.max_tokens,
+                history_turns=cs.history_turns,
+                timeout_seconds=cs.timeout_seconds,
+                inject_reset_context=cs.inject_reset_context,
+            )
+            rep = WeatherReport("测试区", 5.0, 0.0, 50, "晴", "☀️", DayForecast("2026-12-15", 0, "晴", "☀️", 8.0, 0.0, 0, 0.0, 5.0))
+            fb_txt = await svc.chat_service.compose_weather_message(
+                "c2c:u1", rep, scene="query", mode="daily", notify_time="07:00", enabled=True, fallback="FB"
+            )
+            assert "冷飕飕的" in fb_txt and seen_sys and "坤坤" in seen_sys[-1]
+        finally:
+            await svc.close()
+
+    # 6. download_image_as_input blocks SSRF redirect to 127.0.0.1
+    def _mock_disallowed(host: str) -> bool:
+        return host in ("127.0.0.1", "localhost")
+
+    monkeypatch.setattr("tinyrobots.llm._is_disallowed_ip_host", _mock_disallowed)
+
+    def ssrf_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "cdn.example.com":
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret.png"})
+        return httpx.Response(200, content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ssrf_handler)) as c:
+        with pytest.raises(LLMError, match="内网|本地"):
+            await download_image_as_input(c, "https://cdn.example.com/pic.png")
+    monkeypatch.undo()
+
+    # 7. BaseFetcher streaming cap & gzip response handling + weather 0.0°C apparent temp
+    gz_payload = gzip.compress(b'[{"id": 1, "title": "hello", "content": "world", "url": "https://v2ex.com/t/1", "created": 1700000000}]')
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        if "gzip" in str(request.url):
+            return httpx.Response(200, content=gz_payload, headers={"Content-Encoding": "gzip", "Content-Type": "application/json"})
+        if "huge" in str(request.url):
+            return httpx.Response(200, content=b"x" * 16, headers={"Content-Length": str(MAX_RESPONSE_BYTES + 10)})
+        if "api.open-meteo.com" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "current": {"temperature_2m": 3.5, "apparent_temperature": 0.0, "relative_humidity_2m": 40, "weather_code": 0},
+                    "daily": {
+                        "time": ["2026-12-15", "2026-12-16"],
+                        "weather_code": [0],  # intentionally shorter than dates to verify bounds check
+                        "temperature_2m_max": [5.0],
+                        "temperature_2m_min": [0.0],
+                        "precipitation_probability_max": [0],
+                        "precipitation_sum": [0.0],
+                        "wind_speed_10m_max": [5.0],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream_handler)) as fc:
+        f_gz = create_fetcher(SourceConfig(name="v_gz", label="v", type="v2ex", tier="community", url="https://t.test/gzip"))
+        res_gz = await f_gz.fetch(fc)
+        assert res_gz.error is None and res_gz.raw_count == 1
+        f_big = create_fetcher(SourceConfig(name="v_big", label="v", type="v2ex", tier="community", url="https://t.test/huge"))
+        res_big = await f_big.fetch(fc)
+        assert res_big.error is not None and "too large" in res_big.error
+
+        wrep = await fetch_weather(fc, 39.9, 116.4, location_name="测试")
+        assert wrep.current_temp == 3.5 and wrep.apparent_temp == 0.0 and wrep.tomorrow is None
+
+    # 8. WeakKeyDictionary geocode cache does not leak across GC'd clients, and _is_disallowed_ip_host blocks CGNAT
+    import gc
+    from tinyrobots.llm import _is_disallowed_ip_host
+    from tinyrobots.weather import _GEOCODE_CACHE, geocode_location
+
+    assert _is_disallowed_ip_host("100.64.0.1") is True
+
+    def geo_h(label: str):
+        def _h(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"results": [{"name": label, "admin1": "", "country_code": "CN", "latitude": 1.0, "longitude": 2.0}]})
+        return _h
+
+    gc.collect()
+    base_geo_clients = len(_GEOCODE_CACHE)
+    c_temp = httpx.AsyncClient(transport=httpx.MockTransport(geo_h("Alpha")))
+    g_a = await geocode_location(c_temp, "TestCity")
+    assert g_a.name == "Alpha"
+    assert len(_GEOCODE_CACHE) == base_geo_clients + 1
+    await c_temp.aclose()
+    del c_temp
+    gc.collect()
+    assert len(_GEOCODE_CACHE) == base_geo_clients
+    async with httpx.AsyncClient(transport=httpx.MockTransport(geo_h("Beta"))) as c_new:
+        g_b = await geocode_location(c_new, "TestCity")
+        assert g_b.name == "Beta"
+    del c_new
+    gc.collect()
+    assert len(_GEOCODE_CACHE) == base_geo_clients
+
+    # 9. _no_thinking_models is scoped by desired_effort and only caches after retry succeeds
+    gem_calls: list[dict] = []
+
+    def gem_h(request: httpx.Request) -> httpx.Response:
+        b = json.loads(request.content.decode("utf-8"))
+        gem_calls.append(b)
+        tcfg = (b.get("generationConfig") or {}).get("thinkingConfig")
+        if tcfg == {"thinkingBudget": 0}:
+            return httpx.Response(400, json={"error": {"message": "thinkingBudget 0 unsupported"}})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gem_h)) as gc_client:
+        g_llm = LLMClient(direct_client=gc_client)
+        g_off = LLMProvider(id=1, name="G", protocol="gemini", base_url="https://g.test", api_key="k", model="gemini-2.5-pro", thinking_enabled=False)
+        g_med = LLMProvider(id=1, name="G", protocol="gemini", base_url="https://g.test", api_key="k", model="gemini-2.5-pro", thinking_enabled=True, thinking_effort="medium")
+        await g_llm.chat(g_off, [{"role": "user", "content": "hi"}])
+        await g_llm.chat(g_med, [{"role": "user", "content": "hi"}])
+        # Second call (medium) MUST still include thinkingConfig despite 'off' failing earlier!
+        assert "thinkingConfig" in gem_calls[-1]["generationConfig"]
+
+    # 10. Debounce preserves external task cancellation (does not swallow CancelledError)
+    cfg2 = Config(
+        app=AppSettings(db_path=tmp_path / "deb.db", timezone="Asia/Shanghai"),
+        qq=QQSettings(mode="websocket", app_id="1001", client_secret="sec", dry_run=True),
+        web=WebSettings(enabled=False, host="127.0.0.1", port=18099, admin_password="pw", session_secret="s" * 32),
+        behavior=BehaviorSettings(),
+        sources=[],
+        config_path=tmp_path / "config.yaml",
+    )
+    svc2 = MonitorService(cfg2)
+    try:
+        ch = CommandHandler(svc2, bubble_delay=False, debounce_enabled=True)
+        payload = {"t": "C2C_MESSAGE_CREATE", "d": {"id": "m1", "content": "hello", "author": {"user_openid": "u1"}}}
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ch.handle_dispatch(payload), timeout=0.05)
+        await ch.close()
+    finally:
+        await svc2.close()
+
+    # 11. QQBotClient.send_image skips image_loader on valid cache hit, and invokes loader on stale cache rejection
+    loader_calls = 0
+    sent_infos: list[str] = []
+
+    def qq_img_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/getAppAccessToken"):
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 7200})
+        if request.url.path.endswith("/files"):
+            body = json.loads(request.content.decode("utf-8"))
+            assert body.get("file_data")  # must not upload empty bytes
+            return httpx.Response(200, json={"file_info": "fresh_fi", "ttl": 3600})
+        if request.url.path.endswith("/messages"):
+            body = json.loads(request.content.decode("utf-8"))
+            fi = body["media"]["file_info"]
+            sent_infos.append(fi)
+            if fi == "stale_fi":
+                return httpx.Response(400, json={"code": 40001, "message": "expired file_info"})
+            return httpx.Response(200, json={"id": "msg_ok"})
+        return httpx.Response(404)
+
+    async def _load_img() -> bytes:
+        nonlocal loader_calls
+        loader_calls += 1
+        return b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(qq_img_handler)) as qq_hc:
+        qc = QQBotClient(QQSettings(mode="websocket", app_id="1001", client_secret="sec", dry_run=False), client=qq_hc)
+        tgt = PushTarget("c2c", "u1")
+        # Seed warm cache -> loader must NOT be called
+        qc._media_cache[("c2c", "u1", "k1")] = (1e18, "good_fi")
+        await qc.send_image(tgt, image_loader=_load_img, cache_key="k1")
+        assert loader_calls == 0 and sent_infos == ["good_fi"]
+        # Seed stale cache -> first send fails, retries by invoking loader and uploading real bytes
+        qc._media_cache[("c2c", "u1", "k2")] = (1e18, "stale_fi")
+        await qc.send_image(tgt, image_loader=_load_img, cache_key="k2")
+        assert loader_calls == 1 and sent_infos == ["good_fi", "stale_fi", "fresh_fi"]

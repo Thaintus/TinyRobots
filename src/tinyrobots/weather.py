@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+import time
+import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -60,6 +63,11 @@ WEATHER_MODE_LABELS = {
 _TIME_COLON_RE = re.compile(r"^(\d{1,2})\s*[:：]\s*(\d{2})$")
 _TIME_CN_RE = re.compile(r"^(\d{1,2})点(?:(半)|(\d{1,2})分?)?$")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_GEOCODE_CACHE: weakref.WeakKeyDictionary[httpx.AsyncClient, OrderedDict[str, tuple[float, GeoLocation]]] = (
+    weakref.WeakKeyDictionary()
+)
+_GEOCODE_CACHE_TTL = 86400.0
+_GEOCODE_CACHE_MAX = 64
 
 
 class WeatherError(RuntimeError):
@@ -260,11 +268,39 @@ async def geocode_location(
     if not clean:
         raise WeatherError("请提供有效的城市或地区名称")
 
+    q_key = clean.lower()
+    client_cache: OrderedDict[str, tuple[float, GeoLocation]] | None = None
+    try:
+        client_cache = _GEOCODE_CACHE.get(client)
+        if client_cache is not None:
+            cached = client_cache.get(q_key)
+            if cached is not None:
+                if cached[0] > time.monotonic():
+                    client_cache.move_to_end(q_key)
+                    return cached[1]
+                client_cache.pop(q_key, None)
+    except TypeError:
+        client_cache = None
+
+    def _store_geo(geo: GeoLocation) -> GeoLocation:
+        try:
+            bucket = _GEOCODE_CACHE.get(client)
+            if bucket is None:
+                bucket = OrderedDict()
+                _GEOCODE_CACHE[client] = bucket
+            bucket[q_key] = (time.monotonic() + _GEOCODE_CACHE_TTL, geo)
+            bucket.move_to_end(q_key)
+            while len(bucket) > _GEOCODE_CACHE_MAX:
+                bucket.popitem(last=False)
+        except TypeError:
+            pass
+        return geo
+
     has_cjk = bool(_CJK_RE.search(clean))
     if has_cjk:
         nom = await _geocode_nominatim(client, clean, has_cjk=True, timeout_seconds=timeout_seconds)
         if nom is not None:
-            return nom
+            return _store_geo(nom)
 
     candidates = [clean]
     simplified = _simplify_cn_place(clean)
@@ -299,7 +335,7 @@ async def geocode_location(
         if not has_cjk:
             nom = await _geocode_nominatim(client, clean, has_cjk=False, timeout_seconds=timeout_seconds)
             if nom is not None:
-                return nom
+                return _store_geo(nom)
         raise WeatherError(f"没找到「{clean}」这个地方，换个常见城市或市区名试试（例如：深圳南山区、杭州余杭区、北京朝阳区）")
 
     picked = results[0]
@@ -312,13 +348,15 @@ async def geocode_location(
     name = str(picked.get("name") or clean).strip()
     admin1 = str(picked.get("admin1") or "").strip()
     cc = str(picked.get("country_code") or "").strip().upper()
-    return GeoLocation(
-        name=name,
-        display_name=_format_display_name(name, admin1, cc),
-        latitude=float(picked["latitude"]),
-        longitude=float(picked["longitude"]),
-        country_code=cc,
-        admin1=admin1,
+    return _store_geo(
+        GeoLocation(
+            name=name,
+            display_name=_format_display_name(name, admin1, cc),
+            latitude=float(picked["latitude"]),
+            longitude=float(picked["longitude"]),
+            country_code=cc,
+            admin1=admin1,
+        )
     )
 
 
@@ -369,7 +407,7 @@ async def fetch_weather(
         raise WeatherError("未获取到当日天气预报")
 
     def _day(idx: int) -> DayForecast:
-        wcode = int(codes[idx] or 0)
+        wcode = int(codes[idx]) if idx < len(codes) and codes[idx] is not None else 0
         lbl, emo = wmo_label_emoji(wcode)
         return DayForecast(
             date=str(dates[idx]),
@@ -383,16 +421,22 @@ async def fetch_weather(
             wind_max=float(w_maxs[idx]) if idx < len(w_maxs) and w_maxs[idx] is not None else 0.0,
         )
 
-    cur_lbl, cur_emo = wmo_label_emoji(int(cur.get("weather_code") or 0))
+    cur_code_raw = cur.get("weather_code")
+    cur_lbl, cur_emo = wmo_label_emoji(int(cur_code_raw) if cur_code_raw is not None else 0)
+    cur_t_raw = cur.get("temperature_2m")
+    cur_t = float(cur_t_raw) if cur_t_raw is not None else 0.0
+    app_t_raw = cur.get("apparent_temperature")
+    app_t = float(app_t_raw) if app_t_raw is not None else cur_t
+    hum_raw = cur.get("relative_humidity_2m")
     return WeatherReport(
         location_name=location_name,
-        current_temp=float(cur.get("temperature_2m") or 0.0),
-        apparent_temp=float(cur.get("apparent_temperature") or cur.get("temperature_2m") or 0.0),
-        humidity=int(cur.get("relative_humidity_2m") or 0),
+        current_temp=cur_t,
+        apparent_temp=app_t,
+        humidity=int(hum_raw) if hum_raw is not None else 0,
         current_label=cur_lbl,
         current_emoji=cur_emo,
         today=_day(0),
-        tomorrow=_day(1) if len(dates) > 1 else None,
+        tomorrow=_day(1) if len(dates) > 1 and len(codes) > 1 else None,
     )
 
 

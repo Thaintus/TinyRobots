@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -410,7 +411,10 @@ def _resolve_probe_provider(service: MonitorService, body: ProviderProbeRequest,
 def create_web_app(service: MonitorService, *, include_webhook: bool = False) -> FastAPI:
     """Create FastAPI app hosting the password-protected Web Admin UI and optional QQ Webhook."""
     app = FastAPI(title="TinyRobots Console", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
     limiter = LoginRateLimiter(max_failures=8, window_seconds=300)
+    preview_sem = asyncio.Semaphore(3)
+    index_etag_cache: dict[str, Any] = {"sig": None, "etag": ""}
     install_secret = service.config.web.session_secret or service.store.get_or_create_meta("web_session_secret")
 
     if include_webhook:
@@ -467,11 +471,20 @@ def create_web_app(service: MonitorService, *, include_webhook: bool = False) ->
         return {"status": "ok"}
 
     @app.get("/")
-    async def index() -> FileResponse:
+    async def index(request: Request) -> Response:
+        st = _STATIC_INDEX.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        if index_etag_cache["sig"] != sig:
+            index_etag_cache["sig"] = sig
+            index_etag_cache["etag"] = f'W/"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        etag = str(index_etag_cache["etag"])
+        inm = (request.headers.get("if-none-match") or "").strip()
+        if inm and (inm == "*" or etag in [t.strip() for t in inm.split(",")]):
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
         return FileResponse(
             _STATIC_INDEX,
             media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "no-cache", "ETag": etag},
         )
 
     # -------------------- Auth --------------------
@@ -604,7 +617,7 @@ def create_web_app(service: MonitorService, *, include_webhook: bool = False) ->
             raise HTTPException(status_code=404, detail="供应商不存在")
         logger.info("Updated LLM provider id=%d name=%s model=%s active=%s", updated.id, updated.name, updated.model, updated.is_active)
         tz = service.config.app.timezone
-        usage_map = service.store.get_provider_usage_summary(tz_name=tz)
+        usage_map = service.store.get_provider_usage_summary(provider_id=updated.id, tz_name=tz)
         return {"provider": _provider_with_usage(updated, usage_map, tz)}
 
     @app.patch("/api/providers/{provider_id}/thinking", dependencies=[Depends(require_auth)])
@@ -641,7 +654,7 @@ def create_web_app(service: MonitorService, *, include_webhook: bool = False) ->
             updated.effective_thinking(),
         )
         tz = service.config.app.timezone
-        usage_map = service.store.get_provider_usage_summary(tz_name=tz)
+        usage_map = service.store.get_provider_usage_summary(provider_id=updated.id, tz_name=tz)
         return {"provider": _provider_with_usage(updated, usage_map, tz)}
 
     @app.post("/api/providers/{provider_id}/quota", dependencies=[Depends(require_auth)])
@@ -1050,11 +1063,12 @@ def create_web_app(service: MonitorService, *, include_webhook: bool = False) ->
     @app.get("/api/memes/remote/preview", dependencies=[Depends(require_auth)])
     async def preview_remote_meme(url: str = Query(..., min_length=12, max_length=1200)) -> Response:
         try:
-            raw, mime, _ = await service.remote_memes.download_remote_image(
-                url,
-                max_bytes=MEME_MAX_FILE_BYTES,
-                timeout_seconds=12.0,
-            )
+            async with preview_sem:
+                raw, mime, _ = await service.remote_memes.download_remote_image(
+                    url,
+                    max_bytes=MEME_MAX_FILE_BYTES,
+                    timeout_seconds=12.0,
+                )
         except RemoteMemeError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         return Response(
@@ -1191,7 +1205,7 @@ def create_web_app(service: MonitorService, *, include_webhook: bool = False) ->
         path = service.store.get_meme_path(item)
         if not path.is_file():
             raise HTTPException(status_code=404, detail="表情包文件已丢失")
-        raw = path.read_bytes()
+        raw = await asyncio.to_thread(path.read_bytes)
         img = ImageInput(
             data_b64=base64.b64encode(raw).decode("ascii"),
             mime_type=item.mime_type,

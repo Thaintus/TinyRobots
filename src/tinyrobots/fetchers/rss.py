@@ -71,7 +71,7 @@ class RawFeedEntry:
 
 def parse_feed_xml(raw_bytes: bytes) -> list[RawFeedEntry]:
     """Parse RSS 2.0 / Atom 1.0 XML bytes safely into RawFeedEntry items."""
-    sanitized = _DOCTYPE_RE.sub(b"", raw_bytes)
+    sanitized = _DOCTYPE_RE.sub(b"", raw_bytes) if b"<!" in raw_bytes else raw_bytes
     root = ET.fromstring(sanitized)
     root_name = _local_name(root.tag)
     entries: list[RawFeedEntry] = []

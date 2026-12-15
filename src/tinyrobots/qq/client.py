@@ -4,8 +4,8 @@ import asyncio
 import base64
 import logging
 import time
-from collections import OrderedDict, defaultdict, deque
-from typing import Any
+from collections import OrderedDict, deque
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -36,9 +36,10 @@ class QQApiError(RuntimeError):
 class _PerTargetRateLimiter:
     """Sliding 60-second per-target rate limiter to stay safely under QQ's 20/min cap."""
 
-    def __init__(self, max_per_minute: int) -> None:
+    def __init__(self, max_per_minute: int, *, max_targets: int = 2048) -> None:
         self.max_per_minute = max(1, max_per_minute)
-        self._hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self._max_targets = max(64, max_targets)
+        self._hits: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
         self._lock = asyncio.Lock()
 
     async def acquire(self, key: tuple[str, str]) -> None:
@@ -46,11 +47,19 @@ class _PerTargetRateLimiter:
             wait_seconds = 0.0
             async with self._lock:
                 now = time.monotonic()
-                bucket = self._hits[key]
+                bucket = self._hits.get(key)
+                if bucket is None:
+                    bucket = deque()
+                    self._hits[key] = bucket
+                else:
+                    self._hits.move_to_end(key)
                 while bucket and (now - bucket[0]) >= 60.0:
                     bucket.popleft()
                 if len(bucket) < self.max_per_minute:
                     bucket.append(now)
+                    # Periodically evict oldest idle targets to keep memory bounded
+                    while len(self._hits) > self._max_targets:
+                        self._hits.popitem(last=False)
                     return
                 wait_seconds = max(0.1, 60.0 - (now - bucket[0]))
             await asyncio.sleep(wait_seconds)
@@ -83,7 +92,7 @@ class QQBotClient:
         )
         self._owns_tokens = token_manager is None
         self._limiter = _PerTargetRateLimiter(settings.max_messages_per_minute)
-        self._msg_seq: dict[str, int] = {}
+        self._msg_seq: OrderedDict[str, int] = OrderedDict()
         # Cache uploaded rich-media file_info per (target_type, target_id, cache_key) until TTL expires
         self._media_cache: OrderedDict[tuple[str, str, str], tuple[float, str]] = OrderedDict()
 
@@ -94,11 +103,28 @@ class QQBotClient:
             await self._client.aclose()
 
     def _next_msg_seq(self, msg_id: str) -> int:
-        if len(self._msg_seq) > 2000:
-            self._msg_seq.clear()
         seq = self._msg_seq.get(msg_id, 0) + 1
         self._msg_seq[msg_id] = seq
+        self._msg_seq.move_to_end(msg_id)
+        while len(self._msg_seq) > 2000:
+            self._msg_seq.popitem(last=False)
         return seq
+
+    def _get_cached_media(self, target: PushTarget, cache_key: str) -> str | None:
+        if not cache_key:
+            return None
+        ck = (target.target_type, target.target_id, cache_key)
+        cached = self._media_cache.get(ck)
+        if cached is None:
+            return None
+        if cached[0] > time.monotonic():
+            self._media_cache.move_to_end(ck)
+            return cached[1]
+        self._media_cache.pop(ck, None)
+        return None
+
+    def has_fresh_media_cache(self, target: PushTarget, cache_key: str) -> bool:
+        return self._get_cached_media(target, cache_key) is not None
 
     async def _request(
         self,
@@ -272,8 +298,9 @@ class QQBotClient:
     async def send_image(
         self,
         target: PushTarget,
-        image_bytes: bytes,
+        image_bytes: bytes | None = None,
         *,
+        image_loader: Callable[[], Awaitable[bytes]] | None = None,
         cache_key: str = "",
         content: str = "",
         msg_id: str | None = None,
@@ -283,8 +310,9 @@ class QQBotClient:
         """Send an image/GIF message (msg_type=7) to a C2C user or group."""
         is_dry = self.settings.effective_dry_run if dry_run_override is None else dry_run_override
         if is_dry:
-            logger.info("[DRY-RUN] -> %s:%s [IMAGE %dB] %s", target.target_type, target.target_id, len(image_bytes), content)
-            return {"dry_run": True, "target": f"{target.target_type}:{target.target_id}", "bytes": len(image_bytes)}
+            n_bytes = len(image_bytes) if image_bytes is not None else 0
+            logger.info("[DRY-RUN] -> %s:%s [IMAGE %dB] %s", target.target_type, target.target_id, n_bytes, content)
+            return {"dry_run": True, "target": f"{target.target_type}:{target.target_id}", "bytes": n_bytes}
 
         if target.target_type == "c2c":
             msg_path = f"/v2/users/{target.target_id}/messages"
@@ -295,14 +323,25 @@ class QQBotClient:
 
         await self._limiter.acquire(target.key)
 
-        used_cache = bool(cache_key and (target.target_type, target.target_id, cache_key) in self._media_cache)
+        loaded_bytes = image_bytes
         for attempt in range(2):
-            file_info = await self.upload_image(
-                target,
-                image_bytes,
-                cache_key=cache_key,
-                force_refresh=(attempt == 1),
-            )
+            cached_info = self._get_cached_media(target, cache_key) if attempt == 0 else None
+            used_cache = cached_info is not None
+            if cached_info is not None:
+                file_info = cached_info
+            else:
+                if loaded_bytes is None:
+                    if image_loader is None:
+                        raise QQApiError("图片内容缺失，无法上传")
+                    loaded_bytes = await image_loader()
+                if not loaded_bytes:
+                    raise QQApiError("图片内容为空，无法上传")
+                file_info = await self.upload_image(
+                    target,
+                    loaded_bytes,
+                    cache_key=cache_key,
+                    force_refresh=True,
+                )
             payload: dict[str, Any] = {
                 "msg_type": 7,
                 "media": {"file_info": file_info},

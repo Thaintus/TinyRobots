@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -22,6 +23,35 @@ def register_webhook_routes(app: FastAPI, service: MonitorService) -> None:
     commands = CommandHandler(service)
     bg_tasks: set[asyncio.Task[Any]] = set()
     webhook_path = service.config.qq.webhook.path
+
+    def _on_done(task: asyncio.Task[Any]) -> None:
+        bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("QQ webhook dispatch task failed: %s", exc)
+
+    async def _on_shutdown() -> None:
+        tasks = list(bg_tasks)
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        bg_tasks.clear()
+        await commands.close()
+
+    prev_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _webhook_lifespan(target_app: FastAPI) -> AsyncIterator[Any]:
+        async with prev_lifespan(target_app) as state:
+            try:
+                yield state
+            finally:
+                await _on_shutdown()
+
+    app.router.lifespan_context = _webhook_lifespan
 
     @app.post(webhook_path)
     async def qq_webhook(request: Request) -> JSONResponse:
@@ -58,7 +88,7 @@ def register_webhook_routes(app: FastAPI, service: MonitorService) -> None:
         if op == 0:
             task = asyncio.create_task(commands.handle_dispatch(payload))
             bg_tasks.add(task)
-            task.add_done_callback(bg_tasks.discard)
+            task.add_done_callback(_on_done)
 
         return JSONResponse({"op": 12, "d": 0})
 
