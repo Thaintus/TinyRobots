@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_PROTOCOLS = ("openai", "anthropic", "gemini")
+SUPPORTED_PROTOCOLS = ("openai", "openai_responses", "anthropic", "gemini")
 
 PROVIDER_PRESETS: list[dict[str, Any]] = [
     {
@@ -47,7 +47,16 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4.1-mini",
         "models": ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "o4-mini"],
-        "hint": "官方 API 或任意兼容 OpenAI 格式的中转站",
+        "hint": "官方 API 或任意兼容 OpenAI Chat Completions 格式的中转站",
+    },
+    {
+        "id": "openai_responses",
+        "name": "OpenAI (Responses)",
+        "protocol": "openai_responses",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-5.4",
+        "models": ["gpt-5.4", "chat-latest", "gpt-4.1", "o4-mini"],
+        "hint": "OpenAI 新一代 Responses 协议（/v1/responses），原生支持多模态与推理强度",
     },
     {
         "id": "deepseek",
@@ -470,6 +479,8 @@ def validate_base_url(base_url: str) -> str:
 
 def validate_protocol(protocol: str) -> str:
     p = (protocol or "").strip().lower()
+    if p in ("responses", "openai-responses"):
+        p = "openai_responses"
     if p not in SUPPORTED_PROTOCOLS:
         raise ValueError(f"不支持的协议类型: {protocol!r}（支持: {', '.join(SUPPORTED_PROTOCOLS)}）")
     return p
@@ -479,8 +490,9 @@ def _openai_endpoint(base_url: str, suffix: str) -> str:
     root = validate_base_url(base_url)
     if root.endswith(suffix):
         return root
-    if suffix == "/models" and root.endswith("/chat/completions"):
-        return root[: -len("/chat/completions")] + "/models"
+    for tail in ("/chat/completions", "/responses"):
+        if root.endswith(tail):
+            return root[: -len(tail)] + suffix
     parsed = urlparse(root)
     if not parsed.path or parsed.path == "/":
         return f"{root}/v1{suffix}"
@@ -854,6 +866,172 @@ def _adapt_openai_quirks(
     return changed
 
 
+def _build_openai_responses_body(
+    *,
+    model: str,
+    messages: list[dict[str, str]],
+    system_prompt: str,
+    temperature: float,
+    max_tokens: int,
+    quirks: dict[str, Any],
+    images: list[ImageInput] | None = None,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Build an OpenAI Responses API (/v1/responses) request payload."""
+    input_items: list[dict[str, Any]] = []
+    copied = [{"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")} for m in messages]
+    sys_text = system_prompt.strip()
+    use_instructions = not quirks.get("omit_instructions")
+
+    if sys_text and not use_instructions:
+        if copied and copied[0].get("role") == "user":
+            copied[0]["content"] = f"[系统设定]\n{sys_text}\n\n[用户消息]\n{copied[0]['content']}"
+        else:
+            copied.insert(0, {"role": "user", "content": sys_text})
+
+    for m in copied:
+        role = m["role"] if m["role"] in ("user", "assistant", "developer", "system") else "user"
+        input_items.append({"role": role, "content": m["content"]})
+
+    if images:
+        for idx in range(len(input_items) - 1, -1, -1):
+            if input_items[idx].get("role") == "user":
+                txt = str(input_items[idx].get("content") or "").strip()
+                parts: list[dict[str, Any]] = []
+                if txt:
+                    parts.append({"type": "input_text", "text": txt})
+                for img in images:
+                    parts.append({"type": "input_image", "image_url": f"data:{img.mime_type};base64,{img.data_b64}"})
+                input_items[idx]["content"] = parts
+                break
+
+    body: dict[str, Any] = {
+        "model": model,
+        "input": input_items,
+    }
+    if sys_text and use_instructions:
+        body["instructions"] = sys_text
+    if not quirks.get("omit_temperature"):
+        body["temperature"] = temperature
+    if not quirks.get("omit_max_output_tokens"):
+        body["max_output_tokens"] = max_tokens
+    if reasoning_effort:
+        body["reasoning"] = {"effort": reasoning_effort}
+    return body
+
+
+def _adapt_responses_quirks(
+    err_msg: str,
+    quirks: dict[str, Any],
+    *,
+    sent_effort: str | None = None,
+) -> bool:
+    """Adapt Responses API parameter quirks on HTTP 400/422."""
+    lower = err_msg.lower()
+    changed = False
+    temp_changed = False
+
+    if (
+        not quirks.get("omit_temperature")
+        and "temperature" in lower
+        and any(
+            k in lower
+            for k in (
+                "unsupported",
+                "not support",
+                "does not support",
+                "only the default",
+                "only supported",
+                "cannot be set",
+                "unknown",
+                "invalid",
+            )
+        )
+    ):
+        quirks["omit_temperature"] = True
+        changed = True
+        temp_changed = True
+
+    if (
+        not quirks.get("omit_instructions")
+        and "instructions" in lower
+        and any(k in lower for k in ("unsupported", "not support", "unknown", "unexpected", "unrecognized"))
+    ):
+        quirks["omit_instructions"] = True
+        changed = True
+
+    if (
+        not quirks.get("omit_max_output_tokens")
+        and "max_output_tokens" in lower
+        and any(k in lower for k in ("unsupported", "not support", "unknown", "unexpected", "unrecognized"))
+    ):
+        quirks["omit_max_output_tokens"] = True
+        changed = True
+
+    if not temp_changed and sent_effort and (
+        "reasoning" in lower
+        or (f"'{sent_effort}'" in lower and "effort" in lower)
+        or (f'"{sent_effort}"' in lower and "effort" in lower)
+    ):
+        param_rejected = (
+            any(
+                k in lower
+                for k in (
+                    "unknown parameter",
+                    "unrecognized request argument",
+                    "extra inputs are not permitted",
+                    "unexpected keyword",
+                    "unsupported parameter",
+                    "is not a valid parameter",
+                )
+            )
+            and "value" not in lower
+            and "supported values" not in lower
+        )
+        if param_rejected and not quirks.get("omit_reasoning_effort"):
+            quirks["omit_reasoning_effort"] = True
+            changed = True
+        elif any(
+            k in lower
+            for k in ("unsupported", "not support", "does not support", "invalid", "supported values", "allowed", "must be", "enum", "unknown")
+        ):
+            bad = set(quirks.get("unsupported_efforts") or ())
+            if sent_effort not in bad:
+                bad.add(sent_effort)
+                quirks["unsupported_efforts"] = bad
+                changed = True
+
+    return changed
+
+
+def _extract_openai_responses_text(data: dict[str, Any]) -> str:
+    top_text = data.get("output_text")
+    if isinstance(top_text, str) and top_text.strip():
+        return top_text.strip()
+    output = data.get("output")
+    parts: list[str] = []
+    if isinstance(output, list):
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") in ("output_text", "text") and block.get("text"):
+                        parts.append(str(block["text"]))
+            elif item.get("type") in ("output_text", "text") and item.get("text"):
+                parts.append(str(item["text"]))
+    if parts:
+        return "\n".join(parts).strip()
+    if str(data.get("status") or "").lower() == "incomplete":
+        reason = ""
+        inc = data.get("incomplete_details")
+        if isinstance(inc, dict) and inc.get("reason"):
+            reason = f"（reason={inc['reason']}）"
+        raise LLMError(f"Responses 返回未包含有效文本内容{reason}，可尝试调大最大输出 Token 或降低思考强度")
+    raise LLMError("Responses 返回中未找到有效文本内容")
+
+
 def _extract_anthropic_text(data: dict[str, Any]) -> str:
     blocks = data.get("content")
     if isinstance(blocks, list):
@@ -1030,6 +1208,69 @@ class LLMClient:
                 p_tok = usage.get("prompt_tokens")
                 c_tok = usage.get("completion_tokens")
                 c_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+                r_tok = c_details.get("reasoning_tokens") if isinstance(c_details, dict) else None
+                t_tok = usage.get("total_tokens")
+                actual_model = str(data.get("model") or model)
+
+            elif protocol == "openai_responses":
+                url = _openai_endpoint(provider.base_url, "/responses")
+                headers = {"Content-Type": "application/json"}
+                if provider.api_key:
+                    headers["Authorization"] = f"Bearer {provider.api_key}"
+                self._merge_extra_headers(headers, provider.extra_headers)
+
+                eff_bucket = "off" if desired_effort == "off" else "on"
+                cache_key = (url, model.lower(), eff_bucket)
+                raw_cached = self._openai_quirks.get(cache_key) or _default_openai_quirks(model)
+                quirks = dict(raw_cached)
+                quirks["unsupported_efforts"] = set(raw_cached.get("unsupported_efforts") or ())
+                resp = None
+                sent_effort = None
+
+                for _ in range(6):
+                    sent_effort = _pick_openai_reasoning_effort(desired_effort, model, quirks)
+                    body = _build_openai_responses_body(
+                        model=model,
+                        messages=messages,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        quirks=quirks,
+                        images=img_list,
+                        reasoning_effort=sent_effort,
+                    )
+                    resp = await client.post(url, json=body, headers=headers, timeout=timeout_seconds)
+                    if resp.status_code < 400:
+                        if len(self._openai_quirks) > 500:
+                            self._openai_quirks.clear()
+                        self._openai_quirks[cache_key] = quirks
+                        applied_effort = (
+                            "off" if (sent_effort in (None, "none")) else sent_effort
+                        )
+                        break
+                    err_msg = _extract_error_message(resp)
+                    if img_list and resp.status_code in (400, 422) and _looks_like_vision_unsupported(err_msg):
+                        raise LLMError(
+                            f"当前模型（{model}）不支持图片识别，请在 Web 控制台或用 /model 切换到支持视觉的模型（如 gpt-5.4 / gpt-4.1-mini / gemini-2.5-flash / claude-sonnet-4-5）。原始报错：{err_msg}"
+                        )
+                    if resp.status_code in (400, 422) and _adapt_responses_quirks(err_msg, quirks, sent_effort=sent_effort):
+                        logger.info(
+                            "Retrying OpenAI Responses request for %s with adapted params: %s",
+                            model,
+                            {k: (sorted(v) if isinstance(v, set) else v) for k, v in quirks.items()},
+                        )
+                        continue
+                    raise LLMError(err_msg)
+
+                assert resp is not None
+                if resp.status_code >= 400:
+                    raise LLMError(_extract_error_message(resp))
+                data = resp.json()
+                text = _extract_openai_responses_text(data)
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                p_tok = usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("prompt_tokens")
+                c_tok = usage.get("output_tokens") if usage.get("output_tokens") is not None else usage.get("completion_tokens")
+                c_details = usage.get("output_tokens_details") or usage.get("completion_tokens_details")
                 r_tok = c_details.get("reasoning_tokens") if isinstance(c_details, dict) else None
                 t_tok = usage.get("total_tokens")
                 actual_model = str(data.get("model") or model)
@@ -1212,7 +1453,7 @@ class LLMClient:
         timeout_seconds: float = 90.0,
     ) -> tuple[bytes, str, int, int | None, int | None, int | None]:
         """Generate or edit an image via OpenAI-compatible /images/generations or /images/edits."""
-        if validate_protocol(provider.protocol) != "openai":
+        if validate_protocol(provider.protocol) not in ("openai", "openai_responses"):
             raise LLMError("当前供应商不是 OpenAI 兼容协议，暂不支持生图")
         clean_prompt = " ".join((prompt or "").split()).strip()[:1000]
         if not clean_prompt:
@@ -1326,7 +1567,7 @@ class LLMClient:
         client = self._get_client(provider.use_proxy)
 
         try:
-            if protocol == "openai":
+            if protocol in ("openai", "openai_responses"):
                 url = _openai_endpoint(provider.base_url, "/models")
                 headers: dict[str, str] = {"Accept": "application/json"}
                 if provider.api_key:
@@ -1606,7 +1847,7 @@ class LLMClient:
                 }
 
             # 6. Generic OneAPI / NewAPI / VoAPI relay billing endpoints (OpenAI-compatible)
-            if protocol != "openai":
+            if protocol not in ("openai", "openai_responses"):
                 return _unsup("该协议接口暂不支持自动查余额", "请在供应商控制台查看，本机已实时统计 Token 消耗。")
 
             sub_url = _openai_endpoint(base, "/dashboard/billing/subscription")
@@ -2377,9 +2618,9 @@ class ChatService:
 
     def _resolve_image_provider(self, settings: ChatSettings) -> tuple[LLMProvider, str] | None:
         active = self.store.get_active_provider()
-        prov = active if (active is not None and active.protocol == "openai") else None
+        prov = active if (active is not None and active.protocol in ("openai", "openai_responses")) else None
         if prov is None:
-            prov = next((p for p in self.store.list_providers() if p.protocol == "openai"), None)
+            prov = next((p for p in self.store.list_providers() if p.protocol in ("openai", "openai_responses")), None)
         if prov is None:
             return None
         model = (settings.image_model or "").strip() or "gpt-image-2.6-flare"

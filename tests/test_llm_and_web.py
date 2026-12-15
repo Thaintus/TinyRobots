@@ -2832,3 +2832,120 @@ async def test_weather_friend_phrasing_and_negative_zero(tmp_path: Path) -> None
             assert out_fb == fb
         finally:
             await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_protocol_and_web_ui(tmp_path: Path) -> None:
+    from tinyrobots.llm import ImageInput, validate_protocol
+
+    assert validate_protocol("openai_responses") == "openai_responses"
+    assert validate_protocol("responses") == "openai_responses"
+    assert validate_protocol("openai-responses") == "openai_responses"
+    assert _openai_endpoint("https://api.openai.com", "/responses") == "https://api.openai.com/v1/responses"
+    assert _openai_endpoint("https://relay.test/v1/responses", "/models") == "https://relay.test/v1/models"
+    assert _openai_endpoint("https://relay.test/v1/chat/completions", "/responses") == "https://relay.test/v1/responses"
+
+    captured: list[tuple[str, dict]] = []
+    attempt = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        captured.append((path, body))
+        if path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "gpt-5.4"}, {"id": "chat-latest"}]})
+        if path.endswith("/responses"):
+            attempt["n"] += 1
+            # First call simulates reasoning model rejecting temperature
+            if attempt["n"] == 1 and "temperature" in body:
+                return httpx.Response(400, json={"error": {"message": "Unsupported parameter: 'temperature' is not supported with this model"}})
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gpt-5.4",
+                    "output": [
+                        {"type": "reasoning", "summary": []},
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Responses 协议正常回复"}],
+                        },
+                    ],
+                    "usage": {
+                        "input_tokens": 25,
+                        "output_tokens": 14,
+                        "output_tokens_details": {"reasoning_tokens": 6},
+                        "total_tokens": 39,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        llm = LLMClient(direct_client=c)
+        prov = LLMProvider(
+            id=1,
+            name="OpenAI Responses",
+            protocol="openai_responses",
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test",
+            model="gpt-5.4",
+            thinking_enabled=True,
+            thinking_effort="high",
+        )
+        models = await llm.list_models(prov)
+        assert models == ["chat-latest", "gpt-5.4"]
+
+        img = ImageInput(data_b64="AAAA", mime_type="image/png", filename="a.png", size_bytes=3)
+        reply = await llm.chat(
+            prov,
+            [{"role": "user", "content": "看图说话"}],
+            images=[img],
+            system_prompt="你是坤坤",
+            temperature=0.8,
+            max_tokens=300,
+        )
+        assert reply.text == "Responses 协议正常回复"
+        assert reply.prompt_tokens == 25 and reply.completion_tokens == 14 and reply.reasoning_tokens == 6 and reply.total_tokens == 39
+        assert reply.thinking_effort == "high"
+        # Second attempt dropped temperature and sent instructions + input_image + reasoning.effort
+        last_path, last_body = captured[-1]
+        assert last_path.endswith("/v1/responses")
+        assert "temperature" not in last_body
+        assert last_body["instructions"] == "你是坤坤"
+        assert last_body["reasoning"] == {"effort": "high"}
+        assert last_body["max_output_tokens"] == 300
+        parts = last_body["input"][-1]["content"]
+        assert any(p.get("type") == "input_image" and p.get("image_url", "").startswith("data:image/png;base64,") for p in parts)
+
+        # Verify Web API accepts openai_responses preset + CRUD + UI renders option
+        cfg = Config(
+            app=AppSettings(db_path=tmp_path / "resp_web.db", timezone="Asia/Shanghai"),
+            qq=QQSettings(mode="websocket", app_id="1001", client_secret="sec", dry_run=True),
+            web=WebSettings(enabled=True, host="127.0.0.1", port=18098, admin_password="pw", session_secret="s" * 32),
+            behavior=BehaviorSettings(),
+            sources=[],
+            config_path=tmp_path / "config.yaml",
+        )
+        svc = MonitorService(cfg, llm_client=llm)
+        try:
+            tc = TestClient(create_web_app(svc))
+            assert tc.post("/api/auth/login", json={"password": "pw"}).status_code == 200
+            html = tc.get("/").text
+            assert 'value="openai_responses"' in html and "historyMemoryFoldBtn" in html
+            presets = tc.get("/api/presets").json()["presets"]
+            assert any(p["protocol"] == "openai_responses" for p in presets)
+            cr = tc.post(
+                "/api/providers",
+                json={
+                    "name": "OpenAI Responses",
+                    "protocol": "openai_responses",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-test",
+                    "model": "gpt-5.4",
+                    "set_active": True,
+                },
+            )
+            assert cr.status_code == 200 and cr.json()["provider"]["protocol"] == "openai_responses"
+        finally:
+            await svc.close()

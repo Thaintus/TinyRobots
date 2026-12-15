@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>坤坤 · 模型与重置监控控制台</title>
+  <title>TinyRobots · 坤坤机器人控制台</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -1058,6 +1058,210 @@
       .topbar-inner { padding: 10px 12px; }
       .nav-tabs { padding: 0 8px; }
     }
+
+    /* =====================================================================
+       Studio Layout Overhaul: OLED hierarchy, spacious 1280px canvas,
+       grouped settings cards, collapsible memory drawer, 2-col monitor cards
+       ===================================================================== */
+    :root {
+      --bg: #070c18;
+      --bg-elev: #0c1426;
+      --card: #121c30;
+      --card-hover: #17243c;
+      --muted: #1b273d;
+      --input: #09101f;
+      --border: rgba(148, 163, 184, 0.15);
+      --border-strong: rgba(148, 163, 184, 0.3);
+      --cyan: #22d3ee;
+      --cyan-soft: rgba(34, 211, 238, 0.14);
+    }
+
+    body {
+      background-image:
+        radial-gradient(1000px 440px at 8% -12%, rgba(34, 197, 94, 0.09), transparent 58%),
+        radial-gradient(820px 380px at 92% -10%, rgba(34, 211, 238, 0.07), transparent 56%);
+    }
+
+    .badge-cyan { background: var(--cyan-soft); color: #67e8f9; border-color: rgba(34, 211, 238, 0.32); }
+
+    /* Wider desktop shell */
+    .topbar-inner, .nav-tabs, .container { max-width: 1280px; }
+    .topbar { background: rgba(7, 12, 24, 0.86); }
+    .topbar-inner { padding: 11px 24px; }
+    .nav-tabs { padding: 0 24px; gap: 6px; }
+    .container { padding: 20px 24px 68px; }
+    .tab-btn { padding: 9px 15px; font-size: 13.5px; }
+    .tab-btn.active {
+      background: linear-gradient(180deg, rgba(34, 197, 94, 0.04), rgba(34, 197, 94, 0.11));
+      color: #f8fafc;
+    }
+
+    /* KPI Summary Strip */
+    .stats-grid { gap: 14px; margin-bottom: 22px; }
+    .stat-card {
+      padding: 14px 16px; border-radius: 13px; gap: 6px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .stat-ico {
+      width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      border: 1px solid var(--border); background: rgba(15, 23, 42, 0.72); color: var(--fg-muted);
+    }
+    .stat-ico svg { width: 15px; height: 15px; }
+    .stat-card[data-accent="green"]::before { background: linear-gradient(180deg, #22c55e, #10b981); }
+    .stat-card[data-accent="green"] .stat-ico { color: #86efac; background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.25); }
+    .stat-card[data-accent="sky"]::before { background: linear-gradient(180deg, #38bdf8, #22d3ee); }
+    .stat-card[data-accent="sky"] .stat-ico { color: #7dd3fc; background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.25); }
+    .stat-card[data-accent="violet"]::before { background: linear-gradient(180deg, #a78bfa, #818cf8); }
+    .stat-card[data-accent="violet"] .stat-ico { color: #c4b5fd; background: rgba(167, 139, 250, 0.12); border-color: rgba(167, 139, 250, 0.25); }
+    .stat-card[data-accent="amber"]::before { background: linear-gradient(180deg, #f59e0b, #fbbf24); }
+    .stat-card[data-accent="amber"] .stat-ico { color: #fcd34d; background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.25); }
+    .stat-val { font-size: 17px; letter-spacing: -0.01em; }
+
+    /* Tab 1: Preset Panel & Provider Cards */
+    .preset-panel {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 60%), var(--card);
+      border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px 18px; margin-bottom: 22px;
+    }
+    .preset-panel .section-head { margin-bottom: 12px; }
+    .preset-panel .preset-grid { margin-bottom: 0; gap: 8px; }
+    .preset-chip {
+      padding: 6px 12px; min-height: 34px; border-radius: 9px;
+      background: rgba(9, 16, 31, 0.72); border: 1px solid var(--border);
+    }
+    .preset-chip .proto-tag {
+      padding: 1px 6px; border-radius: 5px; font-size: 10px; font-weight: 600;
+      background: rgba(148, 163, 184, 0.12); color: #94a3b8;
+    }
+    .preset-chip .proto-tag--openai { background: var(--sky-soft); color: #7dd3fc; }
+    .preset-chip .proto-tag--openai_responses { background: var(--cyan-soft); color: #67e8f9; }
+    .preset-chip .proto-tag--anthropic { background: var(--violet-soft); color: #c4b5fd; }
+    .preset-chip .proto-tag--gemini { background: var(--amber-soft); color: #fcd34d; }
+
+    .provider-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+    }
+    .provider-grid.is-single {
+      grid-template-columns: minmax(0, 760px);
+    }
+    @media (max-width: 900px) {
+      .provider-grid, .provider-grid.is-single { grid-template-columns: 1fr; }
+    }
+    .provider-card {
+      position: relative; overflow: hidden; padding: 18px 20px; border-radius: 14px; gap: 13px;
+    }
+    .provider-card.is-active::before {
+      content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px;
+      background: linear-gradient(90deg, var(--accent), var(--cyan));
+    }
+    .provider-meta {
+      background: rgba(9, 16, 31, 0.56); border: 1px solid var(--border); border-radius: 9px;
+      padding: 9px 12px; gap: 6px;
+    }
+    .usage-cell { font-variant-numeric: tabular-nums; padding: 8px 10px; }
+    .usage-cell-v { font-size: 14px; }
+
+    /* Tab 2: Grouped Chat Settings */
+    .chat-settings-sticky {
+      position: sticky; top: 108px; z-index: 12;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 13px 18px; margin-bottom: 16px; border-radius: 13px;
+      background: rgba(12, 20, 38, 0.92); backdrop-filter: blur(10px);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 14px 32px -18px rgba(0, 0, 0, 0.85);
+    }
+    .chat-settings-sticky h2 { margin: 0; font-size: 15.5px; font-weight: 650; display: flex; align-items: center; gap: 9px; }
+    .chat-settings-sticky h2::before {
+      content: ""; width: 4px; height: 15px; border-radius: 3px;
+      background: linear-gradient(180deg, var(--accent), var(--sky));
+    }
+    .chat-settings-sticky p { margin: 2px 0 0; font-size: 12px; color: var(--fg-muted); }
+    .settings-stack { display: flex; flex-direction: column; gap: 16px; }
+    .settings-card {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 55%), var(--card);
+      border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+    }
+    .settings-card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .settings-card-title { display: flex; align-items: center; gap: 9px; }
+    .settings-card-title h3 { margin: 0; font-size: 14.5px; font-weight: 650; color: var(--fg); }
+    .settings-card-sub { margin: 2px 0 0; font-size: 12px; color: var(--fg-muted); }
+    .toggle-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
+    }
+    @media (max-width: 760px) { .toggle-grid { grid-template-columns: 1fr; } }
+    .toggle-tile {
+      background: var(--input); border: 1px solid var(--border); border-radius: 10px;
+      padding: 11px 14px; transition: border-color 150ms ease, background 150ms ease;
+    }
+    .toggle-tile:hover { border-color: var(--border-strong); background: rgba(15, 23, 42, 0.85); }
+    .toggle-tile:has(input:checked) { border-color: rgba(34, 197, 94, 0.28); background: rgba(34, 197, 94, 0.045); }
+    .toggle-tile .switch { width: 100%; align-items: flex-start; gap: 11px; }
+    .toggle-tile .switch-track { margin-top: 2px; }
+    .param-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .param-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .param-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .param-grid-4 .field, .param-grid-3 .field, .param-grid-2 .field { margin-bottom: 0; }
+    @media (max-width: 1020px) { .param-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 760px) {
+      .param-grid-4, .param-grid-3, .param-grid-2 { grid-template-columns: 1fr; }
+      .chat-settings-sticky { position: static; }
+    }
+
+    /* Tab 3: Spacious Conversation History + Collapsible Memory Drawer */
+    .history-shell {
+      grid-template-columns: 300px minmax(0, 1fr);
+      height: min(76vh, 760px); min-height: 480px; border-radius: 14px;
+    }
+    .memory-bar { padding: 9px 16px; gap: 8px; }
+    .memory-body { display: flex; flex-direction: column; gap: 7px; }
+    .memory-body.is-collapsed { display: none; }
+    .memory-notes {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; max-height: 118px;
+    }
+    .memory-notes:has(> :only-child) { grid-template-columns: 1fr; }
+    @media (max-width: 960px) { .memory-notes { grid-template-columns: 1fr; } }
+
+    /* Tab 4: Meme Library refinements */
+    .meme-upload-panel { border-radius: 14px; padding: 18px 20px; }
+    .meme-dropzone {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+      padding: 22px 16px; border-radius: 12px;
+    }
+    .meme-dropzone-ico {
+      width: 36px; height: 36px; border-radius: 10px;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.28); color: #86efac;
+      margin-bottom: 2px;
+    }
+    .meme-grid { grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 14px; }
+
+    /* Tab 5: Monitor Overview Cards & 2-Column Events */
+    .monitor-stack { display: flex; flex-direction: column; gap: 18px; }
+    .monitor-card {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), transparent 55%), var(--card);
+      border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px;
+    }
+    .monitor-card .section-head { margin-bottom: 14px; }
+    .monitor-card .table-wrap { background: rgba(9, 16, 31, 0.56); margin-bottom: 0; }
+    .event-list {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+    }
+    @media (max-width: 860px) { .event-list { grid-template-columns: 1fr; } }
+    .event-item { background: rgba(9, 16, 31, 0.56); padding: 14px 16px; gap: 6px; }
+
+    @media (max-width: 640px) {
+      .topbar-inner { padding: 10px 14px; }
+      .nav-tabs { padding: 0 10px; }
+      .container { padding: 16px 12px 52px; }
+      .settings-card, .monitor-card, .preset-panel { padding: 14px; }
+    }
   </style>
 </head>
 <body>
@@ -1067,8 +1271,8 @@
       <div class="brand-mark" aria-hidden="true">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
       </div>
-      <h1 class="login-title">坤坤 · 机器人控制台</h1>
-      <p class="login-sub">配置 AI 聊天模型供应商、对话人设与重置监控</p>
+      <h1 class="login-title">TinyRobots · 坤坤控制台</h1>
+      <p class="login-sub">多模态 AI 聊天、长期记忆、天气提醒与重置监控</p>
       <div id="loginAlert" class="alert-box hidden" role="alert"></div>
       <form id="loginForm">
         <div class="field">
@@ -1089,8 +1293,8 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
           </div>
           <div class="brand-text">
-            <h1>坤坤 · QQ 机器人控制台</h1>
-            <span>Codex / Antigravity 重置监控 &amp; AI 聊天</span>
+            <h1>TinyRobots · 坤坤控制台</h1>
+            <span>QQ 官方机器人 · AI 聊天 · 天气提醒 &amp; 重置监控</span>
           </div>
         </div>
         <div class="topbar-actions">
@@ -1129,23 +1333,35 @@
     <main class="container">
       <!-- Summary strip -->
       <section class="stats-grid" aria-label="核心状态">
-        <div class="stat-card">
-          <span class="stat-label">当前供应商</span>
+        <div class="stat-card" data-accent="green">
+          <div class="stat-card-head">
+            <span class="stat-label">当前供应商</span>
+            <span class="stat-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="8" x="3" y="4" rx="2"/><rect width="18" height="8" x="3" y="12" rx="2"/><line x1="7" x2="7.01" y1="8" y2="8"/><line x1="7" x2="7.01" y1="16" y2="16"/></svg></span>
+          </div>
           <span id="statProvider" class="stat-val">未配置</span>
           <span id="statProtocol" class="stat-sub">添加后即可在 QQ 直接聊天</span>
         </div>
-        <div class="stat-card">
-          <span class="stat-label">当前模型</span>
+        <div class="stat-card" data-accent="sky">
+          <div class="stat-card-head">
+            <span class="stat-label">当前模型</span>
+            <span class="stat-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4z"/><path d="M5 10v2a7 7 0 0 0 14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg></span>
+          </div>
           <span id="statModel" class="stat-val mono">-</span>
           <span id="statModelSub" class="stat-sub">QQ 内发 /model 可快速切换</span>
         </div>
-        <div class="stat-card">
-          <span class="stat-label">聊天状态</span>
+        <div class="stat-card" data-accent="violet">
+          <div class="stat-card-head">
+            <span class="stat-label">聊天状态</span>
+            <span class="stat-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+          </div>
           <span id="statChat" class="stat-val">已开启</span>
           <span id="statContext" class="stat-sub">自动注入重置监控数据</span>
         </div>
-        <div class="stat-card">
-          <span class="stat-label">监控订阅 / 已推送</span>
+        <div class="stat-card" data-accent="amber">
+          <div class="stat-card-head">
+            <span class="stat-label">监控订阅 / 已推送</span>
+            <span class="stat-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span>
+          </div>
           <span id="statSub" class="stat-val">0 / 0</span>
           <span id="statSources" class="stat-sub">数据源加载中...</span>
         </div>
@@ -1153,22 +1369,24 @@
 
       <!-- TAB 1: PROVIDERS -->
       <section id="tab-providers">
+        <div class="preset-panel">
+          <div class="section-head">
+            <div>
+              <h2>快速添加常用供应商</h2>
+              <p>点击预设自动填充协议与 Base URL，原生支持 OpenAI Chat / Responses、Claude 与 Gemini</p>
+            </div>
+            <button id="addProviderBtn" class="btn btn-primary" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+              自定义添加
+            </button>
+          </div>
+          <div id="presetGrid" class="preset-grid"></div>
+        </div>
+
         <div class="section-head">
           <div>
-            <h2>快速添加常用供应商</h2>
-            <p>点击预设自动填充协议与 Base URL，支持任意 OpenAI 兼容中转站、Claude 与 Gemini</p>
-          </div>
-          <button id="addProviderBtn" class="btn btn-primary" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
-            自定义添加
-          </button>
-        </div>
-        <div id="presetGrid" class="preset-grid"></div>
-
-        <div class="section-head" style="margin-top:8px;">
-          <div>
             <h2>已保存的供应商</h2>
-            <p>API Key 仅保存在服务器 SQLite 数据库中，页面仅展示脱敏片段</p>
+            <p>API Key 仅保存在服务器 SQLite 数据库中，页面仅展示脱敏片段；支持快捷切模型与按模型独立思考强度</p>
           </div>
         </div>
         <div id="providerList"></div>
@@ -1176,210 +1394,277 @@
 
       <!-- TAB 2: CHAT SETTINGS -->
       <section id="tab-chat" class="hidden">
-        <div class="card" style="margin-bottom:18px;">
-          <div class="section-head">
-            <div>
-              <h2>对话行为与参数</h2>
-              <p>修改后立即对 QQ 私聊、群聊 @ 机器人生效，无需重启容器</p>
-            </div>
-            <button id="saveChatBtn" class="btn btn-primary" type="button">保存设置</button>
+        <div class="chat-settings-sticky">
+          <div>
+            <h2>对话行为与全局参数</h2>
+            <p>修改后立即对 QQ 私聊、群聊 @ 机器人生效，无需重启容器</p>
           </div>
-
-          <div class="grid-2" style="margin-bottom:14px;">
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatEnabled" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>启用自然语言聊天</strong><br/><span class="hint">关闭后仅响应 /subscribe、/latest 等指令</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatHumanMode" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>真人聊天模式</strong><br/><span class="hint">口语短句、去 AI 腔与出戏声明（不影响分段开关）</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatSplitBubbles" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>偶尔分段连发</strong><br/><span class="hint">仅少数情况补发第 2 条（带冷却不连刷）；关闭则固定 1 条</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatInjectReset" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>按需注入重置监控数据</strong><br/><span class="hint">仅提到 Codex / 反重力 / 重置 / 额度时才注入，避免污染闲聊</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatMemoryEnabled" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>熟人长期记忆（L1画像 + L2日记）</strong><br/><span class="hint">闲置/定量及 /clear 前批量归纳，自动更新与消解矛盾（省 Token）</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatMemoryRecall" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>按需历史回忆（L3 FTS5）</strong><br/><span class="hint">对方提到“上次/之前/记得”时按会话检索归档日记与旧聊天</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatMemoryFamiliarity" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>关系熟度渐进</strong><br/><span class="hint">按互动天数与轮次分「刚认识 → 混熟了 → 老铁」三档调节分寸</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatDailyStateEnabled" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>今日生活状态与作息</strong><br/><span class="hint">全天一致的心情/嘴馋/计划 + 时段困意感（0 额外 Token，保前缀缓存）</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatMemeEnabled" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>表情包斗图</strong><br/><span class="hint">聊到合适语境偶尔从「表情包库」挑图回复（QQ 支持 /save 存图）</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatMemeOnlineSearch" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>在线搜图斗图（MemeCub）</strong><br/><span class="hint">本地库没匹配时按情绪词实时搜图（免 Key 20次/天，填 Key 1000次/月）</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatMemeAutoSaveOnline" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>在线图自动收入本地库</strong><br/><span class="hint">聊天时在线搜到的图自动缓存到本地，下次直接复用省额度</span></span>
-              </label>
-            </div>
-            <div style="background:var(--input);border:1px solid var(--border);border-radius:10px;padding:12px 14px;">
-              <label class="switch">
-                <input id="chatImageGenEnabled" type="checkbox" checked />
-                <span class="switch-track"><span class="switch-thumb"></span></span>
-                <span><strong>AI 画图与改图</strong><br/><span class="hint">支持 <code class="mono">/draw</code> / <code class="mono">/edit</code> 及聊天自然触发，画完 3 分钟内可连续改图或 <code class="mono">/save</code></span></span>
-              </label>
-            </div>
-          </div>
-
-          <div id="dailyStateStrip" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;margin-bottom:14px;border-radius:10px;background:rgba(34,197,94,0.06);border:1px solid rgba(34,197,94,0.22);font-size:12.5px;">
-            <div style="flex:1;min-width:220px;">
-              <span class="badge badge-green badge-xs" style="margin-right:6px;">坤坤今日状态</span>
-              <span id="dailyStateText" style="color:var(--fg);">加载中...</span>
-              <span id="dailyStateDate" class="mono" style="margin-left:6px;font-size:11px;color:var(--fg-dim);"></span>
-            </div>
-            <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <span id="todayUsageBadge" class="badge badge-sky badge-xs mono" title="今日累计模型消耗（北京时间）"></span>
-              <button id="dailyStateEditBtn" class="btn btn-ghost btn-sm" type="button" style="min-height:26px;padding:0 8px;font-size:11.5px;">编辑</button>
-              <button id="dailyStateRerollBtn" class="btn btn-sm" type="button" style="min-height:26px;padding:0 9px;font-size:11.5px;">换一条</button>
-            </div>
-          </div>
-
-          <div class="field">
-            <label for="chatSystemPrompt">
-              <span>系统提示词（人设 / System Prompt）</span>
-              <span class="hint">决定机器人的语气与回答习惯</span>
-            </label>
-            <textarea id="chatSystemPrompt" class="textarea" rows="5"></textarea>
-            <div class="persona-bar">
-              <button class="btn btn-sm" type="button" data-persona="default">默认：嘴贫熟人坤坤</button>
-              <button class="btn btn-sm" type="button" data-persona="dev">技术搭子（直接干练）</button>
-              <button class="btn btn-sm" type="button" data-persona="casual">摸鱼铁子（嘴硬爱接梗）</button>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="field">
-              <label for="chatTemp"><span>Temperature（随机度）</span><span id="chatTempVal" class="mono hint">0.9</span></label>
-              <input id="chatTemp" type="range" min="0" max="2" step="0.1" value="0.9" style="width:100%;accent-color:var(--accent);" />
-            </div>
-            <div class="field">
-              <label for="chatTurns"><span>上下文记忆轮数（history_turns）</span><span class="hint">0 = 不记忆历史</span></label>
-              <input id="chatTurns" class="input mono" type="number" min="0" max="30" value="10" />
-            </div>
-            <div class="field">
-              <label for="chatMaxTokens"><span>单次最大输出 Token</span><span class="hint">建议 512–2048</span></label>
-              <input id="chatMaxTokens" class="input mono" type="number" min="64" max="16384" step="64" value="1024" />
-            </div>
-            <div class="field">
-              <label for="chatTimeout"><span>上游请求超时（秒）</span><span class="hint">推理模型建议 60–120s</span></label>
-              <input id="chatTimeout" class="input mono" type="number" min="5" max="180" value="45" />
-            </div>
-            <div class="field">
-              <label for="chatMemeCooldown"><span>斗图冷却轮数</span><span class="hint">连发表情包间隔；对方发图时可直接反斗</span></label>
-              <input id="chatMemeCooldown" class="input mono" type="number" min="0" max="20" value="2" />
-            </div>
-            <div class="field">
-              <label for="chatMemecubKey">
-                <span>MemeCub API Key（可选）</span>
-                <span class="hint"><a href="https://memecub.com/dashboard?tab=keys" target="_blank" rel="noopener noreferrer" style="color:var(--sky);text-decoration:none;">免费获取 1000次/月 ↗</a></span>
-              </label>
-              <div class="input-group">
-                <input id="chatMemecubKey" class="input mono" type="password" autocomplete="new-password" placeholder="留空则免 Key（每日 20 次/IP）" />
-                <button id="toggleMcKeyVisBtn" class="btn btn-sm" type="button">显示</button>
-                <button id="clearMcKeyBtn" class="btn btn-ghost btn-sm hidden" type="button" title="清除已保存的 MemeCub Key">清除</button>
-              </div>
-            </div>
-            <div class="field">
-              <label for="chatMemoryBatch"><span>记忆归纳触发消息数</span><span class="hint">累计 ≥ N 条未归纳消息才触发（默认 10）</span></label>
-              <input id="chatMemoryBatch" class="input mono" type="number" min="4" max="50" value="10" />
-            </div>
-            <div class="field">
-              <label for="chatMemoryIdle"><span>记忆归纳闲置时长（分钟）</span><span class="hint">会话安静 M 分钟后后台归纳（默认 10）</span></label>
-              <input id="chatMemoryIdle" class="input mono" type="number" min="1" max="180" value="10" />
-            </div>
-            <div class="field">
-              <label for="chatMemoryProvider"><span>记忆归纳专用供应商（可选）</span><span class="hint">可选低价供应商省主力额度</span></label>
-              <select id="chatMemoryProvider" class="select">
-                <option value="">跟随当前聊天供应商</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="chatMemoryModel"><span>记忆归纳模型覆盖（可选）</span><span class="hint">留空则用对应供应商默认模型</span></label>
-              <input id="chatMemoryModel" class="input mono" type="text" maxlength="180" placeholder="如：deepseek-chat / gpt-4.1-mini" />
-            </div>
-            <div class="field">
-              <label for="chatDebounceSeconds"><span>连发消息合并防抖（秒）</span><span class="hint">短时间连发合并为 1 次回复；0 = 关闭</span></label>
-              <input id="chatDebounceSeconds" class="input mono" type="number" min="0" max="8" step="0.5" value="2" />
-            </div>
-            <div class="field">
-              <label for="chatDailyUserLimit"><span>单人每日对话上限（轮）</span><span class="hint">防刷屏护栏，0 = 不限；/ 指令不受限</span></label>
-              <input id="chatDailyUserLimit" class="input mono" type="number" min="0" max="2000" value="80" />
-            </div>
-            <div class="field">
-              <label for="chatDailyTokenLimit"><span>全局每日 Token 熔断上限</span><span id="todayTokenHint" class="hint mono">0 = 不限</span></label>
-              <input id="chatDailyTokenLimit" class="input mono" type="number" min="0" max="50000000" step="10000" value="0" />
-            </div>
-            <div class="field">
-              <label for="chatImageModel"><span>生图 / 改图模型</span><span class="hint">flare 更快（~5–19s）；sunburst 画质/改图一致性更高</span></label>
-              <input id="chatImageModel" class="input mono" type="text" maxlength="120" placeholder="gpt-image-2.6-flare" />
-            </div>
-            <div class="field">
-              <label for="chatDailyImageLimit"><span>单人每日生图上限（张）</span><span class="hint">防刷图护栏，0 = 不限（复用 OpenAI 供应商 Key）</span></label>
-              <input id="chatDailyImageLimit" class="input mono" type="number" min="0" max="200" value="10" />
-            </div>
-          </div>
+          <button id="saveChatBtn" class="btn btn-primary" type="button">保存设置</button>
         </div>
 
-        <div class="card">
-          <div class="section-head">
-            <div>
-              <h2>会话记忆管理</h2>
-              <p>用户在 QQ 内发送 <code class="mono">/clear</code> 或 <code class="mono">新对话</code> 也可自行清空</p>
+        <div class="settings-stack">
+          <!-- Group 1: Core Chat & Persona -->
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <div class="settings-card-title">
+                <div>
+                  <h3>基础对话与人设</h3>
+                  <p class="settings-card-sub">控制自然语言开关、活人感语气、今日生活状态与核心采样参数</p>
+                </div>
+              </div>
+              <span class="badge badge-green badge-xs">核心</span>
             </div>
-            <button id="clearAllSessionsBtn" class="btn btn-danger btn-sm" type="button">清空全部会话</button>
+
+            <div class="toggle-grid">
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatEnabled" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>启用自然语言聊天</strong><br/><span class="hint">关闭后仅响应 /subscribe、/weather 等指令</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatHumanMode" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>真人聊天模式</strong><br/><span class="hint">口语短句、去 AI 腔与出戏声明（不影响分段开关）</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatSplitBubbles" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>偶尔分段连发</strong><br/><span class="hint">仅少数情况补发第 2 条（带冷却不连刷）；关闭则固定 1 条</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatInjectReset" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>按需注入重置监控数据</strong><br/><span class="hint">仅提到 Codex / 反重力 / 重置 / 额度时才注入，避免污染闲聊</span></span>
+                </label>
+              </div>
+            </div>
+
+            <div id="dailyStateStrip" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;margin-bottom:14px;border-radius:10px;background:rgba(34,197,94,0.06);border:1px solid rgba(34,197,94,0.22);font-size:12.5px;">
+              <div style="flex:1;min-width:220px;">
+                <span class="badge badge-green badge-xs" style="margin-right:6px;">坤坤今日状态</span>
+                <span id="dailyStateText" style="color:var(--fg);">加载中...</span>
+                <span id="dailyStateDate" class="mono" style="margin-left:6px;font-size:11px;color:var(--fg-dim);"></span>
+              </div>
+              <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span id="todayUsageBadge" class="badge badge-sky badge-xs mono" title="今日累计模型消耗（北京时间）"></span>
+                <button id="dailyStateEditBtn" class="btn btn-ghost btn-sm" type="button" style="min-height:26px;padding:0 8px;font-size:11.5px;">编辑</button>
+                <button id="dailyStateRerollBtn" class="btn btn-sm" type="button" style="min-height:26px;padding:0 9px;font-size:11.5px;">换一条</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="chatSystemPrompt">
+                <span>系统提示词（人设 / System Prompt）</span>
+                <span class="hint">决定机器人的基础性格与说话习惯</span>
+              </label>
+              <textarea id="chatSystemPrompt" class="textarea" rows="5"></textarea>
+              <div class="persona-bar">
+                <button class="btn btn-sm" type="button" data-persona="default">默认：嘴贫熟人坤坤</button>
+                <button class="btn btn-sm" type="button" data-persona="dev">技术搭子（直接干练）</button>
+                <button class="btn btn-sm" type="button" data-persona="casual">摸鱼铁子（嘴硬爱接梗）</button>
+              </div>
+            </div>
+
+            <div class="param-grid-4">
+              <div class="field">
+                <label for="chatTemp"><span>Temperature</span><span id="chatTempVal" class="mono hint">0.9</span></label>
+                <input id="chatTemp" type="range" min="0" max="2" step="0.1" value="0.9" style="width:100%;accent-color:var(--accent);margin-top:10px;" />
+              </div>
+              <div class="field">
+                <label for="chatTurns"><span>上下文轮数</span><span class="hint">0 = 不记忆</span></label>
+                <input id="chatTurns" class="input mono" type="number" min="0" max="30" value="10" />
+              </div>
+              <div class="field">
+                <label for="chatMaxTokens"><span>最大输出 Token</span><span class="hint">建议 512–2048</span></label>
+                <input id="chatMaxTokens" class="input mono" type="number" min="64" max="16384" step="64" value="1024" />
+              </div>
+              <div class="field">
+                <label for="chatTimeout"><span>请求超时（秒）</span><span class="hint">推理建议 60–120s</span></label>
+                <input id="chatTimeout" class="input mono" type="number" min="5" max="180" value="45" />
+              </div>
+            </div>
           </div>
-          <div id="sessionsWrap"></div>
+
+          <!-- Group 2: Long-Term Memory & Persona Evolution -->
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <div class="settings-card-title">
+                <div>
+                  <h3>长期记忆与人格演进</h3>
+                  <p class="settings-card-sub">三层记忆（L1 画像 / L2 日记 / L3 全文回溯）、熟络度、好感度与记忆归纳模型</p>
+                </div>
+              </div>
+              <span class="badge badge-violet badge-xs">记忆引擎</span>
+            </div>
+
+            <div class="toggle-grid">
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatMemoryEnabled" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>熟人长期记忆（L1画像 + L2日记）</strong><br/><span class="hint">闲置/定量及 /clear 前批量归纳，自动更新与消解矛盾</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatMemoryRecall" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>按需历史回忆（L3 FTS5）</strong><br/><span class="hint">对方提到“上次/之前/记得”时按会话检索归档日记与旧聊天</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatMemoryFamiliarity" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>关系熟度渐进</strong><br/><span class="hint">按互动天数与轮次分「刚认识 → 混熟了 → 老铁」三档调节分寸</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatDailyStateEnabled" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>今日生活状态与作息</strong><br/><span class="hint">全天一致的心情/嘴馋/计划 + 时段困意感（0 额外 Token，保前缀缓存）</span></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="param-grid-4">
+              <div class="field">
+                <label for="chatMemoryBatch"><span>归纳触发消息数</span><span class="hint">默认 10 条</span></label>
+                <input id="chatMemoryBatch" class="input mono" type="number" min="4" max="50" value="10" />
+              </div>
+              <div class="field">
+                <label for="chatMemoryIdle"><span>闲置时长（分钟）</span><span class="hint">默认 10 分钟</span></label>
+                <input id="chatMemoryIdle" class="input mono" type="number" min="1" max="180" value="10" />
+              </div>
+              <div class="field">
+                <label for="chatMemoryProvider"><span>归纳专用供应商</span><span class="hint">可选低价源</span></label>
+                <select id="chatMemoryProvider" class="select">
+                  <option value="">跟随当前聊天供应商</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="chatMemoryModel"><span>归纳模型覆盖</span><span class="hint">留空随默认</span></label>
+                <input id="chatMemoryModel" class="input mono" type="text" maxlength="180" placeholder="如：gpt-4.1-mini" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 3: Memes & AI Image Generation -->
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <div class="settings-card-title">
+                <div>
+                  <h3>表情包斗图与 AI 画图</h3>
+                  <p class="settings-card-sub">本地与在线斗图策略、MemeCub 额度及文生图 / 多轮改图配置</p>
+                </div>
+              </div>
+              <span class="badge badge-sky badge-xs">多模态互动</span>
+            </div>
+
+            <div class="toggle-grid">
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatMemeEnabled" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>表情包斗图</strong><br/><span class="hint">聊到合适语境偶尔从「表情包库」挑图回复（QQ 支持 /save 存图）</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatMemeOnlineSearch" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>在线搜图斗图（MemeCub）</strong><br/><span class="hint">本地库没匹配时按情绪词实时搜图（免 Key 20次/天，填 Key 1000次/月）</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatMemeAutoSaveOnline" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>在线图自动收入本地库</strong><br/><span class="hint">聊天时在线搜到的图自动缓存到本地，下次直接复用省额度</span></span>
+                </label>
+              </div>
+              <div class="toggle-tile">
+                <label class="switch">
+                  <input id="chatImageGenEnabled" type="checkbox" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span><strong>AI 画图与改图</strong><br/><span class="hint">支持 <code class="mono">/draw</code> / <code class="mono">/edit</code> 及聊天自然触发，画完 3 分钟内可改图或 <code class="mono">/save</code></span></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="param-grid-2">
+              <div class="field">
+                <label for="chatMemeCooldown"><span>斗图冷却轮数</span><span class="hint">连发表情包间隔；对方发图时可直接反斗</span></label>
+                <input id="chatMemeCooldown" class="input mono" type="number" min="0" max="20" value="2" />
+              </div>
+              <div class="field">
+                <label for="chatMemecubKey">
+                  <span>MemeCub API Key（可选）</span>
+                  <span class="hint"><a href="https://memecub.com/dashboard?tab=keys" target="_blank" rel="noopener noreferrer" style="color:var(--sky);text-decoration:none;">免费获取 1000次/月 ↗</a></span>
+                </label>
+                <div class="input-group">
+                  <input id="chatMemecubKey" class="input mono" type="password" autocomplete="new-password" placeholder="留空则免 Key（每日 20 次/IP）" />
+                  <button id="toggleMcKeyVisBtn" class="btn btn-sm" type="button">显示</button>
+                  <button id="clearMcKeyBtn" class="btn btn-ghost btn-sm hidden" type="button" title="清除已保存的 MemeCub Key">清除</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="chatImageModel"><span>生图 / 改图模型</span><span class="hint">flare 更快（~5–19s）；sunburst 画质/改图一致性更高</span></label>
+                <input id="chatImageModel" class="input mono" type="text" maxlength="120" placeholder="gpt-image-2.6-flare" />
+              </div>
+              <div class="field">
+                <label for="chatDailyImageLimit"><span>单人每日生图上限（张）</span><span class="hint">0 = 不限（复用 OpenAI / Responses 供应商 Key）</span></label>
+                <input id="chatDailyImageLimit" class="input mono" type="number" min="0" max="200" value="10" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Group 4: Guardrails & Active Sessions -->
+          <div class="settings-card">
+            <div class="settings-card-head">
+              <div class="settings-card-title">
+                <div>
+                  <h3>防刷护栏与会话管理</h3>
+                  <p class="settings-card-sub">连发合并防抖、每日额度护栏与活跃上下文清理</p>
+                </div>
+              </div>
+              <span class="badge badge-amber badge-xs">安全护栏</span>
+            </div>
+
+            <div class="param-grid-3" style="margin-bottom:18px;">
+              <div class="field">
+                <label for="chatDebounceSeconds"><span>连发合并防抖（秒）</span><span class="hint">0 = 关闭</span></label>
+                <input id="chatDebounceSeconds" class="input mono" type="number" min="0" max="8" step="0.5" value="2" />
+              </div>
+              <div class="field">
+                <label for="chatDailyUserLimit"><span>单人每日对话上限（轮）</span><span class="hint">0 = 不限；/ 指令不计</span></label>
+                <input id="chatDailyUserLimit" class="input mono" type="number" min="0" max="2000" value="80" />
+              </div>
+              <div class="field">
+                <label for="chatDailyTokenLimit"><span>全局每日 Token 熔断</span><span id="todayTokenHint" class="hint mono">0 = 不限</span></label>
+                <input id="chatDailyTokenLimit" class="input mono" type="number" min="0" max="50000000" step="10000" value="0" />
+              </div>
+            </div>
+
+            <div style="border-top:1px solid var(--border);padding-top:16px;">
+              <div class="section-head" style="margin-bottom:12px;">
+                <div>
+                  <h2>会话记忆管理</h2>
+                  <p>用户在 QQ 内发送 <code class="mono">/clear</code> 或 <code class="mono">新对话</code> 也可自行清空上下文（保留画像与好感）</p>
+                </div>
+                <button id="clearAllSessionsBtn" class="btn btn-danger btn-sm" type="button">清空全部会话</button>
+              </div>
+              <div id="sessionsWrap"></div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1449,18 +1734,21 @@
                   <button id="historyExportMemBtn" class="btn btn-ghost btn-sm" type="button" style="min-height:24px;padding:0 7px;font-size:11px;" title="复制为 Markdown 便于查看或备份">复制 MD</button>
                   <button id="historyToggleArchBtn" class="btn btn-ghost btn-sm" type="button" style="min-height:24px;padding:0 7px;font-size:11px;">含归档</button>
                 </div>
+                <button id="historyMemoryFoldBtn" class="btn btn-ghost btn-sm" type="button" aria-expanded="true" style="min-height:24px;padding:0 8px;font-size:11px;color:var(--fg-muted);">收起记忆面板</button>
+              </div>
+              <div id="historyMemoryBody" class="memory-body">
                 <form id="historyMemoryForm" class="memory-add-form">
                   <select id="historyMemoryKind" class="mini-select" aria-label="记忆类型">
                     <option value="fact">画像</option>
                     <option value="episode">日记</option>
                     <option value="followup">待跟进</option>
                   </select>
-                  <input id="historyMemoryInput" class="input" type="text" maxlength="80" placeholder="手动补充（点击已有词条可编辑）" aria-label="添加熟人记忆" />
-                  <button id="historyMemoryAddBtn" class="btn btn-sm" type="submit" style="min-height:26px;padding:0 9px;font-size:11.5px;">+ 记住</button>
+                  <input id="historyMemoryInput" class="input" type="text" maxlength="80" placeholder="手动补充（点击已有词条可编辑）" aria-label="添加熟人记忆" style="flex:1;min-width:180px;" />
+                  <button id="historyMemoryAddBtn" class="btn btn-sm" type="submit" style="min-height:26px;padding:0 10px;font-size:11.5px;">+ 记住</button>
                 </form>
+                <div id="historyMemoryChips" class="memory-chips"></div>
+                <div id="historyMemoryNotes" class="memory-notes"></div>
               </div>
-              <div id="historyMemoryChips" class="memory-chips"></div>
-              <div id="historyMemoryNotes" class="memory-notes"></div>
             </div>
             <div id="historyLog" class="chat-log" aria-live="polite"></div>
           </div>
@@ -1513,7 +1801,8 @@
             </div>
             <input id="memeFileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple class="hidden" />
             <div id="memeDropzone" class="meme-dropzone" role="button" tabindex="0" aria-label="点击或拖拽上传表情包">
-              <div style="font-size:13.5px;font-weight:600;color:var(--fg);margin-bottom:3px;">点击选择图片 / 拖拽到这里 / 直接 Ctrl+V 粘贴</div>
+              <span class="meme-dropzone-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg></span>
+              <div style="font-size:13.5px;font-weight:600;color:var(--fg);">点击选择图片 / 拖拽到这里 / 直接 Ctrl+V 粘贴</div>
               <div style="font-size:12px;color:var(--fg-muted);">单次最多 10 张，单张 ≤ 4MB，支持 GIF 动图（自动按 SHA-256 去重）</div>
             </div>
           </div>
@@ -1602,67 +1891,74 @@
 
       <!-- TAB 5: MONITOR -->
       <section id="tab-monitor" class="hidden">
-        <div class="section-head">
-          <div>
-            <h2>监控源状态</h2>
-            <p>已订阅目标：<span id="monitorTargetsText" class="mono">-</span></p>
+        <div class="monitor-stack">
+          <div class="monitor-card">
+            <div class="section-head">
+              <div>
+                <h2>监控源状态</h2>
+                <p>已订阅目标：<span id="monitorTargetsText" class="mono">-</span></p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button id="manualCheckBtn" class="btn btn-sm" type="button">立即手动抓取</button>
+                <button id="testPushBtn" class="btn btn-primary btn-sm" type="button">发送 QQ 测试推送</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:68px;">启用</th>
+                    <th>数据源</th>
+                    <th>级别</th>
+                    <th>间隔</th>
+                    <th>状态</th>
+                    <th>最近检查</th>
+                    <th>已收录</th>
+                    <th>耗时</th>
+                    <th style="width:82px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="sourcesTableBody"></tbody>
+              </table>
+            </div>
+            <div id="sourceTestBox" class="source-test-card hidden" style="margin-top:14px;margin-bottom:0;" aria-live="polite"></div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button id="manualCheckBtn" class="btn btn-sm" type="button">立即手动抓取</button>
-            <button id="testPushBtn" class="btn btn-primary btn-sm" type="button">发送 QQ 测试推送</button>
-          </div>
-        </div>
-        <div class="table-wrap" style="margin-bottom:14px;">
-          <table>
-            <thead>
-              <tr>
-                <th style="width:68px;">启用</th>
-                <th>数据源</th>
-                <th>级别</th>
-                <th>间隔</th>
-                <th>状态</th>
-                <th>最近检查</th>
-                <th>已收录</th>
-                <th>耗时</th>
-                <th style="width:82px;">操作</th>
-              </tr>
-            </thead>
-            <tbody id="sourcesTableBody"></tbody>
-          </table>
-        </div>
-        <div id="sourceTestBox" class="source-test-card hidden" aria-live="polite"></div>
-        <div style="height:12px;"></div>
 
-        <div class="section-head">
-          <div>
-            <h2>天气提醒订阅</h2>
-            <p>QQ 发送 <code class="mono">/weather 城市名</code> 开启（默认仅雨雪 07:30），支持 <code class="mono">/weather 每天</code> / <code class="mono">仅雨雪</code> / <code class="mono">08:00</code> / <code class="mono">关闭</code></p>
+          <div class="monitor-card">
+            <div class="section-head">
+              <div>
+                <h2>天气提醒订阅</h2>
+                <p>QQ 发送 <code class="mono">/weather 城市名</code> 开启（支持区级定位，默认仅雨雪 07:30），可发 <code class="mono">/weather 每天</code> / <code class="mono">仅雨雪</code> / <code class="mono">08:00</code> / <code class="mono">关闭</code></p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>会话</th>
+                    <th>城市</th>
+                    <th>模式</th>
+                    <th>时间</th>
+                    <th>状态</th>
+                    <th>最近实况 / 推送</th>
+                    <th style="width:128px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="weatherSubsBody"></tbody>
+              </table>
+            </div>
           </div>
-        </div>
-        <div class="table-wrap" style="margin-bottom:14px;">
-          <table>
-            <thead>
-              <tr>
-                <th>会话</th>
-                <th>城市</th>
-                <th>模式</th>
-                <th>时间</th>
-                <th>状态</th>
-                <th>最近实况 / 推送</th>
-                <th style="width:128px;">操作</th>
-              </tr>
-            </thead>
-            <tbody id="weatherSubsBody"></tbody>
-          </table>
-        </div>
 
-        <div class="section-head">
-          <div>
-            <h2>最近重置记录</h2>
-            <p>按发布时间倒序展示最近 12 条（权威源 + 社区源）</p>
+          <div class="monitor-card">
+            <div class="section-head">
+              <div>
+                <h2>最近重置记录</h2>
+                <p>按发布时间倒序展示最近 12 条（权威源 + 社区源）</p>
+              </div>
+            </div>
+            <div id="eventsList" class="event-list"></div>
           </div>
         </div>
-        <div id="eventsList" class="event-list"></div>
       </section>
     </main>
   </div>
@@ -1687,6 +1983,7 @@
             <label for="pProtocol">接口协议</label>
             <select id="pProtocol" class="select">
               <option value="openai">OpenAI 兼容 (/chat/completions)</option>
+              <option value="openai_responses">OpenAI Responses (/v1/responses)</option>
               <option value="anthropic">Anthropic Claude (/v1/messages)</option>
               <option value="gemini">Google Gemini (generateContent)</option>
             </select>
@@ -1849,12 +2146,21 @@
 
       const PROTO_LABEL = {
         openai: { text: "OpenAI 兼容", cls: "badge-sky" },
+        openai_responses: { text: "Responses", cls: "badge-cyan" },
         anthropic: { text: "Anthropic", cls: "badge-violet" },
         gemini: { text: "Gemini", cls: "badge-amber" },
       };
 
+      const PROTO_SHORT = {
+        openai: "openai",
+        openai_responses: "responses",
+        anthropic: "anthropic",
+        gemini: "gemini",
+      };
+
       const PROTO_URL_HINT = {
         openai: "https://api.openai.com/v1",
+        openai_responses: "https://api.openai.com/v1",
         anthropic: "https://api.anthropic.com",
         gemini: "https://generativelanguage.googleapis.com",
       };
@@ -2019,12 +2325,16 @@
       }
 
       function renderPresets() {
-        const html = state.presets.map((p) => `
-          <button class="preset-chip" type="button" data-preset="${esc(p.id)}" title="${esc(p.hint || "")}">
-            <span>${esc(p.name)}</span>
-            <span class="proto-tag">${esc(p.protocol)}</span>
-          </button>
-        `).join("");
+        const html = state.presets.map((p) => {
+          const pKey = String(p.protocol || "openai");
+          const pShort = PROTO_SHORT[pKey] || pKey;
+          return `
+            <button class="preset-chip" type="button" data-preset="${esc(p.id)}" title="${esc(p.hint || "")}">
+              <span>${esc(p.name)}</span>
+              <span class="proto-tag proto-tag--${esc(pKey)}">${esc(pShort)}</span>
+            </button>
+          `;
+        }).join("");
         $("presetGrid").innerHTML = html;
       }
 
@@ -2199,7 +2509,8 @@
             </article>
           `;
         }).join("");
-        wrap.innerHTML = `<div class="provider-grid">${cards}</div>`;
+        const singleCls = state.providers.length === 1 ? " is-single" : "";
+        wrap.innerHTML = `<div class="provider-grid${singleCls}">${cards}</div>`;
       }
 
       function renderChatSettings() {
@@ -3889,6 +4200,15 @@
         } finally {
           btn.disabled = false;
         }
+      });
+
+      $("historyMemoryFoldBtn")?.addEventListener("click", () => {
+        const body = $("historyMemoryBody");
+        const btn = $("historyMemoryFoldBtn");
+        if (!body || !btn) return;
+        const collapsed = body.classList.toggle("is-collapsed");
+        btn.setAttribute("aria-expanded", String(!collapsed));
+        btn.textContent = collapsed ? "展开记忆面板" : "收起记忆面板";
       });
 
       $("dailyStateRerollBtn").addEventListener("click", async () => {
