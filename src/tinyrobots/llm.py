@@ -10,6 +10,7 @@ import random
 import re
 import socket
 import time
+import zlib
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -641,6 +642,11 @@ def _looks_like_reasoning_openai_model(model: str) -> bool:
             "deepseek-r",
             "qwq",
             "qwen3",
+            "glm-4.5",
+            "glm-4.6",
+            "glm-4.7",
+            "glm-5",
+            "glm-z1",
             "gemini-2.5",
             "gemini-3",
             "gemini-4",
@@ -661,9 +667,12 @@ def _pick_openai_reasoning_effort(desired: str, model: str, quirks: dict[str, An
     bad: set[str] = set(quirks.get("unsupported_efforts") or ())
     tail = model.strip().lower().rsplit("/", 1)[-1]
     if desired == "off":
-        # OpenAI o1/o3/o4 models reject 'none'; non-reasoning models don't need the field at all.
-        if not _looks_like_reasoning_openai_model(model) or tail.startswith(("o1", "o3", "o4")):
+        if not _looks_like_reasoning_openai_model(model):
             return None
+        # Always-thinking models (e.g. o1/o3/o4, glm-5.4) reject 'none'; use 'low' instead of omitting
+        # so they don't fall back to expensive server-side medium/high thinking budgets.
+        if tail.startswith(("o1", "o3", "o4")) or quirks.get("always_thinking"):
+            return None if "low" in bad else "low"
         return None if "none" in bad else "none"
     for cand in _OPENAI_EFFORT_FALLBACKS.get(desired, (desired,)):
         if cand not in bad:
@@ -784,6 +793,78 @@ def _build_openai_body(
     return body
 
 
+def _adapt_reasoning_effort_error(
+    lower: str,
+    quirks: dict[str, Any],
+    sent_effort: str | None,
+    *,
+    allow_bare_reasoning: bool = False,
+) -> bool:
+    """Adapt reasoning_effort / reasoning.effort errors (English & Chinese always-thinking cues)."""
+    if not sent_effort:
+        return False
+    cn_thinking_cue = "思考" in lower and any(
+        k in lower for k in ("不支持", "始终", "关闭", "无效", "请使用", "仅支持")
+    )
+    en_reasoning_cue = (
+        "reasoning_effort" in lower
+        or (allow_bare_reasoning and "reasoning" in lower)
+        or ("reasoning" in lower and ("effort" in lower or f"'{sent_effort}'" in lower or f'"{sent_effort}"' in lower))
+        or (f"'{sent_effort}'" in lower and "effort" in lower)
+        or (f'"{sent_effort}"' in lower and "effort" in lower)
+    )
+    if not (en_reasoning_cue or cn_thinking_cue):
+        return False
+    param_rejected = (
+        any(
+            k in lower
+            for k in (
+                "unknown parameter",
+                "unrecognized request argument",
+                "extra inputs are not permitted",
+                "unexpected keyword",
+                "unsupported parameter",
+                "is not a valid parameter",
+            )
+        )
+        and "value" not in lower
+        and "supported values" not in lower
+    )
+    if param_rejected and not quirks.get("omit_reasoning_effort"):
+        quirks["omit_reasoning_effort"] = True
+        return True
+    if cn_thinking_cue or any(
+        k in lower
+        for k in (
+            "unsupported",
+            "not support",
+            "does not support",
+            "invalid",
+            "supported values",
+            "allowed",
+            "must be",
+            "enum",
+            "unknown",
+            "cannot be disabled",
+        )
+    ):
+        bad = set(quirks.get("unsupported_efforts") or ())
+        changed = False
+        if sent_effort not in bad:
+            bad.add(sent_effort)
+            quirks["unsupported_efforts"] = bad
+            changed = True
+        if (
+            sent_effort == "none"
+            and not quirks.get("always_thinking")
+            and any(k in lower for k in ("始终思考", "不支持关闭思考", "cannot be disabled", "low", "minimal"))
+        ):
+            quirks["always_thinking"] = True
+            changed = True
+        return changed
+    return False
+
+
 def _adapt_openai_quirks(
     err_msg: str,
     quirks: dict[str, Any],
@@ -848,39 +929,8 @@ def _adapt_openai_quirks(
 
     # 4. reasoning_effort unsupported param or rejected enum value
     # Skip if this error was actually about 'temperature' being incompatible with reasoning_effort.
-    if not temp_changed and sent_effort and (
-        "reasoning_effort" in lower
-        or ("reasoning" in lower and "effort" in lower)
-        or (f"'{sent_effort}'" in lower and "reasoning" in lower)
-        or (f'"{sent_effort}"' in lower and "reasoning" in lower)
-    ):
-        param_rejected = (
-            any(
-                k in lower
-                for k in (
-                    "unknown parameter",
-                    "unrecognized request argument",
-                    "extra inputs are not permitted",
-                    "unexpected keyword",
-                    "unsupported parameter",
-                    "is not a valid parameter",
-                )
-            )
-            and "value" not in lower
-            and "supported values" not in lower
-        )
-        if param_rejected and not quirks.get("omit_reasoning_effort"):
-            quirks["omit_reasoning_effort"] = True
-            changed = True
-        elif any(
-            k in lower
-            for k in ("unsupported", "not support", "does not support", "invalid", "supported values", "allowed", "must be", "enum", "unknown")
-        ):
-            bad = set(quirks.get("unsupported_efforts") or ())
-            if sent_effort not in bad:
-                bad.add(sent_effort)
-                quirks["unsupported_efforts"] = bad
-                changed = True
+    if not temp_changed and _adapt_reasoning_effort_error(lower, quirks, sent_effort):
+        changed = True
 
     return changed
 
@@ -987,38 +1037,10 @@ def _adapt_responses_quirks(
         quirks["omit_max_output_tokens"] = True
         changed = True
 
-    if not temp_changed and sent_effort and (
-        "reasoning" in lower
-        or (f"'{sent_effort}'" in lower and "effort" in lower)
-        or (f'"{sent_effort}"' in lower and "effort" in lower)
+    if not temp_changed and _adapt_reasoning_effort_error(
+        lower, quirks, sent_effort, allow_bare_reasoning=True
     ):
-        param_rejected = (
-            any(
-                k in lower
-                for k in (
-                    "unknown parameter",
-                    "unrecognized request argument",
-                    "extra inputs are not permitted",
-                    "unexpected keyword",
-                    "unsupported parameter",
-                    "is not a valid parameter",
-                )
-            )
-            and "value" not in lower
-            and "supported values" not in lower
-        )
-        if param_rejected and not quirks.get("omit_reasoning_effort"):
-            quirks["omit_reasoning_effort"] = True
-            changed = True
-        elif any(
-            k in lower
-            for k in ("unsupported", "not support", "does not support", "invalid", "supported values", "allowed", "must be", "enum", "unknown")
-        ):
-            bad = set(quirks.get("unsupported_efforts") or ())
-            if sent_effort not in bad:
-                bad.add(sent_effort)
-                quirks["unsupported_efforts"] = bad
-                changed = True
+        changed = True
 
     return changed
 
@@ -2923,7 +2945,7 @@ class ChatService:
                     [{"role": "user", "content": prompt}],
                     system_prompt="你是精准克制的熟人记忆策展器，只输出合法 JSON 对象，不要解释或代码块。",
                     temperature=0.2,
-                    max_tokens=540,
+                    max_tokens=760,
                     timeout_seconds=30.0,
                 )
             except Exception as exc:
@@ -2937,7 +2959,7 @@ class ChatService:
                 provider_name=mem_prov.name,
                 model=res.model or mem_prov.model,
                 source="memory",
-                thinking_effort="off",
+                thinking_effort=res.thinking_effort,
                 prompt_tokens=res.prompt_tokens,
                 completion_tokens=res.completion_tokens,
                 reasoning_tokens=res.reasoning_tokens,
@@ -3142,7 +3164,7 @@ class ChatService:
                     [{"role": "user", "content": prompt}],
                     system_prompt="你是“坤坤”本人在心里默记刚才聊到哪了，口语自然简短、带点人味，只输出备忘正文。",
                     temperature=0.35,
-                    max_tokens=420,
+                    max_tokens=640,
                     timeout_seconds=25.0,
                 )
             except Exception as exc:
@@ -3156,7 +3178,7 @@ class ChatService:
                 provider_name=mem_prov.name,
                 model=res.model or mem_prov.model,
                 source="compact",
-                thinking_effort="off",
+                thinking_effort=res.thinking_effort,
                 prompt_tokens=res.prompt_tokens,
                 completion_tokens=res.completion_tokens,
                 reasoning_tokens=res.reasoning_tokens,
@@ -3285,7 +3307,7 @@ class ChatService:
                 [{"role": "user", "content": prompt}],
                 system_prompt="你是精简记忆提取器，只输出合法 JSON 数组，不要输出任何解释或代码块。",
                 temperature=0.1,
-                max_tokens=160,
+                max_tokens=400,
                 timeout_seconds=20.0,
             )
         except Exception as exc:
@@ -3297,7 +3319,7 @@ class ChatService:
             provider_name=provider.name,
             model=res.model or provider.model,
             source="memory",
-            thinking_effort="off",
+            thinking_effort=res.thinking_effort,
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             reasoning_tokens=res.reasoning_tokens,
@@ -3330,7 +3352,7 @@ class ChatService:
             images=[image],
             system_prompt="你是表情包打标助手，只输出简短逗号分隔标签。",
             temperature=0.3,
-            max_tokens=96,
+            max_tokens=320,
             timeout_seconds=25.0,
         )
         self.store.record_llm_usage(
@@ -3338,7 +3360,7 @@ class ChatService:
             provider_name=prov.name,
             model=res.model or prov.model,
             source="meme_tag",
-            thinking_effort="off",
+            thinking_effort=res.thinking_effort,
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             reasoning_tokens=res.reasoning_tokens,
@@ -3395,8 +3417,9 @@ class ChatService:
 
         sys_parts.append(
             "[天气感想规则]\n"
-            "- 上方已经附带了简洁有序的天气预报卡片，你**不需要**再把温度、湿度、今明预报重新复述一遍。\n"
-            "- 你只需要紧接在预报卡片下方，像真朋友一样写 1～2 句对今天这天气的真实感想、吐槽或穿衣/带伞叮嘱（30～75 字为宜）。\n"
+            "- 上方已经附带了简洁有序的天气预报卡片，你**不需要**再把温度、湿度、今明预报逐项复述一遍。\n"
+            "- 你只需要紧接在预报卡片下方，像真朋友一样写 1～2 句对今天这天气的真实感想、吐槽或实用小叮嘱（30～75 字为宜）。\n"
+            "- **严禁复读套话**：不要老说“气温偏低，多穿点别硬扛”“注意防寒保暖”“多喝热水”这种千篇一律的模板句，每次换个自然鲜活的说法。\n"
             "- 严格忠实于真实天气数据，别瞎编；严禁列表符号、Markdown、网址、[MEME:...] 或 [DRAW:...] 标签。"
         )
         sys_prompt = "\n\n".join(sys_parts)
@@ -3404,25 +3427,50 @@ class ChatService:
         mode_lbl = WEATHER_MODE_LABELS.get(mode, mode)
         now_local = datetime.now(timezone.utc).astimezone(get_zone(self.tz_name))
         now_hhmm = now_local.strftime("%H:%M")
+        weekday_lbl = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[now_local.weekday()]
         facts = build_weather_fact_sheet(report, mode=mode, notify_time=notify_time, enabled=enabled)
+
+        angle_hints = (
+            "从“体感温度/风吹在脸上或手上的真实触感”切入吐槽一句",
+            "顺着今天是周几的日常节奏（早起通勤/撑到周末/赖床心情）自然带出穿衣或出门提醒",
+            "抓住实况反差（如看着出太阳其实很冷、或者今明升温/降温对比）给个接地气的小建议",
+            "用轻松损友/熟人调侃的口吻聊聊这天气，或者顺嘴提一句热乎吃喝/摸鱼心情",
+            "聚焦出门最实用的一件细节（围巾手套/鞋子/带伞/温差叠穿），一两句说透",
+            "像刚拉开窗帘看了一眼天似的随口感慨一句，自然带点生活味和幽默感",
+        )
+        if scene == "push":
+            ang_seed = f"{report.today.date}|{session_key}"
+            angle_hint = angle_hints[zlib.crc32(ang_seed.encode("utf-8")) % len(angle_hints)]
+        else:
+            angle_hint = random.choice(angle_hints)
+
+        recent_block = ""
+        try:
+            recent_remarks = self.store.list_recent_weather_remarks(session_key, limit=3)
+            if recent_remarks:
+                recent_lines = "\n".join(f"- {r}" for r in recent_remarks)
+                recent_block = f"\n最近几天刚发过的天气感想（严禁复读、不要沿用相同句式或高频词）：\n{recent_lines}\n"
+        except Exception:
+            pass
+
         if scene == "setup":
             user_prompt = (
-                f"现在是 {now_hhmm}。对方刚把天气提醒设成了「{report.location_name}」（{mode_lbl}，每天 {notify_time}）。\n"
-                "预报卡片已经排好在上面了，请直接写末尾 1～2 句：顺嘴应一声记下了，再补一句你对今天这天气的真实感想或穿衣/带伞叮嘱：\n"
-                f"{facts}"
+                f"现在是 {weekday_lbl} {now_hhmm}。对方刚把天气提醒设成了「{report.location_name}」（{mode_lbl}，每天 {notify_time}）。\n"
+                f"预报卡片已经排好在上面了，请直接写末尾 1～2 句：顺嘴应一声记下了，再补一句你对今天这天气的感想（参考切入角度：{angle_hint}）：\n"
+                f"{facts}{recent_block}"
             )
         elif scene == "push":
             kind = "雨雪天提醒" if report.today.is_rain_or_snow else "每日定时天气提醒"
             user_prompt = (
-                f"现在是 {now_hhmm}，到点给对方发{kind}了。\n"
-                "预报卡片已经排好在上面了，请直接写末尾 1～2 句：像朋友自然打个招呼，说说你对今天这天气的真实感想、吐槽或穿衣/带伞叮嘱：\n"
-                f"{facts}"
+                f"现在是 {weekday_lbl} {now_hhmm}，到点给对方发{kind}了。\n"
+                f"预报卡片已经排好在上面了，请直接写末尾 1～2 句：像朋友自然打个招呼，换个新鲜说法聊聊今天这天气（今天切入角度：{angle_hint}）：\n"
+                f"{facts}{recent_block}"
             )
         else:
             user_prompt = (
-                f"现在是 {now_hhmm}。对方刚来查天气。\n"
-                "预报卡片已经排好在上面了，请直接写末尾 1～2 句你对今天这天气的真实感想、吐槽或穿衣/带伞叮嘱：\n"
-                f"{facts}"
+                f"现在是 {weekday_lbl} {now_hhmm}。对方刚来查天气。\n"
+                f"预报卡片已经排好在上面了，请直接写末尾 1～2 句你对今天这天气的真实感想、吐槽或叮嘱（参考切入角度：{angle_hint}）：\n"
+                f"{facts}{recent_block}"
             )
 
         fast_prov = replace(prov, thinking_enabled=False)
@@ -3431,16 +3479,16 @@ class ChatService:
                 fast_prov,
                 [{"role": "user", "content": user_prompt}],
                 system_prompt=sys_prompt,
-                temperature=min(1.0, max(0.75, float(settings.temperature))),
-                max_tokens=160,
-                timeout_seconds=12.0,
+                temperature=min(1.0, max(0.85, float(settings.temperature))),
+                max_tokens=512,
+                timeout_seconds=20.0,
             )
             self.store.record_llm_usage(
                 provider_id=prov.id,
                 provider_name=prov.name,
                 model=res.model or prov.model,
                 source="weather",
-                thinking_effort="off",
+                thinking_effort=res.thinking_effort,
                 prompt_tokens=res.prompt_tokens,
                 completion_tokens=res.completion_tokens,
                 reasoning_tokens=res.reasoning_tokens,

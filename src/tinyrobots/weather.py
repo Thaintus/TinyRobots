@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import time
 import weakref
+import zlib
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -450,20 +451,87 @@ def _fmt_temp_1(val: float) -> str:
     return "0.0" if abs(v) < 0.05 else f"{v:.1f}"
 
 
+_SNOW_REMARKS = (
+    "今天有雪，鞋底防滑点，出门提前留几分钟慢慢走。",
+    "下雪天路面滑，穿暖和点也别走太急，安全第一。",
+    "雪天又冷又滑，帽子手套都带上，路上多留神脚下。",
+    "飘雪的天最容易冻手冻脚，裹严实再出门，赶路别太冲。",
+)
+_RAIN_REMARKS = (
+    "今天大概率有雨，包里顺手带伞，别等下起来干瞪眼。",
+    "有雨的天鞋容易湿，挑双耐造点的鞋，出门也别忘带伞。",
+    "出门记得带伞，雨天路滑早晚能见度也差些，慢点走。",
+    "看预报今天要淋点雨，提前带伞出门，省得半路淋成落汤鸡。",
+)
+_FREEZE_SUNNY_REMARKS = (
+    "别看太阳挂着挺亮堂，体感零下可一点不含糊，围巾拉链都拉紧点。",
+    "纯属“假暖和”的晴冷天，风吹脸上照样刮皮，羽绒服别客气。",
+    "阳光看着骗人，其实外头冷得直哈白气，出门手套最好带上。",
+    "这种大晴冷天最容易穿少，看着亮堂实则冻耳朵，裹厚实点。",
+    "今天是典型的晴但刺骨，出门先喝口热乎的再冲，别靠抖取暖。",
+)
+_FREEZE_GLOOMY_REMARKS = (
+    "又阴又冻的体感真挺考验人，厚羽绒服配围巾安排上，别跟冷风较劲。",
+    "这温度配上阴天看着就冷，出门全副武装，能躲屋里就少在风口吹。",
+    "体感已经钻进零下了，手揣兜里别露外头，早起出门多穿一层准没错。",
+    "今儿冷空气存在感拉满，秋裤厚外套都别省，路上走快点暖和暖和。",
+    "外面冻得挺扎实，脖子手腕护好了，别为了利落少穿那一件。",
+)
+_CHILLY_REMARKS = (
+    "早晚挺凉飕飕的，外套里面多叠一件，风吹着不至于透心凉。",
+    "气温还是偏凉，出门顺手抓件厚点的外套，早起通勤别着凉。",
+    "这天待在风口挺凉的，穿暖和点，中午暖和些再脱也不迟。",
+    "冷意挺明显的，出门拉链拉好，喝杯热豆浆或热茶暖暖胃挺合适。",
+    "温度不高，穿衣服宁可厚一点也别赌自己扛冻，舒服最重要。",
+)
+_HOT_REMARKS = (
+    "今天挺晒挺热，防晒和冰水都备上，中午尽量少往大太阳底下钻。",
+    "高温天出门跟进桑拿似的，多补水，能走阴凉处就别硬晒。",
+    "今儿热得挺实在，穿轻薄透气的，空调房进出也别贪凉过头。",
+    "太阳毒温度高，出门戴个帽子或打把伞，记得多喝点水。",
+)
+_SWING_REMARKS = (
+    "早晚温差拉得挺开，洋葱式叠穿最稳妥，中午热了脱、晚上冷了套。",
+    "早起冻手、中午暖和，带件好穿脱的外套最省心。",
+    "一天里温差不小，早出晚归的话别光看最高温穿衣服。",
+    "早晚和午后像两个季节，顺手带件外套兜底准没错。",
+)
+_WINDY_REMARKS = (
+    "今天风不小，穿件防风外层，发型什么的就随缘吧。",
+    "外头风刮得挺起劲，防风外套安排上，骑车或走路慢点。",
+    "大风天体感会比温度更冷一截，衣领拉好别灌风。",
+    "风力挺明显，出门注意防风，帽子戴牢省得追着跑。",
+)
+_COMFORT_REMARKS = (
+    "今天温度和天气都挺友好，正常穿衣就行，出门心情都能松快点。",
+    "难得挺舒服的天，不用太纠结穿啥，中午顺便出去透透气不错。",
+    "天气稳稳当当的，没啥折腾人的地方，按平时习惯穿就妥。",
+    "今天气候挺温和，出门不用全副武装，轻装上阵刚刚好。",
+)
+
+
+def _pick_variant(pool: tuple[str, ...], seed_key: str) -> str:
+    idx = zlib.crc32(seed_key.encode("utf-8")) % len(pool)
+    return pool[idx]
+
+
 def build_weather_tips(day: DayForecast) -> list[str]:
+    seed = f"{day.date}:{day.weather_code}"
     tips: list[str] = []
     if day.is_snow:
-        tips.append("今天有雪，出门穿防滑保暖，路上慢点走")
+        tips.append(_pick_variant(_SNOW_REMARKS, seed + ":snow").rstrip("。"))
     elif day.is_rain_or_snow:
-        tips.append("今天大概率有雨，出门记得带伞，别淋成落汤鸡")
+        tips.append(_pick_variant(_RAIN_REMARKS, seed + ":rain").rstrip("。"))
     if (day.temp_max - day.temp_min) >= 10.0:
-        tips.append("早晚温差挺大，顺手带件外套")
+        tips.append(_pick_variant(_SWING_REMARKS, seed + ":swing").rstrip("。"))
     if day.temp_max >= 35.0:
-        tips.append("今天挺晒挺热，注意防晒多喝水")
+        tips.append(_pick_variant(_HOT_REMARKS, seed + ":hot").rstrip("。"))
+    elif day.temp_min <= -3.0:
+        tips.append(_pick_variant(_FREEZE_GLOOMY_REMARKS, seed + ":freeze").rstrip("。"))
     elif day.temp_min <= 5.0:
-        tips.append("气温偏低，多穿点别硬扛")
+        tips.append(_pick_variant(_CHILLY_REMARKS, seed + ":cold").rstrip("。"))
     if day.wind_max >= 35.0:
-        tips.append("风有点大，注意防风")
+        tips.append(_pick_variant(_WINDY_REMARKS, seed + ":wind").rstrip("。"))
     return tips[:2]
 
 
@@ -540,8 +608,43 @@ def default_weather_remark(
     scene: str = "query",
     notify_time: str = "",
 ) -> str:
-    tips = build_weather_tips(report.today)
-    body = "，".join(tips) + "。" if tips else "今天天气还算舒服，出门不用太操心。"
+    d = report.today
+    seed = f"{d.date}|{report.location_name}|{scene}"
+    is_sunny_now = report.current_label in ("晴", "大部晴朗")
+    if d.is_snow:
+        primary = _pick_variant(_SNOW_REMARKS, seed + "|snow")
+    elif d.is_rain_or_snow:
+        primary = _pick_variant(_RAIN_REMARKS, seed + "|rain")
+    elif d.temp_max >= 35.0:
+        primary = _pick_variant(_HOT_REMARKS, seed + "|hot")
+    elif report.apparent_temp <= -5.0 or d.temp_min <= -3.0:
+        pool = _FREEZE_SUNNY_REMARKS if is_sunny_now else _FREEZE_GLOOMY_REMARKS
+        primary = _pick_variant(pool, seed + "|freeze")
+    elif (d.temp_max - d.temp_min) >= 10.0:
+        primary = _pick_variant(_SWING_REMARKS, seed + "|swing")
+    elif d.temp_min <= 5.0:
+        primary = _pick_variant(_CHILLY_REMARKS, seed + "|chilly")
+    elif d.wind_max >= 35.0:
+        primary = _pick_variant(_WINDY_REMARKS, seed + "|wind")
+    else:
+        primary = _pick_variant(_COMFORT_REMARKS, seed + "|ok")
+
+    extra = ""
+    if d.wind_max >= 35.0 and primary not in _WINDY_REMARKS:
+        extra = "另外今天风挺大，外层挑防风点的。"
+    elif report.tomorrow is not None:
+        tmr = report.tomorrow
+        delta = tmr.temp_max - d.temp_max
+        if not d.is_rain_or_snow and tmr.is_snow:
+            extra = "顺带提一嘴，明天预报有雪，提前把保暖鞋找出来。"
+        elif not d.is_rain_or_snow and tmr.is_rain_or_snow:
+            extra = "明天看样子要变天下雨，伞记得放顺手的地方。"
+        elif delta >= 4.0:
+            extra = "好消息是明天能回暖一点，先扛过今天。"
+        elif delta <= -4.0:
+            extra = "明天还要再降一波温，厚衣服别急着收。"
+
+    body = f"{primary}{extra}"
     if scene == "setup" and notify_time:
         return f"行，记下了，每天 {notify_time} 喊你看天气。{body}"
     return body

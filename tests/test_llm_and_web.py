@@ -3200,3 +3200,94 @@ async def test_ponytail_perf_memory_and_safety_regressions(tmp_path: Path, monke
         qc._media_cache[("c2c", "u1", "k2")] = (1e18, "stale_fi")
         await qc.send_image(tgt, image_loader=_load_img, cache_key="k2")
         assert loader_calls == 1 and sent_infos == ["good_fi", "stale_fi", "fresh_fi"]
+
+
+@pytest.mark.asyncio
+async def test_always_thinking_glm_adaptation_and_weather_remark_variety(tmp_path: Path) -> None:
+    from tinyrobots.weather import DayForecast, WeatherReport, default_weather_remark
+
+    # 1. Fallback remarks vary across consecutive cold days and distinguish sunny vs gloomy freeze
+    sunny_remarks = set()
+    gloomy_remarks = set()
+    for day_num in range(10, 17):
+        d = DayForecast(f"2026-12-{day_num}", 3, "阴", "☁️", 4.0, -3.0, 5, 0.0, 14.0)
+        tmr = DayForecast(f"2026-12-{day_num + 1}", 3, "阴", "☁️", 2.0, -2.0, 5, 0.0, 12.0)
+        r_sun = WeatherReport("山东省·莱山区", -2.6, -7.6, 66, "晴", "☀️", d, tmr)
+        r_阴 = WeatherReport("山东省·莱山区", -2.6, -7.6, 66, "阴", "☁️", d, tmr)
+        s_txt = default_weather_remark(r_sun, scene="push")
+        g_txt = default_weather_remark(r_阴, scene="push")
+        assert "别硬扛" not in s_txt and "别硬扛" not in g_txt
+        sunny_remarks.add(s_txt)
+        gloomy_remarks.add(g_txt)
+    assert len(sunny_remarks) >= 3 and len(gloomy_remarks) >= 3
+    assert sunny_remarks.isdisjoint(gloomy_remarks)
+
+    # 2. Always-thinking model (e.g. Zhipu glm-5.4) rejecting 'none' in Chinese adapts to 'low' and caches it
+    seen_bodies: list[dict] = []
+
+    def glm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        eff = body.get("reasoning_effort")
+        if eff == "none":
+            return httpx.Response(
+                400,
+                json={"error": {"code": "1210", "message": "该模型始终思考，不支持关闭思考；请使用 low、high 或 max。"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "glm-5.4",
+                "choices": [{"message": {"role": "assistant", "content": "太阳看着挺亮堂，体感零下七度多风一吹直往领口钻，围巾手套别忘了。"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 35, "completion_tokens_details": {"reasoning_tokens": 1}},
+            },
+        )
+
+    cfg = Config(
+        app=AppSettings(db_path=tmp_path / "glm_w.db", timezone="Asia/Shanghai"),
+        qq=QQSettings(mode="websocket", app_id="1001", client_secret="sec", dry_run=True),
+        web=WebSettings(enabled=True, host="127.0.0.1", port=18099, admin_password="pw", session_secret="s" * 32),
+        behavior=BehaviorSettings(),
+        sources=[],
+        config_path=tmp_path / "config.yaml",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(glm_handler)) as hc:
+        svc = MonitorService(cfg, llm_client=LLMClient(direct_client=hc))
+        try:
+            svc.store.create_provider(
+                name="zhipu",
+                protocol="openai",
+                base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+                api_key="k",
+                model="glm-5.4",
+                thinking_enabled=False,
+                set_active=True,
+            )
+            svc.store.append_chat_message(
+                "c2c:u1",
+                "assistant",
+                "☁️ 山东省·莱山区\n实况：晴 -2.6°C\n\n昨天刚说过的旧天气感想示例。",
+                provider_name="天气提醒",
+                model="weather",
+            )
+            d0 = DayForecast("2026-12-17", 3, "阴", "☁️", 4.0, -3.0, 0, 0.0, 12.0)
+            rep = WeatherReport("山东省·莱山区", -2.6, -7.6, 66, "晴", "☀️", d0, None)
+            out1 = await svc.chat_service.compose_weather_message(
+                "c2c:u1", rep, scene="push", mode="daily", notify_time="07:00", enabled=True, fallback="FB"
+            )
+            assert "太阳看着挺亮堂" in out1 and out1 != "FB"
+            # First call tried 'none' -> 400 -> adapted to 'low' with max_tokens >= 512
+            assert seen_bodies[0].get("reasoning_effort") == "none"
+            assert seen_bodies[1].get("reasoning_effort") == "low"
+            assert seen_bodies[1].get("max_tokens", 0) >= 512
+            # Anti-repetition history injected into user prompt
+            usr_prompt = str(seen_bodies[1]["messages"][1]["content"])
+            assert "昨天刚说过的旧天气感想示例" in usr_prompt
+            # Second call hits cached always_thinking quirk and immediately sends 'low' with 0 retries
+            out2 = await svc.chat_service.compose_weather_message(
+                "c2c:u1", rep, scene="push", mode="daily", notify_time="07:00", enabled=True, fallback="FB"
+            )
+            assert "太阳看着挺亮堂" in out2 and len(seen_bodies) == 3
+            assert seen_bodies[2].get("reasoning_effort") == "low"
+        finally:
+            await svc.close()

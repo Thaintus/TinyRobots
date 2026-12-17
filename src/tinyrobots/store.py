@@ -3469,3 +3469,25 @@ class Store:
         )
         self._conn.commit()
         return cur.rowcount > 0
+
+    def list_recent_weather_remarks(self, session_key: str, *, limit: int = 3) -> list[str]:
+        """Return trailing remark paragraphs from the most recent weather messages sent to a session."""
+        skey = (session_key or "").strip()
+        lim = max(1, min(10, int(limit)))
+        rows = self._conn.execute(
+            """
+            SELECT content FROM chat_messages
+            WHERE session_key = ? AND role = 'assistant' AND model = 'weather'
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (skey, lim),
+        ).fetchall()
+        remarks: list[str] = []
+        for r in rows:
+            txt = str(r["content"] or "").strip()
+            tail = txt.rsplit("\n\n", 1)[-1].strip() if "\n\n" in txt else txt
+            tail = " ".join(tail.split())
+            if tail:
+                remarks.append(tail[:90])
+        return remarks
