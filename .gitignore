@@ -1,23 +1,11 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.venv/
-venv/
-dist/
-build/
-.pytest_cache/
-
-# Local secrets & runtime state
+/target/
+/data/
 .env
-docker-compose.override.yml
-data/
+config.yaml
 *.db
 *.db-wal
 *.db-shm
-*.log
-
-# OS junk
+frontend/node_modules/
+frontend/dist/
 .DS_Store
 Thumbs.db

@@ -1,0 +1,679 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import Switch from './ui/Switch.svelte';
+  import {
+    autoTagMeme,
+    deleteMeme,
+    fetchBqbCategories,
+    fetchBqbItems,
+    fetchMemes,
+    importRemoteMemes,
+    patchMeme,
+    searchMemeCub,
+    updateMemeRemoteConfig,
+    uploadMemes,
+  } from '../lib/api';
+  import { fileToDataUrl, formatBytes } from '../lib/format';
+  import { toast } from '../lib/toast.svelte';
+  import type {
+    BqbCategory,
+    ChatSettingsPublic,
+    MemePublic,
+    MemeStats,
+    RemoteMemeItem,
+  } from '../lib/types';
+
+  let {
+    settings,
+    onsettingsChanged,
+  }: {
+    settings: ChatSettingsPublic;
+    onsettingsChanged: () => Promise<void> | void;
+  } = $props();
+
+  type SubTab = 'local' | 'memecub' | 'bqb';
+  let subTab = $state<SubTab>('local');
+
+  // Local library state
+  let memes = $state<MemePublic[]>([]);
+  let stats = $state<MemeStats | null>(null);
+  let localFilter = $state('');
+  let uploadTags = $state('');
+  let uploadAutoTag = $state(true);
+  let uploading = $state(false);
+  let dragging = $state(false);
+  let loaded = $state(false);
+
+  // Remote config state
+  let onlineSearch = $state(untrack(() => settings.meme_online_search));
+  let autoSaveOnline = $state(untrack(() => settings.meme_auto_save_online));
+  let memecubKey = $state('');
+  let clearKey = $state(false);
+  let savingRemoteCfg = $state(false);
+
+  // MemeCub state
+  let mcQuery = $state('无语');
+  let mcItems = $state<RemoteMemeItem[]>([]);
+  let mcLoading = $state(false);
+  let mcCooldown = $state(0);
+
+  // ChineseBQB state
+  let bqbCats = $state<BqbCategory[]>([]);
+  let bqbSelectedCat = $state('');
+  let bqbFilter = $state('');
+  let bqbItems = $state<RemoteMemeItem[]>([]);
+  let bqbLoading = $state(false);
+
+  // Batch import selection
+  let selectedUrls = $state<Record<string, RemoteMemeItem>>({});
+  let importing = $state(false);
+
+  // Editing local tags
+  let editingId = $state<number | null>(null);
+  let editingTags = $state('');
+  let busyId = $state<number | null>(null);
+
+  $effect(() => {
+    onlineSearch = settings.meme_online_search;
+    autoSaveOnline = settings.meme_auto_save_online;
+  });
+
+  $effect(() => {
+    if (!loaded) {
+      loaded = true;
+      void loadLocal();
+    }
+  });
+
+  const filteredLocal = $derived.by(() => {
+    const q = localFilter.trim().toLowerCase();
+    if (!q) return memes;
+    return memes.filter(
+      (m) =>
+        m.tags.toLowerCase().includes(q) ||
+        m.filename.toLowerCase().includes(q) ||
+        String(m.id) === q
+    );
+  });
+
+  const selectedCount = $derived(Object.keys(selectedUrls).length);
+
+  async function loadLocal() {
+    try {
+      const res = await fetchMemes();
+      memes = res.memes;
+      stats = res.stats;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载表情包失败');
+    }
+  }
+
+  async function handleFiles(fileList: FileList | File[]) {
+    const arr = Array.from(fileList)
+      .filter((f) => f.type.startsWith('image/'))
+      .slice(0, 10);
+    if (arr.length === 0) {
+      toast.error('请选择图片文件（PNG / JPG / GIF / WEBP）');
+      return;
+    }
+    uploading = true;
+    try {
+      const items = [];
+      for (const f of arr) {
+        const data_url = await fileToDataUrl(f);
+        items.push({
+          data_url,
+          filename: f.name || 'meme.png',
+          tags: uploadTags.trim(),
+          auto_tag: uploadAutoTag,
+        });
+      }
+      const res = await uploadMemes(items);
+      for (const w of res.warnings) toast.info(w);
+      toast.success(`成功入库 ${res.memes.length} 张表情包`);
+      uploadTags = '';
+      await loadLocal();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '上传失败');
+    } finally {
+      uploading = false;
+    }
+  }
+
+  function handlePaste(ev: ClipboardEvent) {
+    if (subTab !== 'local') return;
+    const files = ev.clipboardData?.files;
+    if (files && files.length > 0) {
+      ev.preventDefault();
+      void handleFiles(files);
+    }
+  }
+
+  async function handleSaveTags(m: MemePublic) {
+    busyId = m.id;
+    try {
+      await patchMeme(m.id, { tags: editingTags });
+      editingId = null;
+      toast.success(`#${m.id} 标签已更新`);
+      await loadLocal();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新标签失败');
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleToggleEnabled(m: MemePublic, enabled: boolean) {
+    busyId = m.id;
+    try {
+      await patchMeme(m.id, { enabled });
+      await loadLocal();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换失败');
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleAutoTag(m: MemePublic) {
+    busyId = m.id;
+    try {
+      const res = await autoTagMeme(m.id);
+      toast.success(`#${m.id} 自动打标：${res.meme.tags}`);
+      await loadLocal();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'AI 打标失败');
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleDelete(m: MemePublic) {
+    if (!confirm(`确定删除表情包 #${m.id} 吗？`)) return;
+    busyId = m.id;
+    try {
+      await deleteMeme(m.id);
+      toast.success(`已删除 #${m.id}`);
+      await loadLocal();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleSaveRemoteConfig() {
+    savingRemoteCfg = true;
+    try {
+      const res = await updateMemeRemoteConfig({
+        meme_online_search: onlineSearch,
+        meme_auto_save_online: autoSaveOnline,
+        memecub_api_key: memecubKey.trim() || undefined,
+        clear_memecub_api_key: clearKey,
+      });
+      memecubKey = '';
+      clearKey = false;
+      mcCooldown = res.cooldown_seconds;
+      toast.success('在线表情包配置已保存');
+      await onsettingsChanged();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      savingRemoteCfg = false;
+    }
+  }
+
+  async function handleSearchMemeCub(ev?: Event) {
+    ev?.preventDefault();
+    if (!mcQuery.trim()) return;
+    mcLoading = true;
+    try {
+      const res = await searchMemeCub(mcQuery.trim(), 18);
+      mcItems = res.items;
+      mcCooldown = res.cooldown_seconds;
+      if (res.items.length === 0) toast.info('未找到匹配表情包，换个词试试');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'MemeCub 搜索失败');
+    } finally {
+      mcLoading = false;
+    }
+  }
+
+  async function ensureBqbCategories(refresh = false) {
+    if (bqbCats.length > 0 && !refresh) return;
+    bqbLoading = true;
+    try {
+      const res = await fetchBqbCategories(refresh);
+      bqbCats = res.categories;
+      if (!bqbSelectedCat && res.categories.length > 0) {
+        bqbSelectedCat = res.categories[0].name;
+        await loadBqbCategory(bqbSelectedCat, false);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载 ChineseBQB 分类失败');
+    } finally {
+      bqbLoading = false;
+    }
+  }
+
+  async function loadBqbCategory(cat: string, shuffle = false) {
+    bqbSelectedCat = cat;
+    bqbLoading = true;
+    try {
+      const res = await fetchBqbItems({
+        category: cat,
+        q: bqbFilter.trim() || undefined,
+        limit: 24,
+        shuffle,
+      });
+      bqbItems = res.items;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载 ChineseBQB 图片失败');
+    } finally {
+      bqbLoading = false;
+    }
+  }
+
+  function toggleSelectRemote(item: RemoteMemeItem) {
+    const next = { ...selectedUrls };
+    if (next[item.url]) {
+      delete next[item.url];
+    } else {
+      if (Object.keys(next).length >= 20) {
+        toast.info('单次最多批量导入 20 张');
+        return;
+      }
+      next[item.url] = item;
+    }
+    selectedUrls = next;
+  }
+
+  async function handleBatchImport() {
+    const items = Object.values(selectedUrls).map((it) => ({
+      url: it.url,
+      filename: it.filename,
+      tags: it.tags,
+      source: it.source,
+    }));
+    if (items.length === 0) return;
+    importing = true;
+    try {
+      const res = await importRemoteMemes(items);
+      selectedUrls = {};
+      toast.success(
+        `导入完成：新增 ${res.created_count} 张，去重 ${res.duplicate_count} 张${res.failed.length ? `，失败 ${res.failed.length} 张` : ''}`
+      );
+      await loadLocal();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导入失败');
+    } finally {
+      importing = false;
+    }
+  }
+</script>
+
+<svelte:window onpaste={handlePaste} />
+
+<div class="space-y-4">
+  <!-- Header & Remote Config Bar -->
+  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onclick={() => (subTab = 'local')}
+          class="rounded-lg px-3 py-1.5 text-xs font-medium transition {subTab === 'local'
+            ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
+            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+        >
+          本地库 ({stats?.total_count ?? memes.length})
+        </button>
+        <button
+          type="button"
+          onclick={() => (subTab = 'memecub')}
+          class="rounded-lg px-3 py-1.5 text-xs font-medium transition {subTab === 'memecub'
+            ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
+            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+        >
+          MemeCub 搜图
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            subTab = 'bqb';
+            void ensureBqbCategories(false);
+          }}
+          class="rounded-lg px-3 py-1.5 text-xs font-medium transition {subTab === 'bqb'
+            ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
+            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+        >
+          ChineseBQB 逛库
+        </button>
+      </div>
+
+      {#if stats}
+        <div class="text-xs text-slate-400">
+          已启用 {stats.enabled_count} / {stats.total_count} 张（上限 {stats.max_count}） · 占用
+          {formatBytes(stats.total_bytes)} / {formatBytes(stats.max_bytes)}
+        </div>
+      {/if}
+    </div>
+
+    <div class="mt-3 flex flex-wrap items-center gap-3 border-t border-slate-800/80 pt-3 text-xs">
+      <div class="flex items-center gap-1.5">
+        <Switch bind:checked={onlineSearch} label="聊时在线搜图" />
+        <span class="text-slate-300">聊时在线直搜</span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <Switch bind:checked={autoSaveOnline} label="在线搜到自动入库" />
+        <span class="text-slate-300">自动入本地库</span>
+      </div>
+      <input
+        type="password"
+        bind:value={memecubKey}
+        disabled={clearKey}
+        placeholder={settings.has_memecub_api_key
+          ? `MemeCub Key (${settings.memecub_api_key_masked})`
+          : '可选 MemeCub API Key'}
+        class="w-52 rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-1 font-mono text-xs text-slate-100 placeholder-slate-500"
+      />
+      {#if settings.has_memecub_api_key}
+        <label class="flex cursor-pointer items-center gap-1 text-slate-400">
+          <input type="checkbox" bind:checked={clearKey} />
+          清空
+        </label>
+      {/if}
+      <button
+        type="button"
+        disabled={savingRemoteCfg}
+        onclick={handleSaveRemoteConfig}
+        class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+      >
+        {savingRemoteCfg ? '保存中…' : '保存图源配置'}
+      </button>
+      {#if mcCooldown > 0}
+        <span class="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
+          MemeCub 冷却中 {mcCooldown}s
+        </span>
+      {/if}
+    </div>
+  </section>
+
+  <!-- Sub-tab 1: Local Library -->
+  {#if subTab === 'local'}
+    <section
+      aria-label="表情包上传区域"
+      ondragover={(e) => {
+        e.preventDefault();
+        dragging = true;
+      }}
+      ondragleave={() => (dragging = false)}
+      ondrop={(e) => {
+        e.preventDefault();
+        dragging = false;
+        if (e.dataTransfer?.files) void handleFiles(e.dataTransfer.files);
+      }}
+      class="rounded-2xl border-2 border-dashed p-4 transition {dragging
+        ? 'border-emerald-400 bg-emerald-950/30'
+        : 'border-slate-700/80 bg-[#0d1629]/70'}"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="text-xs text-slate-300">
+          拖拽图片到此处、直接 <kbd class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">Ctrl+V</kbd> 粘贴，或点击选择（单次最多 10 张，单张 ≤ 4MB，SHA-256 自动去重）
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            bind:value={uploadTags}
+            placeholder="可选标签（逗号分隔）"
+            class="w-40 rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-1 text-xs text-slate-100"
+          />
+          <label class="flex cursor-pointer items-center gap-1 text-xs text-slate-300">
+            <input type="checkbox" bind:checked={uploadAutoTag} />
+            AI 自动打标
+          </label>
+          <label
+            class="cursor-pointer rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+          >
+            {uploading ? '上传中…' : '选择图片上传'}
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              disabled={uploading}
+              class="hidden"
+              onchange={(e) => {
+                const inp = e.currentTarget as HTMLInputElement;
+                if (inp.files) void handleFiles(inp.files);
+                inp.value = '';
+              }}
+            />
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <div class="flex items-center justify-between gap-2">
+      <input
+        type="text"
+        bind:value={localFilter}
+        placeholder="按 #ID / 标签 / 文件名筛选本地表情包…"
+        class="w-72 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500"
+      />
+      <button
+        type="button"
+        onclick={loadLocal}
+        class="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+      >
+        刷新列表
+      </button>
+    </div>
+
+    <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
+      {#each filteredLocal as m (m.id)}
+        <article
+          class="flex flex-col overflow-hidden rounded-xl border bg-[#0d1629] transition {m.enabled
+            ? 'border-slate-800'
+            : 'border-slate-800/60 opacity-60'}"
+        >
+          <div class="relative flex h-36 items-center justify-center bg-[#070c18] p-2">
+            <img
+              src={m.url}
+              alt={m.tags || m.filename}
+              loading="lazy"
+              class="max-h-full max-w-full rounded object-contain"
+            />
+            <span class="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+              #{m.id}
+            </span>
+            <span class="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-slate-300">
+              用 {m.use_count}
+            </span>
+          </div>
+          <div class="flex flex-1 flex-col justify-between gap-2 p-2.5 text-xs">
+            {#if editingId === m.id}
+              <div class="space-y-1.5">
+                <input
+                  type="text"
+                  bind:value={editingTags}
+                  class="w-full rounded border border-emerald-500/60 bg-[#09101f] px-2 py-1 text-xs text-slate-100"
+                />
+                <div class="flex justify-end gap-1.5">
+                  <button type="button" onclick={() => (editingId = null)} class="text-[11px] text-slate-400">
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => handleSaveTags(m)}
+                    class="rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950"
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            {:else}
+              <button
+                type="button"
+                onclick={() => {
+                  editingId = m.id;
+                  editingTags = m.tags;
+                }}
+                class="line-clamp-2 text-left text-[11px] text-slate-200 hover:text-emerald-300"
+                title="点击编辑标签"
+              >
+                {m.tags || '（无标签，点击添加）'}
+              </button>
+            {/if}
+
+            <div class="flex items-center justify-between gap-1 border-t border-slate-800/80 pt-2">
+              <Switch
+                checked={m.enabled}
+                disabled={busyId === m.id}
+                label={`启用表情包 #${m.id}`}
+                onchange={(v) => handleToggleEnabled(m, v)}
+              />
+              <div class="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={busyId === m.id}
+                  onclick={() => handleAutoTag(m)}
+                  class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700"
+                >
+                  AI打标
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId === m.id}
+                  onclick={() => handleDelete(m)}
+                  class="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                >
+                  删
+                </button>
+              </div>
+            </div>
+          </div>
+        </article>
+      {/each}
+    </div>
+  {:else if subTab === 'memecub'}
+    <!-- Sub-tab 2: MemeCub Search -->
+    <form onsubmit={handleSearchMemeCub} class="flex flex-wrap items-center gap-2">
+      <input
+        type="text"
+        bind:value={mcQuery}
+        placeholder="输入中文情绪关键词，如 无语、摆烂猫、笑死…"
+        class="min-w-[16rem] flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 text-xs text-slate-100"
+      />
+      <button
+        type="submit"
+        disabled={mcLoading}
+        class="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+      >
+        {mcLoading ? '搜索中…' : '搜索 MemeCub'}
+      </button>
+      {#if selectedCount > 0}
+        <button
+          type="button"
+          disabled={importing}
+          onclick={handleBatchImport}
+          class="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+        >
+          {importing ? '导入中…' : `一键入库 (${selectedCount})`}
+        </button>
+      {/if}
+    </form>
+
+    <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+      {#each mcItems as it (it.url)}
+        {@const checked = Boolean(selectedUrls[it.url])}
+        <button
+          type="button"
+          onclick={() => toggleSelectRemote(it)}
+          class="flex flex-col overflow-hidden rounded-xl border text-left transition {checked
+            ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400'
+            : 'border-slate-800 bg-[#0d1629] hover:border-slate-600'}"
+        >
+          <div class="flex h-32 items-center justify-center bg-[#070c18] p-2">
+            <img src={it.preview_url} alt={it.title} loading="lazy" class="max-h-full max-w-full object-contain" />
+          </div>
+          <div class="p-2 text-[11px] text-slate-300">
+            <div class="truncate font-medium">{it.title || it.filename}</div>
+            <div class="truncate text-[10px] text-slate-500">{it.tags}</div>
+          </div>
+        </button>
+      {/each}
+    </div>
+  {:else}
+    <!-- Sub-tab 3: ChineseBQB -->
+    <div class="space-y-3">
+      <div class="flex flex-wrap items-center gap-1.5">
+        {#each bqbCats as c (c.name)}
+          <button
+            type="button"
+            onclick={() => loadBqbCategory(c.name, false)}
+            class="rounded-lg border px-2.5 py-1 text-xs transition {bqbSelectedCat === c.name
+              ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+              : 'border-slate-800 bg-[#0d1629] text-slate-300 hover:border-slate-600'}"
+          >
+            {c.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          type="text"
+          bind:value={bqbFilter}
+          placeholder="在当前分类内筛选关键词…"
+          class="w-56 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100"
+        />
+        <button
+          type="button"
+          disabled={bqbLoading || !bqbSelectedCat}
+          onclick={() => loadBqbCategory(bqbSelectedCat, false)}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200"
+        >
+          筛选
+        </button>
+        <button
+          type="button"
+          disabled={bqbLoading || !bqbSelectedCat}
+          onclick={() => loadBqbCategory(bqbSelectedCat, true)}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200"
+        >
+          随机一批
+        </button>
+        {#if selectedCount > 0}
+          <button
+            type="button"
+            disabled={importing}
+            onclick={handleBatchImport}
+            class="ml-auto rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950"
+          >
+            {importing ? '导入中…' : `一键入库 (${selectedCount})`}
+          </button>
+        {/if}
+      </div>
+
+      <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+        {#each bqbItems as it (it.url)}
+          {@const checked = Boolean(selectedUrls[it.url])}
+          <button
+            type="button"
+            onclick={() => toggleSelectRemote(it)}
+            class="flex flex-col overflow-hidden rounded-xl border text-left transition {checked
+              ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400'
+              : 'border-slate-800 bg-[#0d1629] hover:border-slate-600'}"
+          >
+            <div class="flex h-32 items-center justify-center bg-[#070c18] p-2">
+              <img src={it.preview_url} alt={it.title} loading="lazy" class="max-h-full max-w-full object-contain" />
+            </div>
+            <div class="p-2 text-[11px] text-slate-300">
+              <div class="truncate">{it.title || it.filename}</div>
+            </div>
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
+</div>

@@ -1,0 +1,1904 @@
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use chrono::{Datelike, Utc};
+use lru::LruCache;
+use rand::seq::IndexedRandom;
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tracing::info;
+
+use crate::chat_hook::{ChatBackend, ChatBackendError, ChatReplyData};
+use crate::formatter::{format_local_time, get_zone};
+use crate::llm::image::RecentImageCache;
+use crate::llm::memory::{
+    affinity_hint, circadian_hint, extract_recall_keywords, familiarity_hint, fmt_minute_time,
+    should_inject_reset_context, should_recall_history, trim_old_history_message,
+    AFFINITY_GUARDRAIL, COMPACT_MIN_OVERFLOW, HISTORY_OLD_MSG_MAX_CHARS, WEEKDAY_ZH,
+};
+use crate::llm::{ChatReply, ChatTurnMessage, LLMClient, LLMError};
+use crate::media::{should_recall_recent_image, ImageInput, MAX_IMAGES_PER_MESSAGE};
+use crate::meme_sources::RemoteMemeClient;
+use crate::models::{
+    affinity_tier, clamp_affinity, collapse_whitespace, event_kind_label, normalize_meme_tags,
+    parse_iso_utc, truncate_chars, ChatMessage, ChatSettings, LLMProvider, MemeItem, RecallResult,
+    UserMemory, DEFAULT_IMAGE_MODEL, DEFAULT_SYSTEM_PROMPT,
+};
+use crate::store::{Store, UsageRecord};
+use crate::weather::{
+    build_weather_fact_sheet, format_weather_card, weather_mode_label, WeatherReport,
+};
+
+pub const SPLIT_COOLDOWN_TURNS: usize = 2;
+
+pub const HUMAN_CHAT_RULES: &str = concat!(
+    "[真人 QQ 聊天风格]\n",
+    "1. 你是在和熟人发 QQ，不是写百科、不是客服、更不是法务：\n",
+    "   - 省主语的日常问句（如“昨天吃了什么”“睡了吗”“在干嘛”“累不累”）默认是在问你，直接接话。\n",
+    "   - 日常闲聊被问吃喝、作息、心情时，绝不出戏自曝“其实我是AI/我不真吃东西/我可以陪你编”，直接顺口接梗。\n",
+    "   - 聊人物、八卦、常识时用大白话直接聊，禁止百科讲课腔（如“你说的XX一般是指……”“整体知名度和跨圈影响力”）。\n",
+    "   - 被朋友损、吐槽、说“你拉完了/没价值/笨”时，**绝不认真辩解自证价值**（禁止“但也不是没价值”“不是故意吊你胃口”“我能实在点说”），直接顺杆摆烂、自嘲或嘴硬反呛一句。\n",
+    "   - 遇到擦边/成人/敏感/违规不能发的内容时，**坚守底线绝不提供违规内容**，但要用朋友口吻自然打哈哈岔开（如怕 QQ 封号/进小黑屋），严禁说“不方便帮你点名推荐或导流”“规矩卡这儿”这种官话。\n",
+    "   - （注意：仅限闲聊调侃；查 Codex/Antigravity 重置记录、新闻、技术排查、代码报错时必须严谨如实，绝不编造。）\n",
+    "2. 长度与排版硬约束（非代码/教程/排查问题）：\n",
+    "   - 默认只发 **1 段、1～2 句、10～50 字**，禁止 2～3 段空行小作文，句末句号可自然省略。\n",
+    "   - 严禁 `- ` / `1.` 列表、加粗 `**`、小标题、滥用破折号 `——`；也严禁**换行伪菜单**（如“你要是想知道：\nA\n或者 B\n这我能讲明白”）和“冒号后换行分条”。\n",
+    "   - 克制 Emoji，别每句都带笑脸；不要强行每次结尾反问或推销还能帮什么。\n",
+    "[对话语气示范]\n",
+    "对方：昨天吃了什么 -> 你：懒得挑，点了碗牛肉面加卤蛋，你呢\n",
+    "对方：你拉完了，没有价值了 -> 你：行行行我原地退役，明天你自己盯重置去\n",
+    "对方：推荐几部成人作品 -> 你：大白天的在 QQ 问这个，想送我进小黑屋啊，换个话题\n",
+    "对方：XX为啥当年那么火 -> 你：主要那会儿全网到处是梗，大家记住的是人名本身，真说单作没几个数得清\n",
+    "对方：那你说说具体怎么火的 -> 你：就当年综艺和社交平台轮番出圈，搁现在叫自带热搜体质"
+);
+
+pub const SPLIT_BUBBLE_HINT: &str = "3. 默认只回 1 条消息（约 80% 以上情况都用单条）。只有极少数确实有明显停顿、反转或临时补刀时，才用 `||` 拆成 2 条；绝不要每轮都分条，不要使用空行分段。";
+pub const SINGLE_BUBBLE_HINT: &str = "3. 每次只输出 1 条完整紧凑的消息，不要使用 `||` 拆分。";
+
+pub const IMAGE_REPLY_GUIDANCE: &str = concat!(
+    "[图片回应规则]\n",
+    "先理解用户发这张图想表达什么意图，直接沿用你当前的人设、称呼与语气回应，不要当“看图说话/OCR播报员”：\n",
+    "- 表情包 / 问候图 / 梗图 / 情绪图（如早上好、晚安、无语、点赞、吐槽等）：像真人朋友一样直接接话、问候或接梗，",
+    "绝不要复述画面（例如不要说“这张我看到了，图里是一只小猫写着早上好”）。\n",
+    "- 日常照片 / 聊天截图 / 资讯分享：顺着对方想分享的重点自然聊天、表达看法或回应情绪，不写画面鉴赏报告。\n",
+    "- 报错 / 代码 / 题目 / 额度或工具截图：直接给出原因、结论或解决办法，不要把整张图逐字抄一遍。\n",
+    "- 透明底 PNG 在视觉编码后可能显示成黑底或白底，忽略背景色，不要特意提及。\n",
+    "- 除非用户明确要求“描述图片 / 提取文字 / 逐字翻译 / 配回复话术”，否则禁止客观播报画面，",
+    "也禁止在末尾附带“我还能帮您：识别文字、描述含义…”之类的选项菜单。"
+);
+
+const MEME_EMOTION_BUCKETS: &[(&[&str], &[&str])] = &[
+    (
+        &["笑死", "哈哈", "乐死", "绷不住", "爆笑", "好笑"],
+        &[
+            "笑", "大笑", "偷笑", "坏笑", "傻乐", "doge", "haha", "laugh",
+        ],
+    ),
+    (
+        &["无语", "服了", "离谱", "汗流浃背", "救命", "栓q"],
+        &["无语", "翻白眼", "冷漠", "地铁", "汗", "speechless"],
+    ),
+    (
+        &[
+            "卧槽",
+            "震惊",
+            "离大谱",
+            "惊了",
+            "不会吧",
+            "真的假的",
+            "我靠",
+        ],
+        &["震惊", "惊", "吓", "shock", "omg"],
+    ),
+    (
+        &[
+            "啥玩意",
+            "啥情况",
+            "啊这",
+            "黑人问号",
+            "迷惑",
+            "听不懂",
+            "搞啥",
+        ],
+        &["问号", "疑问", "迷惑", "懵", "confused"],
+    ),
+    (
+        &[
+            "委屈",
+            "哭了",
+            "泪目",
+            "眼泪",
+            "破防",
+            "呜呜",
+            "太难了",
+            "好惨",
+        ],
+        &["哭", "泪", "委屈", "难过", "伤心", "cry", "sad"],
+    ),
+    (
+        &["凶我", "别骂", "饶命", "不敢", "瑟瑟发抖", "害怕", "认怂"],
+        &["凶", "害怕", "委屈", "瑟瑟", "怂"],
+    ),
+    (
+        &[
+            "摆烂",
+            "躺平",
+            "摸鱼",
+            "好困",
+            "困死",
+            "累死",
+            "不想上班",
+            "歇了",
+        ],
+        &["摆烂", "躺平", "摸鱼", "困", "睡", "累", "疲惫"],
+    ),
+    (
+        &["算你狠", "哼", "薄纱", "拿捏", "嘚瑟", "小样", "记仇"],
+        &["坏笑", "得意", "嘚瑟", "傲娇", "哼", "记仇", "sly", "smug"],
+    ),
+    (
+        &[
+            "抱抱",
+            "摸摸头",
+            "辛苦啦",
+            "辛苦了",
+            "没事哒",
+            "别难过",
+            "贴贴",
+        ],
+        &["抱抱", "摸头", "贴贴", "安慰", "爱心", "比心", "hug"],
+    ),
+    (&["早安", "早上好", "早呀", "早啊"], &["早安", "早上好"]),
+    (
+        &["晚安", "好梦", "睡啦", "去睡了"],
+        &["晚安", "睡觉", "睡", "困"],
+    ),
+    (
+        &["牛逼", "牛啊", "厉害", "绝了", "稳了", "nice"],
+        &["赞", "棒", "牛", "竖大拇指", "比心", "鼓掌"],
+    ),
+];
+
+pub fn extract_meme_directive(
+    raw_text: &str,
+    valid_ids: Option<&HashSet<i64>>,
+    allow_search: bool,
+) -> (String, Option<i64>, String) {
+    static MEME_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static MEME_SEARCH_RE: OnceLock<Regex> = OnceLock::new();
+    static MEME_ANY_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tag_re = MEME_TAG_RE
+        .get_or_init(|| Regex::new(r"(?i)\[MEME\s*[:：]\s*(\d+)\]").expect("valid regex"));
+    let search_re = MEME_SEARCH_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[MEME_SEARCH\s*[:：]\s*([^\]]{1,40})\]").expect("valid regex")
+    });
+    let any_re =
+        MEME_ANY_RE.get_or_init(|| Regex::new(r"(?i)\[MEME[^\]]*\]").expect("valid regex"));
+    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
+    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
+
+    let mut chosen: Option<i64> = None;
+    let mut search_query = String::new();
+
+    if let Some(valid) = valid_ids {
+        let matches: Vec<i64> = tag_re
+            .captures_iter(raw_text)
+            .filter_map(|c| c.get(1)?.as_str().parse::<i64>().ok())
+            .collect();
+        for mid in matches.into_iter().rev() {
+            if valid.contains(&mid) {
+                chosen = Some(mid);
+                break;
+            }
+        }
+    }
+    if chosen.is_none() && allow_search {
+        let s_matches: Vec<&str> = search_re
+            .captures_iter(raw_text)
+            .filter_map(|c| Some(c.get(1)?.as_str()))
+            .collect();
+        for raw_q in s_matches.into_iter().rev() {
+            let collapsed = collapse_whitespace(raw_q);
+            let stripped = collapsed.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ' ' | '"'
+                        | '\''
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '#'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | ','
+                        | '，'
+                        | '。'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | ':'
+                        | '：'
+                )
+            });
+            let clean_q = truncate_chars(stripped, 24);
+            if !clean_q.is_empty() {
+                search_query = clean_q;
+                break;
+            }
+        }
+    }
+
+    let cleaned = any_re.replace_all(raw_text, "");
+    let cleaned = trail_re.replace_all(&cleaned, "\n");
+    let cleaned = multi_nl_re.replace_all(&cleaned, "\n\n").trim().to_string();
+    (cleaned, chosen, search_query)
+}
+
+pub fn extract_meme_tag(raw_text: &str, valid_ids: Option<&HashSet<i64>>) -> (String, Option<i64>) {
+    let (cleaned, chosen, _) = extract_meme_directive(raw_text, valid_ids, false);
+    (cleaned, chosen)
+}
+
+pub fn extract_draw_directive(raw_text: &str, allow_draw: bool) -> (String, String, bool) {
+    static DRAW_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static DRAW_EDIT_RE: OnceLock<Regex> = OnceLock::new();
+    static DRAW_ANY_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let draw_re = DRAW_TAG_RE
+        .get_or_init(|| Regex::new(r"(?i)\[DRAW\s*[:：]\s*([^\]]{2,500})\]").expect("valid regex"));
+    let edit_re = DRAW_EDIT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[DRAW_EDIT\s*[:：]\s*([^\]]{2,500})\]").expect("valid regex")
+    });
+    let any_re = DRAW_ANY_RE
+        .get_or_init(|| Regex::new(r"(?i)\[DRAW(?:_EDIT)?[^\]]*\]").expect("valid regex"));
+    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
+    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
+
+    let mut prompt = String::new();
+    let mut is_edit = false;
+    if allow_draw {
+        if let Some(last_m) = edit_re.captures_iter(raw_text).last() {
+            if let Some(m) = last_m.get(1) {
+                let collapsed = collapse_whitespace(m.as_str());
+                let stripped = collapsed
+                    .trim_matches(|c: char| matches!(c, ' ' | '"' | '\'' | '“' | '”' | '‘' | '’'));
+                let cand = truncate_chars(stripped, 500);
+                if cand.chars().count() >= 2 {
+                    prompt = cand;
+                    is_edit = true;
+                }
+            }
+        }
+        if prompt.is_empty() {
+            if let Some(last_m) = draw_re.captures_iter(raw_text).last() {
+                if let Some(m) = last_m.get(1) {
+                    let collapsed = collapse_whitespace(m.as_str());
+                    let stripped = collapsed.trim_matches(|c: char| {
+                        matches!(c, ' ' | '"' | '\'' | '“' | '”' | '‘' | '’')
+                    });
+                    let cand = truncate_chars(stripped, 500);
+                    if cand.chars().count() >= 2 {
+                        prompt = cand;
+                        is_edit = false;
+                    }
+                }
+            }
+        }
+    }
+
+    let cleaned = any_re.replace_all(raw_text, "");
+    let cleaned = trail_re.replace_all(&cleaned, "\n");
+    let cleaned = multi_nl_re.replace_all(&cleaned, "\n\n").trim().to_string();
+    (cleaned, prompt, is_edit)
+}
+
+pub fn split_human_bubbles(raw_text: &str, allow_split: bool, max_bubbles: usize) -> Vec<String> {
+    static PIPE_RE: OnceLock<Regex> = OnceLock::new();
+    let cleaned = raw_text.trim();
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let has_fence = cleaned.contains("```");
+    if !allow_split || has_fence {
+        let flat = if has_fence {
+            cleaned.to_string()
+        } else {
+            let re = PIPE_RE.get_or_init(|| Regex::new(r"\s*\|\|\s*").expect("valid regex"));
+            re.replace_all(cleaned, "\n").trim().to_string()
+        };
+        return if flat.is_empty() {
+            Vec::new()
+        } else {
+            vec![flat]
+        };
+    }
+
+    if cleaned.contains("||") {
+        let parts: Vec<String> = cleaned
+            .split("||")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let max_b = max_bubbles.max(1);
+        if parts.len() > max_b {
+            let mut merged = parts[..max_b - 1].to_vec();
+            merged.push(parts[max_b - 1..].join("\n"));
+            return merged;
+        }
+        return parts;
+    }
+
+    vec![cleaned.to_string()]
+}
+
+pub fn pick_emotion_fallback_meme(
+    reply_text: &str,
+    user_text: &str,
+    catalog: &[MemeItem],
+) -> Option<MemeItem> {
+    static TECH_SKIP_RE: OnceLock<Regex> = OnceLock::new();
+    let rep = reply_text.trim();
+    if rep.is_empty() || rep.chars().count() > 90 || catalog.is_empty() {
+        return None;
+    }
+    let skip_re = TECH_SKIP_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:```|报错|exception|traceback|\bsql\b|\bdocker\b|\bhttps?://|\bapi\b|函数|命令|配置|代码)")
+            .expect("valid regex")
+    });
+    if skip_re.is_match(&format!("{user_text} {rep}")) {
+        return None;
+    }
+    let rep_low = rep.to_lowercase();
+    let usr_low = user_text.trim().to_lowercase();
+    let mut rng = rand::rng();
+    for (cues, tag_needles) in MEME_EMOTION_BUCKETS {
+        let check_usr = matches!(cues[0], "早安" | "晚安");
+        let matched = cues
+            .iter()
+            .any(|c| rep_low.contains(c) || (check_usr && usr_low.contains(c)));
+        if matched {
+            let hits: Vec<&MemeItem> = catalog
+                .iter()
+                .filter(|item| {
+                    if item.tags.is_empty() {
+                        return false;
+                    }
+                    let t_low = item.tags.to_lowercase();
+                    tag_needles.iter().any(|tn| t_low.contains(tn))
+                })
+                .take(6)
+                .collect();
+            if let Some(chosen) = hits.choose(&mut rng) {
+                return Some((*chosen).clone());
+            }
+        }
+    }
+    None
+}
+
+// -------------------- RAII Guards for Background & In-Flight Sets --------------------
+
+pub(crate) struct SessionSetGuard {
+    set: Arc<StdMutex<HashSet<String>>>,
+    key: String,
+}
+
+impl SessionSetGuard {
+    pub(crate) fn try_acquire(set: &Arc<StdMutex<HashSet<String>>>, key: &str) -> Option<Self> {
+        let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains(key) {
+            return None;
+        }
+        g.insert(key.to_string());
+        Some(Self {
+            set: Arc::clone(set),
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for SessionSetGuard {
+    fn drop(&mut self) {
+        let mut g = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&self.key);
+    }
+}
+
+pub(crate) struct BgTaskGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl BgTaskGuard {
+    pub(crate) fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for BgTaskGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// -------------------- ChatService --------------------
+
+pub(crate) struct ChatServiceInner {
+    pub(crate) store: Store,
+    pub(crate) llm: Arc<LLMClient>,
+    pub(crate) remote_memes: Option<Arc<RemoteMemeClient>>,
+    pub(crate) tz_name: String,
+    pub(crate) locks: StdMutex<LruCache<String, Arc<AsyncMutex<()>>>>,
+    pub(crate) recent_images: StdMutex<RecentImageCache>,
+    pub(crate) turns_since_split: StdMutex<LruCache<String, usize>>,
+    pub(crate) turns_since_meme: StdMutex<LruCache<String, usize>>,
+    pub(crate) bg_tasks_count: Arc<AtomicUsize>,
+    pub(crate) curating_sessions: Arc<StdMutex<HashSet<String>>>,
+    pub(crate) compacting_sessions: Arc<StdMutex<HashSet<String>>>,
+    pub(crate) persona_backfill_attempted: StdMutex<LruCache<String, ()>>,
+    pub(crate) image_sem: Arc<Semaphore>,
+    pub(crate) last_idle_check: StdMutex<Option<Instant>>,
+}
+
+#[derive(Clone)]
+pub struct ChatService {
+    pub(crate) inner: Arc<ChatServiceInner>,
+}
+
+impl ChatService {
+    pub fn new(
+        store: Store,
+        llm: Arc<LLMClient>,
+        remote_memes: Option<Arc<RemoteMemeClient>>,
+        tz_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ChatServiceInner {
+                store,
+                llm,
+                remote_memes,
+                tz_name: tz_name.into(),
+                locks: StdMutex::new(LruCache::new(NonZeroUsize::new(256).expect("non-zero"))),
+                recent_images: StdMutex::new(RecentImageCache::new()),
+                turns_since_split: StdMutex::new(LruCache::new(
+                    NonZeroUsize::new(128).expect("non-zero"),
+                )),
+                turns_since_meme: StdMutex::new(LruCache::new(
+                    NonZeroUsize::new(128).expect("non-zero"),
+                )),
+                bg_tasks_count: Arc::new(AtomicUsize::new(0)),
+                curating_sessions: Arc::new(StdMutex::new(HashSet::new())),
+                compacting_sessions: Arc::new(StdMutex::new(HashSet::new())),
+                persona_backfill_attempted: StdMutex::new(LruCache::new(
+                    NonZeroUsize::new(256).expect("non-zero"),
+                )),
+                image_sem: Arc::new(Semaphore::new(2)),
+                last_idle_check: StdMutex::new(None),
+            }),
+        }
+    }
+
+    fn get_session_lock(&self, session_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.inner.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lk) = locks.get(session_key) {
+            return Arc::clone(lk);
+        }
+        let lk = Arc::new(AsyncMutex::new(()));
+        locks.put(session_key.to_string(), Arc::clone(&lk));
+        lk
+    }
+
+    pub fn clear_recent_images(&self, session_key: Option<&str>) {
+        self.inner
+            .recent_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(session_key);
+        let mut split = self
+            .inner
+            .turns_since_split
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut meme = self
+            .inner
+            .turns_since_meme
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(sk) = session_key {
+            split.pop(sk);
+            meme.pop(sk);
+        } else {
+            split.clear();
+            meme.clear();
+        }
+    }
+
+    pub fn get_recent_images(&self, session_key: &str) -> Vec<ImageInput> {
+        self.inner
+            .recent_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_key)
+    }
+
+    pub fn purge_expired_images(&self) {
+        self.inner
+            .recent_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_expired();
+
+        let mut locks = self.inner.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() > 64 {
+            // Only evict locks with strong_count == 1 (neither locked nor awaited by any task)
+            let target_drop = locks.len().saturating_sub(32);
+            let idle_keys: Vec<String> = locks
+                .iter()
+                .filter(|(_, lk)| Arc::strong_count(lk) == 1)
+                .map(|(k, _)| k.clone())
+                .take(target_drop)
+                .collect();
+            let mut split = self
+                .inner
+                .turns_since_split
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut meme = self
+                .inner
+                .turns_since_meme
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for k in idle_keys {
+                locks.pop(&k);
+                split.pop(&k);
+                meme.pop(&k);
+            }
+        }
+    }
+
+    fn remember_images(&self, session_key: &str, images: Vec<ImageInput>) {
+        self.inner
+            .recent_images
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(session_key, images);
+    }
+
+    fn recall_images(&self, session_key: &str, user_text: &str) -> Vec<ImageInput> {
+        if !should_recall_recent_image(user_text) {
+            return Vec::new();
+        }
+        self.get_recent_images(session_key)
+    }
+
+    pub(crate) fn resolve_memory_provider(&self, settings: &ChatSettings) -> Option<LLMProvider> {
+        let mut prov = settings
+            .memory_provider_id
+            .and_then(|id| self.inner.store.get_provider(id).ok().flatten());
+        if prov.is_none() {
+            prov = self.inner.store.get_active_provider().ok().flatten();
+        }
+        let mut p = prov?;
+        let model_override = settings.memory_model.trim();
+        if !model_override.is_empty() {
+            p.model = model_override.to_string();
+        }
+        p.thinking_enabled = false;
+        Some(p)
+    }
+
+    fn resolve_image_provider(&self, settings: &ChatSettings) -> Option<(LLMProvider, String)> {
+        let active = self.inner.store.get_active_provider().ok().flatten();
+        let prov = active
+            .filter(|p| p.protocol == "openai" || p.protocol == "openai_responses")
+            .or_else(|| {
+                self.inner
+                    .store
+                    .list_providers()
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.protocol == "openai" || p.protocol == "openai_responses")
+            })?;
+        let model = if settings.image_model.trim().is_empty() {
+            DEFAULT_IMAGE_MODEL.to_string()
+        } else {
+            settings.image_model.trim().to_string()
+        };
+        Some((prov, model))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_system_prompt(
+        &self,
+        base_prompt: &str,
+        inject_reset_context: bool,
+        human_mode: bool,
+        allow_split_hint: bool,
+        has_images: bool,
+        recalled_images: bool,
+        daily_state: &str,
+        include_circadian: bool,
+        familiarity_level: &str,
+        affinity: Option<i32>,
+        persona_note: &str,
+        user_memories: &[String],
+        user_episodes: &[UserMemory],
+        rolling_summary: &str,
+        recalled_history: Option<&RecallResult>,
+        meme_catalog: &[MemeItem],
+        allow_online_meme: bool,
+        prefer_meme: bool,
+        nudge_meme: bool,
+        allow_draw: bool,
+    ) -> String {
+        // Static prefix FIRST so OpenAI/DeepSeek/Claude Prompt Prefix Caching hits across turns
+        let mut lines: Vec<String> = vec![base_prompt.trim().to_string()];
+        if human_mode {
+            lines.push(String::new());
+            lines.push(HUMAN_CHAT_RULES.to_string());
+        } else {
+            lines.push(
+                "请结合当前时间段与上下文自然回应，避免在回复结尾主动罗列“如果您需要，我还能帮您…”这类客服功能菜单。"
+                    .to_string(),
+            );
+        }
+
+        if !daily_state.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "[今日小状态（全天保持一致，被问近况/吃喝/心情时自然顺口带到，没问别硬提）] {daily_state}"
+            ));
+        }
+
+        let fam_h = familiarity_hint(familiarity_level);
+        if !fam_h.is_empty() {
+            lines.push(String::new());
+            lines.push(format!("[相处阶段] {fam_h}"));
+        }
+
+        if let Some(aff) = affinity.filter(|_| human_mode) {
+            let (a_tier, a_lbl) = affinity_tier(aff);
+            let a_hint = affinity_hint(a_tier);
+            if !a_hint.is_empty() {
+                lines.push(String::new());
+                lines.push(format!(
+                    "[对TA的当下态度：{a_lbl}（好感 {}/100）] {a_hint} {AFFINITY_GUARDRAIL}",
+                    clamp_affinity(aff)
+                ));
+            }
+        }
+
+        if !persona_note.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                "[你对这段关系的私房印象（长期养成的默契与你在这人面前的相处脾气，自然流露在语气里，绝不念出来）]"
+                    .to_string(),
+            );
+            lines.push(persona_note.to_string());
+        }
+
+        if !user_memories.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                "[核心熟人画像（长期印象，仅作背景参考，相关时顺嘴带到，绝不背档案或说“根据记录”）]"
+                    .to_string(),
+            );
+            for fact in user_memories.iter().take(20) {
+                lines.push(format!("- {fact}"));
+            }
+        }
+
+        if !user_episodes.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                "[近期发生的事（日记摘要；标有“待跟进”的事在对方开场闲聊或相关时可自然顺嘴问一句，别生硬逐条汇报）]"
+                    .to_string(),
+            );
+            for ep in user_episodes.iter().take(8) {
+                let d_tag = if ep.event_date.len() == 10 {
+                    format!("[{}] ", &ep.event_date[5..])
+                } else if !ep.event_date.is_empty() {
+                    format!("[{}] ", ep.event_date)
+                } else {
+                    String::new()
+                };
+                let fu_tag = if ep.follow_up { "（待跟进）" } else { "" };
+                lines.push(format!("- {d_tag}{}{fu_tag}", ep.fact));
+            }
+        }
+
+        if !rolling_summary.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                "[刚才聊到哪了（你自己的第一人称前情备忘，顺着话题、语气和自己说过的话继续聊，别自打脸也别复述）]"
+                    .to_string(),
+            );
+            lines.push(rolling_summary.to_string());
+        }
+
+        // Dynamic per-turn blocks AT THE TAIL to protect prefix cache
+        if human_mode {
+            lines.push(String::new());
+            lines.push(
+                if allow_split_hint {
+                    SPLIT_BUBBLE_HINT
+                } else {
+                    SINGLE_BUBBLE_HINT
+                }
+                .to_string(),
+            );
+        } else if allow_split_hint {
+            lines.push(String::new());
+            lines.push(
+                "（偶尔确实需要停顿补一句时，可用 `||` 拆成 2 条，平时保持 1 条。）".to_string(),
+            );
+        }
+
+        if has_images {
+            lines.push(String::new());
+            lines.push(IMAGE_REPLY_GUIDANCE.to_string());
+            if recalled_images {
+                lines.push(
+                    "（补充：用户正在追问刚才发过的图片，已重新附上供你直接查看并回答。）"
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(rec) = recalled_history {
+            if !rec.episodes.is_empty() || !rec.messages.is_empty() {
+                lines.push(String::new());
+                lines.push("[按需检索到的过往聊天片段（仅作回忆线索，自然接话即可）]".to_string());
+                for ep in rec.episodes.iter().take(3) {
+                    let prefix = if !ep.event_date.is_empty() {
+                        format!("[日记 {}] ", ep.event_date)
+                    } else {
+                        "[日记] ".to_string()
+                    };
+                    lines.push(format!("- {prefix}{}", ep.fact));
+                }
+                let tz = get_zone(&self.inner.tz_name);
+                for msg in rec.messages.iter().take(4) {
+                    let d_tag = parse_iso_utc(Some(&msg.created_at))
+                        .map(|dt| dt.with_timezone(&tz).format("%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| truncate_chars(&msg.created_at, 10));
+                    let who = if msg.role == "user" { "对方" } else { "你" };
+                    let snippet = truncate_chars(&collapse_whitespace(&msg.content), 90);
+                    lines.push(format!("- [{d_tag}] {who}: {snippet}"));
+                }
+            }
+        }
+
+        if !meme_catalog.is_empty() || allow_online_meme {
+            let freq_note = if prefer_meme {
+                "对方刚发了图/表情包，顺手回斗 1 张贴合情绪的图"
+            } else if nudge_meme {
+                "已经连续好几轮纯文字了！只要这轮是日常闲聊/接梗/吐槽/问候/被怼（非技术排障），**优先**在回复最末尾带 1 张最贴合情绪的表情包"
+            } else {
+                "系统已自动控制冷却不会刷屏；日常闲聊、接梗、被怼、吐槽、问候或摸鱼时，大胆顺手带 1 张贴合情绪的图，更有活人感"
+            };
+            if !meme_catalog.is_empty() {
+                let sample_id = meme_catalog[0].id;
+                let online_extra = if allow_online_meme {
+                    "；若列表里没有合适情绪，可改附 `[MEME_SEARCH:情绪词]`（1～2 个简短中文词，如 `无语`、`摆烂猫`、`笑死`，二选一最多 1 个）"
+                } else {
+                    "（最多 1 个，必须从下面编号里选）"
+                };
+                lines.push(String::new());
+                lines.push(format!(
+                    "[可用表情包库] {freq_note}；纯技术排障或严肃问答可不发。在回复**最末尾**附 `[MEME:编号]`（示例：`行吧算你狠 [MEME:{sample_id}]`）{online_extra}："
+                ));
+                for item in meme_catalog.iter().take(40) {
+                    let desc = if item.tags.is_empty() {
+                        &item.filename
+                    } else {
+                        &item.tags
+                    };
+                    lines.push(format!("- #{}: {}", item.id, truncate_chars(desc, 60)));
+                }
+            } else {
+                lines.push(String::new());
+                lines.push(format!(
+                    "[在线表情包斗图] {freq_note}；纯技术排障或严肃问答可不发。在回复**最末尾**附 `[MEME_SEARCH:情绪词]`（最多 1 个，示例：`笑死我了 [MEME_SEARCH:大笑]`）。"
+                ));
+            }
+        }
+
+        if allow_draw {
+            lines.push(String::new());
+            lines.push(
+                "[画图与改图能力] 只有当对方**明确要求**画图、生成图片/头像/配图，或修改/P图/二创图片时，才在回复**最末尾**附 1 个标签：文生图用 `[DRAW:具体画面描述]`，基于当前附带或刚发/刚画的图修改用 `[DRAW_EDIT:具体修改要求]`（描述尽量具体清晰；与表情包标签互斥最多 1 个；普通闲聊或斗图绝对不要触发）。正文简短自然带一句即可。"
+                    .to_string(),
+            );
+        }
+
+        if inject_reset_context {
+            lines.push(String::new());
+            lines.push("[实时监控参考数据]".to_string());
+            lines.push(
+                "用户当前聊到了重置/额度相关话题，请优先基于以下本地已记录的事实严谨作答，不要编造："
+                    .to_string(),
+            );
+            let latest = self
+                .inner
+                .store
+                .get_latest_events(None, 6, false)
+                .unwrap_or_default();
+            if latest.is_empty() {
+                lines.push("- 暂无已记录的重置公告。".to_string());
+            } else {
+                for ev in latest {
+                    let prod = ev.product.label();
+                    let kind = if ev.event_kind.is_empty() {
+                        "动态"
+                    } else {
+                        event_kind_label(&ev.event_kind)
+                    };
+                    let tier = ev.tier.label_zh();
+                    let t_str = format_local_time(ev.published_at, &self.inner.tz_name);
+                    let scope_part = if ev.scope.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | 范围:{}", ev.scope)
+                    };
+                    lines.push(format!(
+                        "- [{prod}·{tier}·{kind}{scope_part}] {t_str} | {} (来源: {})",
+                        truncate_chars(&ev.title, 120),
+                        ev.source_label
+                    ));
+                }
+            }
+        }
+
+        let (now_min, _) = fmt_minute_time(&self.inner.tz_name, None);
+        if include_circadian {
+            lines.push(String::new());
+            lines.push(format!(
+                "[此刻作息：{}]",
+                circadian_hint(&self.inner.tz_name, None)
+            ));
+            lines.push(format!("[当前时间：{now_min}]"));
+        } else {
+            lines.push(String::new());
+            lines.push(format!("[当前时间：{now_min}]"));
+        }
+
+        lines.join("\n")
+    }
+
+    async fn run_image_gen(
+        &self,
+        session_key: &str,
+        prompt: &str,
+        source_images: &[ImageInput],
+    ) -> Result<(Vec<u8>, String, String, String, i64, bool), LLMError> {
+        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        if !settings.image_gen_enabled {
+            return Err(LLMError::new("IMAGE_GEN_DISABLED"));
+        }
+        let Some((prov, model)) = self.resolve_image_provider(&settings) else {
+            return Err(LLMError::new("NO_IMAGE_PROVIDER"));
+        };
+        if settings.daily_image_limit > 0
+            && self
+                .inner
+                .store
+                .count_session_today_images(session_key, &self.inner.tz_name, None)
+                .unwrap_or(0)
+                >= settings.daily_image_limit
+        {
+            return Err(LLMError::new("DAILY_IMAGE_LIMIT"));
+        }
+        if settings.daily_token_limit > 0
+            && self
+                .inner
+                .store
+                .get_today_total_tokens(&self.inner.tz_name, None)
+                .unwrap_or(0)
+                >= settings.daily_token_limit
+        {
+            return Err(LLMError::new("DAILY_TOKEN_LIMIT"));
+        }
+
+        let srcs = &source_images[..source_images.len().min(MAX_IMAGES_PER_MESSAGE)];
+        let gen = {
+            let _permit = self
+                .inner
+                .image_sem
+                .acquire()
+                .await
+                .map_err(|_| LLMError::new("生图队列已关闭"))?;
+            self.inner
+                .llm
+                .generate_image(&prov, prompt, &model, srcs, "1024x1024", 90.0)
+                .await?
+        };
+
+        let _ = self.inner.store.record_llm_usage(&UsageRecord {
+            provider_id: Some(prov.id),
+            provider_name: prov.name.clone(),
+            model: model.clone(),
+            source: "image".to_string(),
+            thinking_effort: "off".to_string(),
+            prompt_tokens: gen.prompt_tokens.unwrap_or(0),
+            completion_tokens: gen.completion_tokens.unwrap_or(0),
+            reasoning_tokens: 0,
+            total_tokens: gen.total_tokens.unwrap_or(0),
+            latency_ms: gen.latency_ms,
+        });
+
+        let ext = match gen.mime_type.as_str() {
+            "image/png" => ".png",
+            "image/webp" => ".webp",
+            _ => ".jpg",
+        };
+        self.remember_images(
+            session_key,
+            vec![ImageInput {
+                mime_type: gen.mime_type.clone(),
+                data_b64: BASE64.encode(&gen.bytes),
+                filename: format!("generated{ext}"),
+                size_bytes: gen.bytes.len(),
+            }],
+        );
+        Ok((
+            gen.bytes,
+            gen.mime_type,
+            prov.name,
+            model,
+            gen.latency_ms,
+            !srcs.is_empty(),
+        ))
+    }
+
+    pub async fn draw_image(
+        &self,
+        session_key: &str,
+        prompt: &str,
+        source_images: &[ImageInput],
+    ) -> Result<ChatReply, LLMError> {
+        let clean_p = truncate_chars(&collapse_whitespace(prompt), 500);
+        if clean_p.is_empty() {
+            return Err(LLMError::new("EMPTY_DRAW_PROMPT"));
+        }
+        let lock = self.get_session_lock(session_key);
+        let _guard = lock.lock().await;
+        let (raw_bytes, mime, pname, model, latency_ms, is_edit) = self
+            .run_image_gen(session_key, &clean_p, source_images)
+            .await?;
+        let kind_lbl = if is_edit { "改图" } else { "生成图片" };
+        let user_lbl = if is_edit { "改图" } else { "画图" };
+        let caption = if is_edit {
+            "改好了，瞅瞅咋样～"
+        } else {
+            "画好啦，看看满意不～"
+        };
+        let short_p = truncate_chars(&clean_p, 40);
+        let _ = self.inner.store.append_chat_message(
+            session_key,
+            "user",
+            &format!("[{user_lbl}] {clean_p}"),
+            "",
+            "",
+            2000,
+        );
+        let _ = self.inner.store.append_chat_message(
+            session_key,
+            "assistant",
+            &format!("{caption}\n[{kind_lbl}: {short_p}]"),
+            &pname,
+            &model,
+            2000,
+        );
+        Ok(ChatReply {
+            text: caption.to_string(),
+            provider_name: pname,
+            model,
+            latency_ms,
+            meme_bytes: Some(raw_bytes),
+            meme_mime: mime,
+            meme_sha256: String::new(),
+            meme_tags: short_p,
+            bubbles: vec![caption.to_string()],
+            ..Default::default()
+        })
+    }
+
+    pub async fn tag_meme_image(
+        &self,
+        image: &ImageInput,
+        provider_override: Option<&LLMProvider>,
+    ) -> Result<String, LLMError> {
+        let prov = match provider_override {
+            Some(p) => p.clone(),
+            None => self
+                .inner
+                .store
+                .get_active_provider()
+                .ok()
+                .flatten()
+                .ok_or_else(|| LLMError::new("尚未启用任何模型供应商，无法自动打标签"))?,
+        };
+        let mut fast_prov = prov.clone();
+        fast_prov.thinking_enabled = false;
+        let res = self
+            .inner
+            .llm
+            .chat(
+                &fast_prov,
+                &[ChatTurnMessage::new(
+                    "user",
+                    "给这张表情包/梗图打 3 到 6 个简短中文情绪或场景标签（如：早上好, 猫猫, 摆烂, 无语, 笑死, 摸鱼），用英文逗号分隔，只输出标签本身，不要解释。",
+                )],
+                std::slice::from_ref(image),
+                "你是表情包打标助手，只输出简短逗号分隔标签。",
+                0.3,
+                320,
+                25.0,
+            )
+            .await?;
+        let used_model = if res.model.is_empty() {
+            prov.model.clone()
+        } else {
+            res.model.clone()
+        };
+        let _ = self.inner.store.record_llm_usage(&UsageRecord {
+            provider_id: Some(prov.id),
+            provider_name: prov.name.clone(),
+            model: used_model,
+            source: "meme_tag".to_string(),
+            thinking_effort: res.thinking_effort,
+            prompt_tokens: res.prompt_tokens.unwrap_or(0),
+            completion_tokens: res.completion_tokens.unwrap_or(0),
+            reasoning_tokens: res.reasoning_tokens.unwrap_or(0),
+            total_tokens: res.total_tokens.unwrap_or(0),
+            latency_ms: res.latency_ms,
+        });
+        Ok(normalize_meme_tags(&res.text))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compose_weather_message(
+        &self,
+        session_key: &str,
+        report: &WeatherReport,
+        scene: &str,
+        mode: &str,
+        notify_time: &str,
+        enabled: bool,
+        fallback: &str,
+    ) -> String {
+        static STRIP_TAG_RE: OnceLock<Regex> = OnceLock::new();
+        let card = format_weather_card(report, mode, notify_time, enabled, scene != "push");
+        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        if !settings.enabled || !settings.human_mode {
+            return fallback.to_string();
+        }
+        let Some(prov) = self.inner.store.get_active_provider().ok().flatten() else {
+            return fallback.to_string();
+        };
+        if settings.daily_token_limit > 0
+            && self
+                .inner
+                .store
+                .get_today_total_tokens(&self.inner.tz_name, None)
+                .unwrap_or(0)
+                >= settings.daily_token_limit
+        {
+            return fallback.to_string();
+        }
+
+        let base_persona = if settings.system_prompt.trim().is_empty() {
+            DEFAULT_SYSTEM_PROMPT.to_string()
+        } else {
+            settings.system_prompt.trim().to_string()
+        };
+        let mut sys_parts = vec![base_persona];
+        if let Ok(notes) = self.inner.store.get_session_notes(session_key) {
+            let a_hint = affinity_hint(&notes.affinity_tier);
+            if !a_hint.is_empty() {
+                sys_parts.push(format!(
+                    "[你对这位好友的当前态度：{}]\n{a_hint}\n{AFFINITY_GUARDRAIL}",
+                    notes.affinity_label
+                ));
+            }
+            if !notes.persona_note.trim().is_empty() {
+                sys_parts.push(format!("[你对TA的私人印象]\n{}", notes.persona_note.trim()));
+            }
+        }
+        sys_parts.push(
+            concat!(
+                "[天气感想规则]\n",
+                "- 上方已经附带了简洁有序的天气预报卡片，你**不需要**再把温度、湿度、今明预报逐项复述一遍。\n",
+                "- 你只需要紧接在预报卡片下方，像真朋友一样写 1～2 句对今天这天气的真实感想、吐槽或实用小叮嘱（30～75 字为宜）。\n",
+                "- **严禁复读套话**：不要老说“气温偏低，多穿点别硬扛”“注意防寒保暖”“多喝热水”这种千篇一律的模板句，每次换个自然鲜活的说法。\n",
+                "- 严格忠实于真实天气数据，别瞎编；严禁列表符号、Markdown、网址、[MEME:...] 或 [DRAW:...] 标签。"
+            )
+            .to_string(),
+        );
+        let sys_prompt = sys_parts.join("\n\n");
+
+        let mode_lbl = weather_mode_label(mode);
+        let now_local = Utc::now().with_timezone(&get_zone(&self.inner.tz_name));
+        let now_hhmm = now_local.format("%H:%M").to_string();
+        let weekday_lbl = WEEKDAY_ZH[now_local.weekday().num_days_from_monday() as usize];
+        let facts = build_weather_fact_sheet(report, mode, notify_time, enabled);
+
+        const ANGLE_HINTS: &[&str] = &[
+            "从“体感温度/风吹在脸上或手上的真实触感”切入吐槽一句",
+            "顺着今天是周几的日常节奏（早起通勤/撑到周末/赖床心情）自然带出穿衣或出门提醒",
+            "抓住实况反差（如看着出太阳其实很冷、或者今明升温/降温对比）给个接地气的小建议",
+            "用轻松损友/熟人调侃的口吻聊聊这天气，或者顺嘴提一句热乎吃喝/摸鱼心情",
+            "聚焦出门最实用的一件细节（围巾手套/鞋子/带伞/温差叠穿），一两句说透",
+            "像刚拉开窗帘看了一眼天似的随口感慨一句，自然带点生活味和幽默感",
+        ];
+        let angle_hint = if scene == "push" {
+            let ang_seed = format!("{}|{session_key}", report.today.date);
+            ANGLE_HINTS[(crc32fast::hash(ang_seed.as_bytes()) as usize) % ANGLE_HINTS.len()]
+        } else {
+            let mut rng = rand::rng();
+            *ANGLE_HINTS.choose(&mut rng).unwrap_or(&ANGLE_HINTS[0])
+        };
+
+        let recent_block = match self.inner.store.list_recent_weather_remarks(session_key, 3) {
+            Ok(remarks) if !remarks.is_empty() => {
+                let r_lines: Vec<String> = remarks.iter().map(|r| format!("- {r}")).collect();
+                format!(
+                    "\n最近几天刚发过的天气感想（严禁复读、不要沿用相同句式或高频词）：\n{}\n",
+                    r_lines.join("\n")
+                )
+            }
+            _ => String::new(),
+        };
+
+        let user_prompt = if scene == "setup" {
+            format!(
+                "现在是 {weekday_lbl} {now_hhmm}。对方刚把天气提醒设成了「{}」（{mode_lbl}，每天 {notify_time}）。\n\
+                预报卡片已经排好在上面了，请直接写末尾 1～2 句：顺嘴应一声记下了，再补一句你对今天这天气的感想（参考切入角度：{angle_hint}）：\n\
+                {facts}{recent_block}",
+                report.location_name
+            )
+        } else if scene == "push" {
+            let kind = if report.today.is_rain_or_snow() {
+                "雨雪天提醒"
+            } else {
+                "每日定时天气提醒"
+            };
+            format!(
+                "现在是 {weekday_lbl} {now_hhmm}，到点给对方发{kind}了。\n\
+                预报卡片已经排好在上面了，请直接写末尾 1～2 句：像朋友自然打个招呼，换个新鲜说法聊聊今天这天气（今天切入角度：{angle_hint}）：\n\
+                {facts}{recent_block}"
+            )
+        } else {
+            format!(
+                "现在是 {weekday_lbl} {now_hhmm}。对方刚来查天气。\n\
+                预报卡片已经排好在上面了，请直接写末尾 1～2 句你对今天这天气的真实感想、吐槽或叮嘱（参考切入角度：{angle_hint}）：\n\
+                {facts}{recent_block}"
+            )
+        };
+
+        let mut fast_prov = prov.clone();
+        fast_prov.thinking_enabled = false;
+        let res = match self
+            .inner
+            .llm
+            .chat(
+                &fast_prov,
+                &[ChatTurnMessage::new("user", user_prompt)],
+                &[],
+                &sys_prompt,
+                settings.temperature.clamp(0.85, 1.0),
+                512,
+                20.0,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(exc) => {
+                info!("Weather LLM phrasing skipped for {session_key} ({exc}); using fallback");
+                return fallback.to_string();
+            }
+        };
+
+        let used_model = if res.model.is_empty() {
+            prov.model.clone()
+        } else {
+            res.model.clone()
+        };
+        let _ = self.inner.store.record_llm_usage(&UsageRecord {
+            provider_id: Some(prov.id),
+            provider_name: prov.name.clone(),
+            model: used_model,
+            source: "weather".to_string(),
+            thinking_effort: res.thinking_effort,
+            prompt_tokens: res.prompt_tokens.unwrap_or(0),
+            completion_tokens: res.completion_tokens.unwrap_or(0),
+            reasoning_tokens: res.reasoning_tokens.unwrap_or(0),
+            total_tokens: res.total_tokens.unwrap_or(0),
+            latency_ms: res.latency_ms,
+        });
+
+        let strip_re = STRIP_TAG_RE.get_or_init(|| {
+            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT)\s*:[^\]]*\]")
+                .expect("valid regex")
+        });
+        let remark = strip_re
+            .replace_all(&res.text, "")
+            .replace("**", "")
+            .trim()
+            .to_string();
+        if remark.is_empty() {
+            return fallback.to_string();
+        }
+        format!("{card}\n\n{remark}")
+    }
+
+    pub async fn reply(
+        &self,
+        session_key: &str,
+        user_text: &str,
+        images: Vec<ImageInput>,
+    ) -> Result<ChatReply, LLMError> {
+        let new_images: Vec<ImageInput> = images.into_iter().take(MAX_IMAGES_PER_MESSAGE).collect();
+        let raw_text = user_text.trim();
+        if raw_text.is_empty() && new_images.is_empty() {
+            return Err(LLMError::new("消息内容不能为空"));
+        }
+
+        let prompt_text = if !raw_text.is_empty() {
+            raw_text.to_string()
+        } else if new_images.len() == 1 {
+            "（发来一张图片）".to_string()
+        } else {
+            format!("（发来 {} 张图片）", new_images.len())
+        };
+
+        let stored_user_text = if !new_images.is_empty() && !raw_text.is_empty() {
+            format!("[图片×{}] {raw_text}", new_images.len())
+        } else if !new_images.is_empty() {
+            format!("[图片×{}]", new_images.len())
+        } else {
+            raw_text.to_string()
+        };
+
+        let lock = self.get_session_lock(session_key);
+        let _guard = lock.lock().await;
+
+        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        if !settings.enabled {
+            return Err(LLMError::new("CHAT_DISABLED"));
+        }
+        let Some(provider) = self.inner.store.get_active_provider().ok().flatten() else {
+            return Err(LLMError::new("NO_PROVIDER"));
+        };
+        if settings.daily_user_limit > 0
+            && self
+                .inner
+                .store
+                .count_session_today_turns(session_key, &self.inner.tz_name, None)
+                .unwrap_or(0)
+                >= settings.daily_user_limit
+        {
+            return Err(LLMError::new("DAILY_USER_LIMIT"));
+        }
+        if settings.daily_token_limit > 0
+            && self
+                .inner
+                .store
+                .get_today_total_tokens(&self.inner.tz_name, None)
+                .unwrap_or(0)
+                >= settings.daily_token_limit
+        {
+            return Err(LLMError::new("DAILY_TOKEN_LIMIT"));
+        }
+
+        let mut recalled = false;
+        let effective_images = if !new_images.is_empty() {
+            new_images.clone()
+        } else if !raw_text.is_empty() {
+            let cached = self.recall_images(session_key, raw_text);
+            if !cached.is_empty() {
+                recalled = true;
+            }
+            cached
+        } else {
+            Vec::new()
+        };
+
+        let limit_msgs = (settings.history_turns.max(0) as usize) * 2;
+        let history = self
+            .inner
+            .store
+            .get_chat_history(session_key, limit_msgs)
+            .unwrap_or_default();
+        let keep_full_from = history.len().saturating_sub(4);
+        let mut messages: Vec<ChatTurnMessage> = history
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| ChatTurnMessage {
+                role: m.role.clone(),
+                content: if idx >= keep_full_from {
+                    m.content.clone()
+                } else {
+                    trim_old_history_message(&m.content, HISTORY_OLD_MSG_MAX_CHARS)
+                },
+            })
+            .collect();
+        messages.push(ChatTurnMessage::new("user", prompt_text));
+
+        let turns_since_split = {
+            let mut m = self
+                .inner
+                .turns_since_split
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.get(session_key)
+                .copied()
+                .unwrap_or_else(|| SPLIT_COOLDOWN_TURNS.saturating_sub(1))
+        };
+        let can_split_this_turn =
+            settings.split_bubbles && turns_since_split >= SPLIT_COOLDOWN_TURNS;
+
+        let recent_user_texts: Vec<String> = history
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .collect();
+        let want_reset_ctx = settings.inject_reset_context
+            && should_inject_reset_context(raw_text, &recent_user_texts);
+
+        let mut memories_list: Vec<String> = Vec::new();
+        let mut episodes_list: Vec<UserMemory> = Vec::new();
+        let mut recalled_hist: Option<RecallResult> = None;
+        let mut familiarity_level = String::new();
+        let mut affinity_score: Option<i32> = None;
+        let mut persona_note = String::new();
+        let mut rolling_summary = String::new();
+
+        if settings.memory_enabled {
+            let active_mems = self
+                .inner
+                .store
+                .list_user_memories(session_key, None, false, 40)
+                .unwrap_or_default();
+            memories_list = active_mems
+                .iter()
+                .filter(|m| m.kind == "fact")
+                .take(20)
+                .map(|m| m.fact.clone())
+                .collect();
+            episodes_list = active_mems
+                .into_iter()
+                .filter(|m| m.kind == "episode")
+                .take(8)
+                .collect();
+            if settings.memory_familiarity_enabled {
+                if let Ok(fam) =
+                    self.inner
+                        .store
+                        .get_session_familiarity(session_key, &self.inner.tz_name, None)
+                {
+                    familiarity_level = fam.level;
+                    affinity_score = Some(fam.affinity);
+                    persona_note = fam.persona_note;
+                    rolling_summary = fam.rolling_summary;
+                }
+            } else if let Ok(notes) = self.inner.store.get_session_notes(session_key) {
+                persona_note = notes.persona_note;
+                rolling_summary = notes.rolling_summary;
+            }
+
+            if settings.memory_recall_enabled
+                && !raw_text.is_empty()
+                && should_recall_history(raw_text)
+            {
+                let kws = extract_recall_keywords(raw_text, 4);
+                if !kws.is_empty() {
+                    let excl: HashSet<i64> = history.iter().map(|m| m.id).collect();
+                    if let Ok(mut rec) =
+                        self.inner
+                            .store
+                            .recall_history(session_key, &kws, &excl, 3, 4)
+                    {
+                        let shown_ep_ids: HashSet<i64> =
+                            episodes_list.iter().map(|e| e.id).collect();
+                        rec.episodes.retain(|e| !shown_ep_ids.contains(&e.id));
+                        recalled_hist = Some(rec);
+                    }
+                }
+            }
+        }
+
+        let meme_cd = settings.meme_cooldown_turns.max(0) as usize;
+        let turns_since_meme = {
+            let mut m = self
+                .inner
+                .turns_since_meme
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            m.get(session_key).copied().unwrap_or(meme_cd)
+        };
+        let allow_meme_this_turn =
+            settings.meme_enabled && (!new_images.is_empty() || turns_since_meme >= meme_cd);
+        let allow_online_this_turn = allow_meme_this_turn
+            && settings.meme_online_search
+            && self
+                .inner
+                .remote_memes
+                .as_ref()
+                .map(|rm| rm.get_memecub_cooldown_seconds(&settings.memecub_api_key) == 0)
+                .unwrap_or(false);
+
+        let mut meme_catalog: Vec<MemeItem> = Vec::new();
+        let mut valid_meme_ids: HashSet<i64> = HashSet::new();
+        if allow_meme_this_turn {
+            meme_catalog = self.inner.store.list_memes(true, 40).unwrap_or_default();
+            valid_meme_ids = meme_catalog.iter().map(|m| m.id).collect();
+        }
+
+        let use_daily_state = settings.daily_state_enabled && settings.human_mode;
+        let daily_state_text = if use_daily_state {
+            self.inner
+                .store
+                .get_or_create_daily_state(&self.inner.tz_name, None, false)
+                .map(|d| d.text)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let allow_draw_this_turn = settings.image_gen_enabled
+            && self.resolve_image_provider(&settings).is_some()
+            && (settings.daily_image_limit <= 0
+                || self
+                    .inner
+                    .store
+                    .count_session_today_images(session_key, &self.inner.tz_name, None)
+                    .unwrap_or(0)
+                    < settings.daily_image_limit);
+
+        let system_prompt = self.build_system_prompt(
+            &settings.system_prompt,
+            want_reset_ctx,
+            settings.human_mode,
+            can_split_this_turn,
+            !effective_images.is_empty(),
+            recalled,
+            &daily_state_text,
+            use_daily_state,
+            &familiarity_level,
+            affinity_score,
+            &persona_note,
+            &memories_list,
+            &episodes_list,
+            &rolling_summary,
+            recalled_hist.as_ref(),
+            &meme_catalog,
+            allow_online_this_turn,
+            !new_images.is_empty(),
+            allow_meme_this_turn && new_images.is_empty() && turns_since_meme >= meme_cd + 2,
+            allow_draw_this_turn,
+        );
+
+        let mut reply = self
+            .inner
+            .llm
+            .chat(
+                &provider,
+                &messages,
+                &effective_images,
+                &system_prompt,
+                settings.temperature,
+                settings.max_tokens,
+                settings.timeout_seconds,
+            )
+            .await?;
+
+        let used_model = if reply.model.is_empty() {
+            provider.model.clone()
+        } else {
+            reply.model.clone()
+        };
+        let _ = self.inner.store.record_llm_usage(&UsageRecord {
+            provider_id: Some(provider.id),
+            provider_name: provider.name.clone(),
+            model: used_model,
+            source: "chat".to_string(),
+            thinking_effort: reply.thinking_effort.clone(),
+            prompt_tokens: reply.prompt_tokens.unwrap_or(0),
+            completion_tokens: reply.completion_tokens.unwrap_or(0),
+            reasoning_tokens: reply.reasoning_tokens.unwrap_or(0),
+            total_tokens: reply.total_tokens.unwrap_or(0),
+            latency_ms: reply.latency_ms,
+        });
+
+        let (text_after_draw, draw_prompt, draw_is_edit) =
+            extract_draw_directive(&reply.text, allow_draw_this_turn);
+        let (mut stripped_text, mut chosen_meme_id, meme_search_query) = extract_meme_directive(
+            &text_after_draw,
+            if draw_prompt.is_empty() {
+                Some(&valid_meme_ids)
+            } else {
+                None
+            },
+            allow_online_this_turn && draw_prompt.is_empty(),
+        );
+
+        let mut picked_meme: Option<MemeItem> =
+            chosen_meme_id.and_then(|mid| meme_catalog.iter().find(|m| m.id == mid).cloned());
+        let mut ephemeral_bytes: Option<Vec<u8>> = None;
+        let mut ephemeral_mime = String::new();
+        let mut ephemeral_sha = String::new();
+        let mut ephemeral_tags = String::new();
+        let mut draw_log_tag = String::new();
+
+        if !draw_prompt.is_empty() && allow_draw_this_turn {
+            let edit_srcs = if draw_is_edit {
+                if !effective_images.is_empty() {
+                    effective_images.clone()
+                } else {
+                    self.get_recent_images(session_key)
+                }
+            } else {
+                Vec::new()
+            };
+            match self
+                .run_image_gen(session_key, &draw_prompt, &edit_srcs)
+                .await
+            {
+                Ok((g_bytes, g_mime, _, _, _, did_edit)) => {
+                    ephemeral_bytes = Some(g_bytes);
+                    ephemeral_mime = g_mime;
+                    ephemeral_sha = String::new();
+                    ephemeral_tags = truncate_chars(&draw_prompt, 40);
+                    let lbl = if did_edit { "改图" } else { "生成图片" };
+                    draw_log_tag = format!("[{lbl}: {ephemeral_tags}]");
+                }
+                Err(exc) => {
+                    let err_code = exc.to_string();
+                    let err_note = if err_code == "DAILY_IMAGE_LIMIT" {
+                        "今天画图额度用完啦，明天再画～".to_string()
+                    } else {
+                        format!("不过图没画出来：{}", truncate_chars(&err_code, 120))
+                    };
+                    if stripped_text.is_empty() {
+                        stripped_text = err_note;
+                    } else {
+                        stripped_text = format!("{stripped_text}\n（{err_note}）");
+                    }
+                    info!("Natural chat image generation failed for {session_key}: {err_code}");
+                }
+            }
+        }
+
+        if chosen_meme_id.is_none() && !meme_search_query.is_empty() && allow_online_this_turn {
+            if let Some(rm) = &self.inner.remote_memes {
+                let local_extra = self
+                    .inner
+                    .store
+                    .search_local_memes(&meme_search_query, true, &valid_meme_ids, 6)
+                    .unwrap_or_default();
+                if !local_extra.is_empty() {
+                    let mut rng = rand::rng();
+                    let pool = &local_extra[..local_extra.len().min(4)];
+                    if let Some(m) = pool.choose(&mut rng) {
+                        chosen_meme_id = Some(m.id);
+                        picked_meme = Some(m.clone());
+                    }
+                } else if let Some((f_bytes, f_mime, f_name, f_tags)) = rm
+                    .fetch_online_meme_for_chat(&meme_search_query, &settings.memecub_api_key)
+                    .await
+                {
+                    let mut saved_item: Option<MemeItem> = None;
+                    if settings.meme_auto_save_online {
+                        match self.inner.store.add_meme(
+                            &f_bytes,
+                            &f_mime,
+                            &f_name,
+                            &f_tags,
+                            true,
+                            "remote:memecub",
+                        ) {
+                            Ok((item, _)) => saved_item = Some(item),
+                            Err(exc) => {
+                                info!(
+                                    "Auto-saving online meme skipped ({exc}); sending ephemerally"
+                                );
+                            }
+                        }
+                    }
+                    if let Some(item) = saved_item.filter(|i| i.enabled) {
+                        chosen_meme_id = Some(item.id);
+                        picked_meme = Some(item);
+                    } else {
+                        ephemeral_sha = hex::encode(Sha256::digest(&f_bytes));
+                        ephemeral_bytes = Some(f_bytes);
+                        ephemeral_mime = f_mime;
+                        ephemeral_tags = f_tags;
+                    }
+                }
+            }
+        }
+
+        // Zero-cost local-only emotion fallback if the model stayed text-only well past cooldown
+        if allow_meme_this_turn
+            && settings.human_mode
+            && chosen_meme_id.is_none()
+            && ephemeral_bytes.is_none()
+            && draw_prompt.is_empty()
+            && !want_reset_ctx
+            && turns_since_meme >= meme_cd + 3
+            && !meme_catalog.is_empty()
+        {
+            if let Some(fb) = pick_emotion_fallback_meme(&stripped_text, raw_text, &meme_catalog) {
+                chosen_meme_id = Some(fb.id);
+                picked_meme = Some(fb);
+            }
+        }
+
+        let has_any_meme = chosen_meme_id.is_some() || ephemeral_bytes.is_some();
+        {
+            let mut m = self
+                .inner
+                .turns_since_meme
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if has_any_meme {
+                m.put(session_key.to_string(), 0);
+            } else if settings.meme_enabled {
+                m.put(
+                    session_key.to_string(),
+                    (turns_since_meme + 1).min(meme_cd + 4),
+                );
+            }
+        }
+
+        if stripped_text.is_empty() && !has_any_meme && !meme_search_query.is_empty() {
+            stripped_text = "（本来想甩你张表情包，结果没搜到合适的）".to_string();
+        }
+
+        let bubbles = split_human_bubbles(&stripped_text, can_split_this_turn, 2);
+        {
+            let mut s = self
+                .inner
+                .turns_since_split
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if bubbles.len() > 1 {
+                s.put(session_key.to_string(), 0);
+            } else {
+                s.put(
+                    session_key.to_string(),
+                    (turns_since_split + 1).min(SPLIT_COOLDOWN_TURNS + 1),
+                );
+            }
+        }
+
+        let clean_text = if !bubbles.is_empty() {
+            bubbles.join("\n")
+        } else {
+            stripped_text.trim().to_string()
+        };
+        reply.text = clean_text.clone();
+        reply.bubbles = if !bubbles.is_empty() {
+            bubbles
+        } else if !clean_text.is_empty() {
+            vec![clean_text.clone()]
+        } else {
+            Vec::new()
+        };
+        reply.meme_id = chosen_meme_id;
+        reply.meme_bytes = ephemeral_bytes;
+        reply.meme_mime = ephemeral_mime;
+        reply.meme_sha256 = ephemeral_sha;
+        reply.meme_tags = ephemeral_tags.clone();
+
+        if !new_images.is_empty() && draw_log_tag.is_empty() {
+            self.remember_images(session_key, new_images);
+        }
+
+        let meme_log_tag = if !draw_log_tag.is_empty() {
+            draw_log_tag
+        } else if let Some(mid) = chosen_meme_id {
+            let t_hint = picked_meme
+                .as_ref()
+                .filter(|m| !m.tags.is_empty())
+                .map(|m| format!(": {}", truncate_chars(&m.tags, 30)))
+                .unwrap_or_default();
+            format!("[表情包 #{mid}{t_hint}]")
+        } else if reply.meme_bytes.is_some() {
+            let t_hint = if ephemeral_tags.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", truncate_chars(&ephemeral_tags, 30))
+            };
+            format!("[在线表情包{t_hint}]")
+        } else {
+            String::new()
+        };
+
+        let stored_assistant_text = if !clean_text.is_empty() && !meme_log_tag.is_empty() {
+            format!("{clean_text}\n{meme_log_tag}")
+        } else if !meme_log_tag.is_empty() {
+            meme_log_tag
+        } else {
+            clean_text
+        };
+
+        let keep_max = 2000usize.max(limit_msgs + 200);
+        let _ = self.inner.store.append_chat_message(
+            session_key,
+            "user",
+            &stored_user_text,
+            "",
+            "",
+            keep_max,
+        );
+        let _ = self.inner.store.append_chat_message(
+            session_key,
+            "assistant",
+            &stored_assistant_text,
+            &reply.provider_name,
+            &reply.model,
+            keep_max,
+        );
+
+        let (_, today_str) = fmt_minute_time(&self.inner.tz_name, None);
+        let _ = self
+            .inner
+            .store
+            .record_session_turn(session_key, &today_str);
+
+        let within_budget = settings.daily_token_limit <= 0
+            || self
+                .inner
+                .store
+                .get_today_total_tokens(&self.inner.tz_name, None)
+                .unwrap_or(0)
+                < settings.daily_token_limit;
+        if within_budget
+            && settings.memory_enabled
+            && limit_msgs > 0
+            && history.len() >= limit_msgs
+            && self
+                .inner
+                .store
+                .count_overflow_messages(session_key, limit_msgs)
+                .unwrap_or(0)
+                >= COMPACT_MIN_OVERFLOW as i64
+        {
+            self.schedule_session_compaction(session_key, COMPACT_MIN_OVERFLOW);
+        }
+
+        Ok(reply)
+    }
+}
+
+fn to_reply_data(r: ChatReply) -> ChatReplyData {
+    ChatReplyData {
+        text: r.text,
+        bubbles: r.bubbles,
+        provider_name: r.provider_name,
+        model: r.model,
+        meme_id: r.meme_id,
+        meme_bytes: r.meme_bytes,
+        meme_mime: r.meme_mime,
+        meme_sha256: r.meme_sha256,
+        meme_tags: r.meme_tags,
+    }
+}
+
+#[async_trait]
+impl ChatBackend for ChatService {
+    async fn reply(
+        &self,
+        session_key: &str,
+        user_text: &str,
+        images: Vec<ImageInput>,
+    ) -> Result<ChatReplyData, ChatBackendError> {
+        self.reply(session_key, user_text, images)
+            .await
+            .map(to_reply_data)
+            .map_err(|e| ChatBackendError::new(e.to_string()))
+    }
+
+    async fn draw_image(
+        &self,
+        session_key: &str,
+        prompt: &str,
+        source_images: Vec<ImageInput>,
+    ) -> Result<ChatReplyData, ChatBackendError> {
+        self.draw_image(session_key, prompt, &source_images)
+            .await
+            .map(to_reply_data)
+            .map_err(|e| ChatBackendError::new(e.to_string()))
+    }
+
+    async fn tag_meme_image(&self, image: &ImageInput) -> Result<String, ChatBackendError> {
+        self.tag_meme_image(image, None)
+            .await
+            .map_err(|e| ChatBackendError::new(e.to_string()))
+    }
+
+    async fn compose_weather_message(
+        &self,
+        session_key: &str,
+        report: &WeatherReport,
+        scene: &str,
+        mode: &str,
+        notify_time: &str,
+        enabled: bool,
+        fallback: &str,
+    ) -> String {
+        self.compose_weather_message(
+            session_key,
+            report,
+            scene,
+            mode,
+            notify_time,
+            enabled,
+            fallback,
+        )
+        .await
+    }
+
+    fn get_recent_images(&self, session_key: &str) -> Vec<ImageInput> {
+        self.get_recent_images(session_key)
+    }
+
+    fn clear_recent_images(&self, session_key: Option<&str>) {
+        self.clear_recent_images(session_key);
+    }
+
+    fn purge_expired_images(&self) {
+        self.purge_expired_images();
+    }
+
+    fn schedule_idle_curation(&self) -> usize {
+        self.schedule_idle_curation_with_interval(60.0)
+    }
+
+    fn schedule_session_curation(&self, session_key: &str, messages_override: Vec<ChatMessage>) {
+        let ov = if messages_override.is_empty() {
+            None
+        } else {
+            Some(messages_override)
+        };
+        let advance = ov.is_none();
+        let _ = self.schedule_session_curation_full(session_key, ov, advance, 2, false);
+    }
+}

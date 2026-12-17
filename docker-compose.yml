@@ -1,6 +1,9 @@
 services:
   tinyrobots:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tinyrobots-rs:latest
     container_name: tinyrobots
     restart: unless-stopped
     env_file:
@@ -8,10 +11,16 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./data:/app/data
+      # 如需原生 HTTPS TLS，请取消下面两行注释并在 .env 中配置 SSL_CERTFILE / SSL_KEYFILE：
+      # - ./certs:/app/certs:ro
     ports:
-      - "${WEB_BIND:-127.0.0.1:8080}:8080"
+      - "${WEB_PORT:-8080}:${WEB_PORT:-8080}"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
     logging:
-      driver: "json-file"
+      driver: json-file
       options:
         max-size: "10m"
         max-file: "3"

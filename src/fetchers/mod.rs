@@ -1,0 +1,338 @@
+pub mod aihot;
+pub mod antigravity_resets;
+pub mod json_api;
+pub mod resetbeacon;
+pub mod rss;
+pub mod v2ex;
+
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    USER_AGENT,
+};
+use reqwest::Client;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::config::SourceConfig;
+use crate::models::{parse_iso_utc, truncate_chars, FetchResult, ResetEvent, SourceState};
+
+pub const DEFAULT_USER_AGENT: &str = "TinyRobots/0.2 (+https://github.com/Thaintus/TinyRobots)";
+pub const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+
+pub fn parse_timestamp(
+    value: Option<&Value>,
+    fallback: Option<DateTime<Utc>>,
+) -> (DateTime<Utc>, bool) {
+    let fb = fallback.unwrap_or_else(Utc::now);
+    let Some(v) = value else {
+        return (fb, true);
+    };
+    if v.is_null() {
+        return (fb, true);
+    }
+    if let Some(n) = v.as_i64() {
+        let secs = if n.abs() > 1_000_000_000_000 {
+            n / 1000
+        } else {
+            n
+        };
+        if let Some(dt) = DateTime::from_timestamp(secs, 0) {
+            return (dt, false);
+        }
+    }
+    if let Some(f) = v.as_f64() {
+        let secs = if f.abs() > 1e12 { f / 1000.0 } else { f };
+        if let Some(dt) = DateTime::from_timestamp(secs as i64, 0) {
+            return (dt, false);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return (fb, true);
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = trimmed.parse::<i64>() {
+                let secs = if n > 1_000_000_000_000 { n / 1000 } else { n };
+                if let Some(dt) = DateTime::from_timestamp(secs, 0) {
+                    return (dt, false);
+                }
+            }
+        }
+        if let Some(dt) = parse_iso_utc(Some(trimmed)) {
+            return (dt, false);
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+            return (dt.with_timezone(&Utc), false);
+        }
+    }
+    (fb, true)
+}
+
+pub fn compact_fingerprint(source_name: &str, raw_key: &str) -> String {
+    if raw_key.chars().count() > 120 {
+        let digest = hex::encode(Sha256::digest(raw_key.as_bytes()));
+        format!("{source_name}:{}", &digest[..24])
+    } else {
+        format!("{source_name}:{raw_key}")
+    }
+}
+
+pub fn opt_str<'a>(source: &'a SourceConfig, key: &str) -> Option<&'a str> {
+    source
+        .options
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn opt_bool(source: &SourceConfig, key: &str, default: bool) -> bool {
+    match source.options.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => default,
+        },
+        Some(Value::Number(n)) => n.as_i64().map(|v| v != 0).unwrap_or(default),
+        _ => default,
+    }
+}
+
+pub struct RawFetched {
+    pub bytes: Vec<u8>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+async fn http_get_capped(
+    client: &Client,
+    source: &SourceConfig,
+    state: Option<&SourceState>,
+    use_cache: bool,
+    timeout_secs: f64,
+    extra_headers: &[(&str, &str)],
+    query_params: &[(String, String)],
+) -> Result<Option<RawFetched>, String> {
+    let mut headers = HeaderMap::new();
+    let ua = opt_str(source, "user_agent").unwrap_or(DEFAULT_USER_AGENT);
+    if let Ok(v) = HeaderValue::from_str(ua) {
+        headers.insert(USER_AGENT, v);
+    }
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+
+    for (k, v) in extra_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(hn, hv);
+        }
+    }
+    if let Some(Value::Object(opt_hdrs)) = source.options.get("headers") {
+        for (k, v) in opt_hdrs {
+            if let Some(vs) = v.as_str() {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(vs),
+                ) {
+                    headers.insert(hn, hv);
+                }
+            }
+        }
+    }
+    if use_cache {
+        if let Some(st) = state {
+            if let Some(etag) = st.etag.as_deref().filter(|s| !s.is_empty()) {
+                if let Ok(v) = HeaderValue::from_str(etag) {
+                    headers.insert(IF_NONE_MATCH, v);
+                }
+            }
+            if let Some(lm) = st.last_modified.as_deref().filter(|s| !s.is_empty()) {
+                if let Ok(v) = HeaderValue::from_str(lm) {
+                    headers.insert(IF_MODIFIED_SINCE, v);
+                }
+            }
+        }
+    }
+
+    let mut req = client
+        .get(&source.url)
+        .headers(headers)
+        .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)));
+    if !query_params.is_empty() {
+        req = req.query(query_params);
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            "ReadTimeout".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let last_modified = resp
+        .headers()
+        .get("last-modified")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let status = resp.status().as_u16();
+    if status == 304 {
+        return Ok(None);
+    }
+    if status >= 400 {
+        let mut snippet_bytes = Vec::new();
+        let mut st = resp.bytes_stream();
+        while let Some(Ok(chunk)) = st.next().await {
+            let take = 1024usize.saturating_sub(snippet_bytes.len());
+            snippet_bytes.extend_from_slice(&chunk[..take.min(chunk.len())]);
+            if snippet_bytes.len() >= 1024 {
+                break;
+            }
+        }
+        let body_str = String::from_utf8_lossy(&snippet_bytes[..snippet_bytes.len().min(512)]);
+        let snippet = truncate_chars(body_str.trim(), 200);
+        return if snippet.is_empty() {
+            Err(format!("HTTP {status}"))
+        } else {
+            Err(format!("HTTP {status}: {snippet}"))
+        };
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "Response too large ({cl} bytes > {MAX_RESPONSE_BYTES} bytes)"
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "Response exceeded limit (> {MAX_RESPONSE_BYTES} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(Some(RawFetched {
+        bytes: buf,
+        etag,
+        last_modified,
+    }))
+}
+
+pub async fn fetch_source(
+    client: &Client,
+    source: &SourceConfig,
+    state: Option<&SourceState>,
+    use_cache: bool,
+    timeout_secs: f64,
+) -> FetchResult {
+    let started = Instant::now();
+    let (extra_headers, query_params) =
+        match source.source_type.as_str() {
+            "aihot" => (
+                vec![(ACCEPT.as_str(), "application/json")],
+                aihot::build_query_params(source),
+            ),
+            "rss" | "atom" => (
+                vec![(
+                    ACCEPT.as_str(),
+                    "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+                )],
+                Vec::new(),
+            ),
+            "antigravity_resets" | "resetbeacon" | "v2ex" | "json_api" => {
+                (vec![(ACCEPT.as_str(), "application/json")], Vec::new())
+            }
+            other => {
+                return FetchResult {
+                    source_name: source.name.clone(),
+                    error: Some(format!("Unknown fetcher type: {other}")),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    ..Default::default()
+                };
+            }
+        };
+
+    let fetched = match http_get_capped(
+        client,
+        source,
+        state,
+        use_cache,
+        timeout_secs,
+        &extra_headers,
+        &query_params,
+    )
+    .await
+    {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            return FetchResult {
+                source_name: source.name.clone(),
+                not_modified: true,
+                etag: state.and_then(|s| s.etag.clone()),
+                last_modified: state.and_then(|s| s.last_modified.clone()),
+                duration_ms: started.elapsed().as_millis() as i64,
+                ..Default::default()
+            };
+        }
+        Err(err) => {
+            return FetchResult {
+                source_name: source.name.clone(),
+                error: Some(err),
+                duration_ms: started.elapsed().as_millis() as i64,
+                ..Default::default()
+            };
+        }
+    };
+
+    let parsed: Result<(Vec<ResetEvent>, usize), String> = match source.source_type.as_str() {
+        "antigravity_resets" => antigravity_resets::parse(source, &fetched.bytes),
+        "resetbeacon" => resetbeacon::parse(source, &fetched.bytes),
+        "aihot" => aihot::parse(source, &fetched.bytes),
+        "v2ex" => v2ex::parse(source, &fetched.bytes),
+        "rss" | "atom" => rss::parse(source, &fetched.bytes),
+        "json_api" => json_api::parse(source, &fetched.bytes),
+        other => Err(format!("Unknown fetcher type: {other}")),
+    };
+
+    let duration_ms = started.elapsed().as_millis() as i64;
+    match parsed {
+        Ok((events, raw_count)) => FetchResult {
+            source_name: source.name.clone(),
+            events,
+            not_modified: false,
+            etag: fetched.etag,
+            last_modified: fetched.last_modified,
+            error: None,
+            raw_count,
+            duration_ms,
+        },
+        Err(err) => FetchResult {
+            source_name: source.name.clone(),
+            error: Some(err),
+            etag: fetched.etag,
+            last_modified: fetched.last_modified,
+            duration_ms,
+            ..Default::default()
+        },
+    }
+}

@@ -1,0 +1,74 @@
+[package]
+name = "tinyrobots"
+version = "0.2.0"
+edition = "2021"
+description = "High-performance Rust + Svelte 5 QQ Bot, Codex/Antigravity reset monitor, long-term memory chat & weather service"
+license = "MIT"
+
+[[bin]]
+name = "tinyrobots"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime & traits
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "fs", "net"] }
+futures-util = "0.3"
+async-trait = "0.1"
+
+# HTTP server / client / WebSocket (100% pure rustls, zero OpenSSL)
+axum = { version = "0.8", features = ["json", "query", "multipart"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "gzip", "deflate", "multipart", "stream"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Serialization & config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+
+# Embedded SQLite + FTS5 (bundled compiles SQLite 3 with FTS5/trigram built-in, zero host libsqlite3 dependency)
+rusqlite = { version = "0.34", features = ["bundled"] }
+
+# Embedded Svelte 5 frontend assets
+rust-embed = "8"
+mime_guess = "2"
+
+# Date/time & embedded IANA timezone database
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+
+# Crypto / Ed25519 / hashing / encoding
+ed25519-dalek = "2"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2"
+rand = "0.9"
+crc32fast = "1"
+
+# Parsing, caching, utilities & logging
+regex = "1"
+url = "2"
+percent-encoding = "2"
+quick-xml = "0.37"
+html-escape = "0.2"
+lru = "0.13"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+panic = "abort"

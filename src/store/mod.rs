@@ -1,0 +1,682 @@
+pub mod chat;
+pub mod memes;
+pub mod monitor;
+pub mod providers;
+pub mod weather;
+
+pub use providers::{ProviderInput, UsageRecord};
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, TimeZone, Utc};
+use rand::Rng;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+use crate::formatter::get_zone;
+use crate::models::{iso_utc, truncate_chars, DailyState, DEFAULT_AFFINITY};
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Validation(String),
+    #[error("Conflict: {0}")]
+    Conflict(String),
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+#[derive(Clone)]
+pub struct Store {
+    pub db_path: PathBuf,
+    pub memes_dir: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+    fts_enabled: bool,
+}
+
+const DAILY_MOODS_MON: &[&str] = &[
+    "周一早起怨念极重，全靠冰饮续命",
+    "周一魂还没从周末收回来，只想摸鱼",
+    "周一有点犯懒，但心态居然还行",
+];
+const DAILY_MOODS_FRI: &[&str] = &[
+    "周五心情起飞，已经开始倒计时下班",
+    "周五自带雀跃buff，看啥都顺眼",
+    "熬到周五了，人虽累但精神贼好",
+];
+const DAILY_MOODS_WEEKEND: &[&str] = &[
+    "周末睡到自然醒，整个人松弛得很",
+    "周末懒洋洋宅着，主打一个啥也不急",
+    "周末电量满格，心情美滋滋",
+];
+const DAILY_MOODS_WORK: &[&str] = &[
+    "今天状态平稳，一边搬砖一边顺手摸鱼",
+    "今天略微犯困，不过嘴皮子依然利索",
+    "今天莫名心情不错，想跟人唠两句闲嗑",
+    "今天有点想摆烂，全靠干饭撑着",
+    "今天脑子还挺清醒，偶尔想皮一下",
+];
+const DAILY_FOODS: &[&str] = &[
+    "红烧牛肉面加煎蛋",
+    "三分糖冰奶茶配小吃",
+    "猪脚饭多浇汁",
+    "脆皮烧鸭饭",
+    "番茄鸡蛋拌面",
+    "烤冷面加烤肠",
+    "麻辣拌多放麻酱",
+    "生椰拿铁配吐司",
+    "黄焖鸡米饭微辣",
+    "葱油拌面配卤蛋",
+    "鲜虾云吞面",
+    "柠檬茶配炸鸡",
+];
+const DAILY_PLANS_WORK: &[&str] = &[
+    "下班窝着刷两集剧",
+    "晚上早点躺平刷手机（嘴上说说）",
+    "晚饭后下楼溜达吹吹风",
+    "晚上打两把轻松小游戏",
+    "戴耳机听歌发会儿呆",
+    "晚上早点洗漱追点老番",
+];
+const DAILY_PLANS_WEEKEND: &[&str] = &[
+    "下午补个回笼觉",
+    "瘫着把囤的剧和视频清一清",
+    "出门晃悠买杯冰奶茶",
+    "宅家打游戏听歌摆烂",
+    "顺手把桌角杂物归置一下再躺平",
+];
+
+impl Store {
+    pub fn open(db_path: impl AsRef<Path>) -> StoreResult<Self> {
+        let db_path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let memes_dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("memes");
+
+        let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA foreign_keys=ON;
+            PRAGMA cache_size=-1024;
+            PRAGMA temp_store=MEMORY;
+            PRAGMA mmap_size=0;
+            PRAGMA wal_autocheckpoint=128;
+            PRAGMA journal_size_limit=1048576;
+            ",
+        )?;
+
+        let fts_enabled = Self::init_schema(&conn)?;
+        Ok(Self {
+            db_path,
+            memes_dir,
+            conn: Arc::new(Mutex::new(conn)),
+            fts_enabled,
+        })
+    }
+
+    pub fn fts_enabled(&self) -> bool {
+        self.fts_enabled
+    }
+
+    pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn close(&self) {
+        let conn = self.lock_conn();
+        let _ = conn.execute_batch("PRAGMA optimize;");
+    }
+
+    fn init_schema(conn: &Connection) -> StoreResult<bool> {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS seen_events (
+                fingerprint TEXT PRIMARY KEY,
+                source_name TEXT NOT NULL,
+                source_label TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                product TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                url TEXT NOT NULL,
+                original_url TEXT NOT NULL,
+                canonical_url TEXT NOT NULL,
+                tweet_id TEXT,
+                author TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                confidence TEXT NOT NULL,
+                attribution TEXT NOT NULL,
+                published_at TEXT NOT NULL,
+                published_is_fallback INTEGER NOT NULL DEFAULT 0,
+                first_seen_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                suppress_reason TEXT,
+                match_reasons_json TEXT NOT NULL DEFAULT '[]',
+                extra_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_seen_tweet_id ON seen_events(tweet_id);
+            CREATE INDEX IF NOT EXISTS idx_seen_canonical_url ON seen_events(canonical_url);
+            CREATE INDEX IF NOT EXISTS idx_seen_product_tier_pub ON seen_events(product, tier, published_at);
+            CREATE INDEX IF NOT EXISTS idx_seen_status_first ON seen_events(status, first_seen_at);
+            CREATE INDEX IF NOT EXISTS idx_seen_published_at ON seen_events(published_at DESC);
+
+            CREATE TABLE IF NOT EXISTS source_state (
+                source_name TEXT PRIMARY KEY,
+                initialized INTEGER NOT NULL DEFAULT 0,
+                etag TEXT,
+                last_modified TEXT,
+                last_checked_at TEXT,
+                last_success_at TEXT,
+                last_error TEXT,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                total_seen INTEGER NOT NULL DEFAULT 0,
+                last_raw_count INTEGER NOT NULL DEFAULT 0,
+                last_duration_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS source_overrides (
+                source_name TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS subscribers (
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (target_type, target_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS push_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fingerprint TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                sent_at TEXT,
+                UNIQUE(fingerprint, target_type, target_id),
+                FOREIGN KEY(fingerprint) REFERENCES seen_events(fingerprint) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_push_queue_status_next ON push_queue(status, next_attempt_at);
+
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_providers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                protocol TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_key TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL,
+                models_json TEXT NOT NULL DEFAULT '[]',
+                extra_headers_json TEXT NOT NULL DEFAULT '{}',
+                use_proxy INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                system_prompt TEXT NOT NULL,
+                temperature REAL NOT NULL DEFAULT 0.9,
+                max_tokens INTEGER NOT NULL DEFAULT 1024,
+                history_turns INTEGER NOT NULL DEFAULT 10,
+                timeout_seconds REAL NOT NULL DEFAULT 45.0,
+                inject_reset_context INTEGER NOT NULL DEFAULT 1,
+                human_mode INTEGER NOT NULL DEFAULT 1,
+                split_bubbles INTEGER NOT NULL DEFAULT 1,
+                memory_enabled INTEGER NOT NULL DEFAULT 1,
+                meme_enabled INTEGER NOT NULL DEFAULT 1,
+                meme_cooldown_turns INTEGER NOT NULL DEFAULT 2,
+                meme_online_search INTEGER NOT NULL DEFAULT 1,
+                meme_auto_save_online INTEGER NOT NULL DEFAULT 1,
+                memecub_api_key TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                provider_name TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_key, id);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session_role_time ON chat_messages(session_key, role, created_at);
+
+            CREATE TABLE IF NOT EXISTS session_labels (
+                session_key TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER,
+                provider_name TEXT NOT NULL,
+                model TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'chat',
+                thinking_effort TEXT NOT NULL DEFAULT '',
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_time ON llm_usage_logs(provider_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_logs(created_at);
+
+            CREATE TABLE IF NOT EXISTS user_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                fact TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'fact',
+                event_date TEXT NOT NULL DEFAULT '',
+                follow_up INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(session_key, fact)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_user_memories_session ON user_memories(session_key, id);
+
+            CREATE TABLE IF NOT EXISTS memory_cursor (
+                session_key TEXT PRIMARY KEY,
+                last_message_id INTEGER NOT NULL DEFAULT 0,
+                last_curated_at TEXT NOT NULL DEFAULT '',
+                active_days INTEGER NOT NULL DEFAULT 0,
+                last_active_date TEXT NOT NULL DEFAULT '',
+                total_user_turns INTEGER NOT NULL DEFAULT 0,
+                rolling_summary TEXT NOT NULL DEFAULT '',
+                summary_through_id INTEGER NOT NULL DEFAULT 0,
+                persona_note TEXT NOT NULL DEFAULT '',
+                affinity INTEGER NOT NULL DEFAULT 20
+            );
+
+            CREATE TABLE IF NOT EXISTS memes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                storage_name TEXT NOT NULL UNIQUE,
+                mime_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT NOT NULL UNIQUE,
+                tags TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                source_session TEXT NOT NULL DEFAULT '',
+                use_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS weather_subscriptions (
+                session_key TEXT PRIMARY KEY,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                location_query TEXT NOT NULL,
+                location_name TEXT NOT NULL,
+                latitude REAL NOT NULL,
+                longitude REAL NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'rain_snow',
+                notify_time TEXT NOT NULL DEFAULT '07:30',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_notified_date TEXT NOT NULL DEFAULT '',
+                last_checked_date TEXT NOT NULL DEFAULT '',
+                last_summary TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        // Lightweight additive migrations matching TinyRobots Python Store 1:1 (all 33 columns)
+        let chat_migrations: &[(&str, &str)] = &[
+            ("human_mode", "ALTER TABLE chat_settings ADD COLUMN human_mode INTEGER NOT NULL DEFAULT 1"),
+            ("split_bubbles", "ALTER TABLE chat_settings ADD COLUMN split_bubbles INTEGER NOT NULL DEFAULT 1"),
+            ("memory_enabled", "ALTER TABLE chat_settings ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("meme_enabled", "ALTER TABLE chat_settings ADD COLUMN meme_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("meme_cooldown_turns", "ALTER TABLE chat_settings ADD COLUMN meme_cooldown_turns INTEGER NOT NULL DEFAULT 2"),
+            ("meme_online_search", "ALTER TABLE chat_settings ADD COLUMN meme_online_search INTEGER NOT NULL DEFAULT 1"),
+            ("meme_auto_save_online", "ALTER TABLE chat_settings ADD COLUMN meme_auto_save_online INTEGER NOT NULL DEFAULT 1"),
+            ("memecub_api_key", "ALTER TABLE chat_settings ADD COLUMN memecub_api_key TEXT NOT NULL DEFAULT ''"),
+            ("memory_provider_id", "ALTER TABLE chat_settings ADD COLUMN memory_provider_id INTEGER"),
+            ("memory_model", "ALTER TABLE chat_settings ADD COLUMN memory_model TEXT NOT NULL DEFAULT ''"),
+            ("memory_batch_messages", "ALTER TABLE chat_settings ADD COLUMN memory_batch_messages INTEGER NOT NULL DEFAULT 10"),
+            ("memory_idle_minutes", "ALTER TABLE chat_settings ADD COLUMN memory_idle_minutes INTEGER NOT NULL DEFAULT 10"),
+            ("memory_recall_enabled", "ALTER TABLE chat_settings ADD COLUMN memory_recall_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("memory_familiarity_enabled", "ALTER TABLE chat_settings ADD COLUMN memory_familiarity_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("debounce_seconds", "ALTER TABLE chat_settings ADD COLUMN debounce_seconds REAL NOT NULL DEFAULT 2.0"),
+            ("daily_state_enabled", "ALTER TABLE chat_settings ADD COLUMN daily_state_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("daily_user_limit", "ALTER TABLE chat_settings ADD COLUMN daily_user_limit INTEGER NOT NULL DEFAULT 80"),
+            ("daily_token_limit", "ALTER TABLE chat_settings ADD COLUMN daily_token_limit INTEGER NOT NULL DEFAULT 0"),
+            ("image_gen_enabled", "ALTER TABLE chat_settings ADD COLUMN image_gen_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("image_model", "ALTER TABLE chat_settings ADD COLUMN image_model TEXT NOT NULL DEFAULT 'gpt-image-2.6-flare'"),
+            ("daily_image_limit", "ALTER TABLE chat_settings ADD COLUMN daily_image_limit INTEGER NOT NULL DEFAULT 10"),
+        ];
+        Self::apply_additive_migrations(conn, "chat_settings", chat_migrations)?;
+
+        let mem_migrations: &[(&str, &str)] = &[
+            (
+                "kind",
+                "ALTER TABLE user_memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'fact'",
+            ),
+            (
+                "event_date",
+                "ALTER TABLE user_memories ADD COLUMN event_date TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "follow_up",
+                "ALTER TABLE user_memories ADD COLUMN follow_up INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "archived",
+                "ALTER TABLE user_memories ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            ),
+        ];
+        Self::apply_additive_migrations(conn, "user_memories", mem_migrations)?;
+
+        let aff_sql = format!(
+            "ALTER TABLE memory_cursor ADD COLUMN affinity INTEGER NOT NULL DEFAULT {DEFAULT_AFFINITY}"
+        );
+        let cur_migrations: &[(&str, &str)] = &[
+            ("rolling_summary", "ALTER TABLE memory_cursor ADD COLUMN rolling_summary TEXT NOT NULL DEFAULT ''"),
+            ("summary_through_id", "ALTER TABLE memory_cursor ADD COLUMN summary_through_id INTEGER NOT NULL DEFAULT 0"),
+            ("persona_note", "ALTER TABLE memory_cursor ADD COLUMN persona_note TEXT NOT NULL DEFAULT ''"),
+            ("affinity", &aff_sql),
+        ];
+        Self::apply_additive_migrations(conn, "memory_cursor", cur_migrations)?;
+
+        let prov_migrations: &[(&str, &str)] = &[
+            ("thinking_enabled", "ALTER TABLE llm_providers ADD COLUMN thinking_enabled INTEGER NOT NULL DEFAULT 0"),
+            ("thinking_effort", "ALTER TABLE llm_providers ADD COLUMN thinking_effort TEXT NOT NULL DEFAULT 'medium'"),
+            ("model_thinking_json", "ALTER TABLE llm_providers ADD COLUMN model_thinking_json TEXT NOT NULL DEFAULT '{}'"),
+            ("last_quota_json", "ALTER TABLE llm_providers ADD COLUMN last_quota_json TEXT NOT NULL DEFAULT ''"),
+        ];
+        Self::apply_additive_migrations(conn, "llm_providers", prov_migrations)?;
+
+        // Native SQLite FTS5 trigram index for L3 on-demand history recall
+        let fts_enabled = match conn.execute_batch(
+            "
+            CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
+                content,
+                content='chat_messages',
+                content_rowid='id',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER IF NOT EXISTS trg_cm_fts_ai AFTER INSERT ON chat_messages BEGIN
+                INSERT INTO chat_messages_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_cm_fts_ad AFTER DELETE ON chat_messages BEGIN
+                INSERT INTO chat_messages_fts(chat_messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+            END;
+            ",
+        ) {
+            Ok(()) => {
+                let has_built: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM app_meta WHERE key = 'chat_fts_trigram_v1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if has_built.is_none() {
+                    conn.execute(
+                        "INSERT INTO chat_messages_fts(chat_messages_fts) VALUES ('rebuild')",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('chat_fts_trigram_v1', '1')",
+                        [],
+                    )?;
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        Ok(fts_enabled)
+    }
+
+    fn apply_additive_migrations(
+        conn: &Connection,
+        table: &str,
+        migrations: &[(&str, &str)],
+    ) -> StoreResult<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        for (col, sql) in migrations {
+            if !cols.contains(*col) {
+                conn.execute(sql, [])?;
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------- App Meta & Daily Life State --------------------
+
+    pub fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {
+        let conn = self.lock_conn();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> StoreResult<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_or_create_meta(
+        &self,
+        key: &str,
+        default_value: Option<&str>,
+    ) -> StoreResult<String> {
+        let conn = self.lock_conn();
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            if !existing.is_empty() {
+                return Ok(existing);
+            }
+        }
+        let val = match default_value {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => {
+                let mut bytes = [0u8; 32];
+                rand::rng().fill(&mut bytes);
+                hex::encode(bytes)
+            }
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
+            params![key, val],
+        )?;
+        Ok(val)
+    }
+
+    pub(crate) fn local_day_bounds(
+        tz_name: &str,
+        now: Option<DateTime<Utc>>,
+    ) -> (String, String, u32) {
+        let tz = get_zone(tz_name);
+        let local_now = now.unwrap_or_else(Utc::now).with_timezone(&tz);
+        let date = local_now.date_naive();
+        let midnight_naive = date.and_hms_opt(0, 0, 0).expect("valid midnight");
+        let start_utc = tz
+            .from_local_datetime(&midnight_naive)
+            .earliest()
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|| local_now.with_timezone(&Utc));
+        let weekday = local_now.weekday().num_days_from_monday(); // 0=Mon..6=Sun
+        (
+            iso_utc(start_utc),
+            date.format("%Y-%m-%d").to_string(),
+            weekday,
+        )
+    }
+
+    fn pick_daily_state_text(weekday: u32, avoid: &str) -> String {
+        let moods = match weekday {
+            0 => DAILY_MOODS_MON,
+            4 => DAILY_MOODS_FRI,
+            5 | 6 => DAILY_MOODS_WEEKEND,
+            _ => DAILY_MOODS_WORK,
+        };
+        let plans = if weekday >= 5 {
+            DAILY_PLANS_WEEKEND
+        } else {
+            DAILY_PLANS_WORK
+        };
+        let mut rng = rand::rng();
+        let mut text = String::new();
+        for _ in 0..6 {
+            let m = moods[rng.random_range(0..moods.len())];
+            let f = DAILY_FOODS[rng.random_range(0..DAILY_FOODS.len())];
+            let p = plans[rng.random_range(0..plans.len())];
+            text = format!("{m}；今天嘴馋{f}；打算{p}。");
+            if text != avoid {
+                return text;
+            }
+        }
+        text
+    }
+
+    pub fn get_or_create_daily_state(
+        &self,
+        tz_name: &str,
+        now: Option<DateTime<Utc>>,
+        reroll: bool,
+    ) -> StoreResult<DailyState> {
+        let (_, today_str, weekday) = Self::local_day_bounds(tz_name, now);
+        let conn = self.lock_conn();
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'bot_daily_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let mut prev_text = String::new();
+        if let Some(raw) = row {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if parsed.get("date").and_then(|v| v.as_str()) == Some(today_str.as_str()) {
+                    if let Some(t) = parsed.get("text").and_then(|v| v.as_str()).map(str::trim) {
+                        if !t.is_empty() {
+                            prev_text = t.to_string();
+                            if !reroll {
+                                return Ok(DailyState {
+                                    date: today_str,
+                                    text: prev_text,
+                                    custom: parsed
+                                        .get("custom")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let fresh = Self::pick_daily_state_text(weekday, &prev_text);
+        let payload = DailyState {
+            date: today_str,
+            text: fresh,
+            custom: false,
+        };
+        let serialized = serde_json::to_string(&json!({
+            "date": payload.date,
+            "text": payload.text,
+            "custom": payload.custom,
+        }))
+        .unwrap_or_else(|_| "{}".to_string());
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('bot_daily_state', ?)",
+            params![serialized],
+        )?;
+        Ok(payload)
+    }
+
+    pub fn set_daily_state(
+        &self,
+        text: &str,
+        tz_name: &str,
+        now: Option<DateTime<Utc>>,
+    ) -> StoreResult<DailyState> {
+        let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean = truncate_chars(collapsed.trim(), 180);
+        if clean.is_empty() {
+            return self.get_or_create_daily_state(tz_name, now, true);
+        }
+        let (_, today_str, _) = Self::local_day_bounds(tz_name, now);
+        let payload = DailyState {
+            date: today_str,
+            text: clean,
+            custom: true,
+        };
+        let serialized = serde_json::to_string(&json!({
+            "date": payload.date,
+            "text": payload.text,
+            "custom": payload.custom,
+        }))
+        .unwrap_or_else(|_| "{}".to_string());
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('bot_daily_state', ?)",
+            params![serialized],
+        )?;
+        Ok(payload)
+    }
+}

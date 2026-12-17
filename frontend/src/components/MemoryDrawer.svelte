@@ -1,0 +1,543 @@
+<script lang="ts">
+  import CustomSelect from './ui/CustomSelect.svelte';
+  import {
+    clearMemories,
+    compactMemories,
+    createMemory,
+    curateMemories,
+    deleteMemory,
+    exportMemoriesMarkdown,
+    fetchMemories,
+    patchMemory,
+    saveSessionNotes,
+  } from '../lib/api';
+  import { affinityBadgeClass, affinityTierInfo } from '../lib/format';
+  import { toast } from '../lib/toast.svelte';
+  import type { SessionFamiliarity, UserMemoryItem } from '../lib/types';
+
+  let {
+    sessionKey,
+    onchanged,
+  }: {
+    sessionKey: string;
+    onchanged?: () => void;
+  } = $props();
+
+  let loading = $state(false);
+  let includeArchived = $state(false);
+  let memories = $state<UserMemoryItem[]>([]);
+  let familiarity = $state<SessionFamiliarity | null>(null);
+
+  let newKind = $state<'fact' | 'episode'>('fact');
+  let newFact = $state('');
+  let newFollowUp = $state(false);
+
+  let editingPersona = $state(false);
+  let personaDraft = $state('');
+  let editingSummary = $state(false);
+  let summaryDraft = $state('');
+  let editingAffinity = $state(false);
+  let affinityDraft = $state(20);
+
+  let editingMemId = $state<number | null>(null);
+  let editingMemText = $state('');
+
+  let curating = $state(false);
+  let compacting = $state(false);
+
+  const facts = $derived(memories.filter((m) => m.kind === 'fact'));
+  const episodes = $derived(memories.filter((m) => m.kind === 'episode'));
+  const liveAffPreview = $derived(affinityTierInfo(affinityDraft));
+
+  async function load() {
+    if (!sessionKey) return;
+    loading = true;
+    try {
+      const res = await fetchMemories(sessionKey, includeArchived);
+      memories = res.memories;
+      familiarity = res.familiarity;
+      personaDraft = res.familiarity.persona_note;
+      summaryDraft = res.familiarity.rolling_summary;
+      affinityDraft = res.familiarity.affinity;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '加载记忆失败');
+    } finally {
+      loading = false;
+    }
+  }
+
+  $effect(() => {
+    void sessionKey;
+    void includeArchived;
+    editingPersona = false;
+    editingSummary = false;
+    editingAffinity = false;
+    editingMemId = null;
+    void load();
+  });
+
+  async function handleAdd(ev: SubmitEvent) {
+    ev.preventDefault();
+    if (!newFact.trim()) return;
+    try {
+      await createMemory({
+        session_key: sessionKey,
+        fact: newFact.trim(),
+        kind: newKind,
+        follow_up: newKind === 'episode' ? newFollowUp : false,
+      });
+      newFact = '';
+      newFollowUp = false;
+      toast.success('已写入记忆');
+      await load();
+      onchanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '写入记忆失败');
+    }
+  }
+
+  async function handleSaveEdit(m: UserMemoryItem) {
+    if (!editingMemText.trim()) return;
+    try {
+      await patchMemory(m.id, { fact: editingMemText.trim() });
+      editingMemId = null;
+      toast.success('已更新记忆');
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新失败');
+    }
+  }
+
+  async function handleDeleteMem(id: number) {
+    try {
+      await deleteMemory(id);
+      await load();
+      onchanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    }
+  }
+
+  async function handleToggleFollowUp(m: UserMemoryItem) {
+    try {
+      await patchMemory(m.id, { follow_up: !m.follow_up });
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新状态失败');
+    }
+  }
+
+  async function handleCurate() {
+    curating = true;
+    try {
+      const res = await curateMemories(sessionKey);
+      if (res.skipped) {
+        toast.info(`跳过归纳：${String(res.reason || '暂无新消息')}`);
+      } else {
+        toast.success(
+          `归纳完成：+${res.added_facts} 画像 / +${res.added_episodes} 日记 / 好感 ${Number(res.affinity_delta) >= 0 ? '+' : ''}${res.affinity_delta}`
+        );
+      }
+      await load();
+      onchanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '归纳失败');
+    } finally {
+      curating = false;
+    }
+  }
+
+  async function handleCompact() {
+    compacting = true;
+    try {
+      const res = await compactMemories(sessionKey);
+      if (res.skipped) {
+        toast.info(`跳过压缩：${String(res.reason || '溢出消息不足')}`);
+      } else {
+        toast.success(`已压缩 ${res.processed_messages} 条前情摘要`);
+      }
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '压缩失败');
+    } finally {
+      compacting = false;
+    }
+  }
+
+  async function handleCopyMarkdown() {
+    try {
+      const res = await exportMemoriesMarkdown(sessionKey);
+      await navigator.clipboard.writeText(res.markdown);
+      toast.success('已复制 Markdown 记忆档案到剪贴板');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '复制失败');
+    }
+  }
+
+  async function handleClearAll() {
+    if (!confirm('确定清空此会话的 L1/L2 记忆词条吗？')) return;
+    try {
+      await clearMemories(sessionKey);
+      toast.success('已清空记忆条目');
+      await load();
+      onchanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清空失败');
+    }
+  }
+
+  async function handleSaveNotes(patch: {
+    persona_note?: string;
+    rolling_summary?: string;
+    reset_summary_cursor?: boolean;
+    affinity?: number;
+  }) {
+    try {
+      await saveSessionNotes({ session_key: sessionKey, ...patch });
+      editingPersona = false;
+      editingSummary = false;
+      editingAffinity = false;
+      toast.success('已保存会话印象与态度');
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    }
+  }
+</script>
+
+<div class="space-y-3 rounded-xl border border-slate-800/90 bg-[#0a1324] p-3.5 text-xs">
+  <!-- Header bar -->
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="font-semibold text-slate-200">熟人记忆</span>
+      <span class="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+        {memories.length}
+      </span>
+      {#if familiarity}
+        <span class="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+          {familiarity.label} ({familiarity.active_days}天 · {familiarity.total_user_turns}轮)
+        </span>
+        <button
+          type="button"
+          onclick={() => (editingAffinity = !editingAffinity)}
+          class="rounded-full border px-2 py-0.5 text-[11px] transition hover:brightness-110 {affinityBadgeClass(
+            familiarity.affinity_tier
+          )}"
+          title="点击手动调整好感度 (-50 ~ 100)"
+        >
+          {familiarity.affinity_label} · {familiarity.affinity}
+        </button>
+        {#if familiarity.uncurated_count > 0}
+          <span class="text-[11px] text-amber-300">待归纳 {familiarity.uncurated_count} 条</span>
+        {:else}
+          <span class="text-[11px] text-slate-500">已同步</span>
+        {/if}
+      {/if}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        disabled={curating}
+        onclick={handleCurate}
+        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-50"
+      >
+        {curating ? '归纳中…' : '立即归纳'}
+      </button>
+      <button
+        type="button"
+        disabled={compacting}
+        onclick={handleCompact}
+        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-200 hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
+      >
+        {compacting ? '压缩中…' : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
+      </button>
+      <button
+        type="button"
+        onclick={handleCopyMarkdown}
+        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+      >
+        复制 MD
+      </button>
+      <label class="ml-1 flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
+        <input type="checkbox" bind:checked={includeArchived} />
+        含归档
+      </label>
+      {#if memories.length > 0}
+        <button
+          type="button"
+          onclick={handleClearAll}
+          class="rounded-lg px-2 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10"
+        >
+          清空
+        </button>
+      {/if}
+    </div>
+  </div>
+
+  <!-- Affinity Slider Editor -->
+  {#if editingAffinity}
+    <div class="flex flex-wrap items-center gap-3 rounded-lg border border-slate-700/70 bg-[#0d1629] px-3 py-2">
+      <span class="text-slate-300">好感度：</span>
+      <input type="range" min="-50" max="100" bind:value={affinityDraft} class="w-40" />
+      <span class="rounded-full border px-2 py-0.5 text-[11px] {affinityBadgeClass(liveAffPreview.tier)}">
+        {liveAffPreview.label} · {affinityDraft}
+      </span>
+      <button
+        type="button"
+        onclick={() => handleSaveNotes({ affinity: affinityDraft })}
+        class="rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950"
+      >
+        保存
+      </button>
+      <button
+        type="button"
+        onclick={() => (editingAffinity = false)}
+        class="text-[11px] text-slate-400 hover:text-slate-200"
+      >
+        取消
+      </button>
+    </div>
+  {/if}
+
+  <!-- Quick Add Memory -->
+  <form onsubmit={handleAdd} class="flex flex-wrap items-center gap-2">
+    <div class="w-24">
+      <CustomSelect
+        size="sm"
+        options={[
+          { value: 'fact', label: 'L1 画像' },
+          { value: 'episode', label: 'L2 日记' },
+        ]}
+        value={newKind}
+        onchange={(v) => (newKind = v as 'fact' | 'episode')}
+      />
+    </div>
+    <input
+      type="text"
+      bind:value={newFact}
+      placeholder="手动补充记忆（点击已有词条可编辑）"
+      class="min-w-[12rem] flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+    />
+    {#if newKind === 'episode'}
+      <label class="flex cursor-pointer items-center gap-1 text-[11px] text-slate-300">
+        <input type="checkbox" bind:checked={newFollowUp} />
+        待跟进
+      </label>
+    {/if}
+    <button
+      type="submit"
+      disabled={!newFact.trim()}
+      class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+    >
+      + 记住
+    </button>
+  </form>
+
+  <!-- L1 Facts Chips -->
+  {#if facts.length > 0}
+    <div class="flex flex-wrap items-center gap-1.5">
+      <span class="text-[11px] text-slate-400">画像：</span>
+      {#each facts as m (m.id)}
+        {#if editingMemId === m.id}
+          <div class="flex items-center gap-1">
+            <input
+              type="text"
+              bind:value={editingMemText}
+              class="w-44 rounded-md border border-emerald-500/60 bg-[#09101f] px-2 py-0.5 text-xs text-slate-100"
+            />
+            <button
+              type="button"
+              onclick={() => handleSaveEdit(m)}
+              class="rounded bg-emerald-500 px-1.5 py-0.5 text-[11px] font-medium text-slate-950"
+            >
+              存
+            </button>
+            <button
+              type="button"
+              onclick={() => (editingMemId = null)}
+              class="text-slate-400 hover:text-slate-200"
+            >
+              ✕
+            </button>
+          </div>
+        {:else}
+          <span
+            class="inline-flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-slate-200 {m.archived
+              ? 'opacity-50'
+              : ''}"
+          >
+            <button
+              type="button"
+              onclick={() => {
+                editingMemId = m.id;
+                editingMemText = m.fact;
+              }}
+              class="hover:text-emerald-300"
+            >
+              {m.fact}
+            </button>
+            <button
+              type="button"
+              onclick={() => handleDeleteMem(m.id)}
+              aria-label="删除记忆"
+              class="text-slate-400 hover:text-rose-400"
+            >
+              ×
+            </button>
+          </span>
+        {/if}
+      {/each}
+    </div>
+  {/if}
+
+  <!-- L2 Episodes -->
+  {#if episodes.length > 0}
+    <div class="flex flex-wrap items-center gap-1.5">
+      <span class="text-[11px] text-slate-400">日记：</span>
+      {#each episodes as m (m.id)}
+        <span
+          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] {m.follow_up
+            ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+            : 'border-sky-500/30 bg-sky-500/10 text-sky-200'} {m.archived ? 'opacity-50' : ''}"
+        >
+          {#if m.event_date}
+            <span class="opacity-70">[{m.event_date.slice(5)}]</span>
+          {/if}
+          <button
+            type="button"
+            onclick={() => handleToggleFollowUp(m)}
+            title="点击切换「待跟进」状态"
+          >
+            {m.fact}{m.follow_up ? ' ★' : ''}
+          </button>
+          <button
+            type="button"
+            onclick={() => handleDeleteMem(m.id)}
+            aria-label="删除日记"
+            class="opacity-70 hover:text-rose-300"
+          >
+            ×
+          </button>
+        </span>
+      {/each}
+    </div>
+  {/if}
+
+  <!-- Persona Note & Rolling Summary -->
+  {#if familiarity}
+    <div class="grid grid-cols-1 gap-2 xl:grid-cols-2">
+      <!-- Persona Note -->
+      <div class="rounded-lg border border-emerald-500/25 bg-emerald-950/20 p-2.5">
+        <div class="mb-1 flex items-center justify-between">
+          <span class="font-medium text-emerald-300">人格印象 (persona_note)</span>
+          <div class="flex items-center gap-2">
+            {#if !editingPersona}
+              <button
+                type="button"
+                onclick={() => {
+                  personaDraft = familiarity?.persona_note || '';
+                  editingPersona = true;
+                }}
+                class="text-[11px] text-slate-400 hover:text-emerald-300"
+              >
+                编辑
+              </button>
+            {/if}
+          </div>
+        </div>
+        {#if editingPersona}
+          <textarea
+            rows="3"
+            bind:value={personaDraft}
+            placeholder="坤坤对TA的第一人称私房印象（≤200字）"
+            class="w-full rounded-lg border border-slate-700 bg-[#09101f] p-2 text-xs text-slate-100"
+          ></textarea>
+          <div class="mt-1.5 flex justify-end gap-2">
+            <button
+              type="button"
+              onclick={() => (editingPersona = false)}
+              class="text-[11px] text-slate-400"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onclick={() => handleSaveNotes({ persona_note: personaDraft })}
+              class="rounded bg-emerald-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950"
+            >
+              保存
+            </button>
+          </div>
+        {:else}
+          <p class="leading-relaxed text-slate-300">
+            {familiarity.persona_note || '（暂无，待多聊几轮后自动形成或点击「立即归纳」）'}
+          </p>
+        {/if}
+      </div>
+
+      <!-- Rolling Summary -->
+      <div class="rounded-lg border border-sky-500/25 bg-sky-950/20 p-2.5">
+        <div class="mb-1 flex items-center justify-between">
+          <span class="font-medium text-sky-300">前情压缩 (rolling_summary)</span>
+          <div class="flex items-center gap-2">
+            {#if !editingSummary}
+              <button
+                type="button"
+                onclick={() => {
+                  summaryDraft = familiarity?.rolling_summary || '';
+                  editingSummary = true;
+                }}
+                class="text-[11px] text-slate-400 hover:text-sky-300"
+              >
+                编辑
+              </button>
+              {#if familiarity.rolling_summary}
+                <button
+                  type="button"
+                  onclick={() =>
+                    handleSaveNotes({ rolling_summary: '', reset_summary_cursor: true })}
+                  class="text-[11px] text-slate-400 hover:text-rose-300"
+                >
+                  重置
+                </button>
+              {/if}
+            {/if}
+          </div>
+        </div>
+        {#if editingSummary}
+          <textarea
+            rows="3"
+            bind:value={summaryDraft}
+            placeholder="第一人称前情小本本（≤360字）"
+            class="w-full rounded-lg border border-slate-700 bg-[#09101f] p-2 text-xs text-slate-100"
+          ></textarea>
+          <div class="mt-1.5 flex justify-end gap-2">
+            <button
+              type="button"
+              onclick={() => (editingSummary = false)}
+              class="text-[11px] text-slate-400"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onclick={() => handleSaveNotes({ rolling_summary: summaryDraft })}
+              class="rounded bg-sky-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950"
+            >
+              保存
+            </button>
+          </div>
+        {:else}
+          <p class="leading-relaxed text-slate-300">
+            {familiarity.rolling_summary || '（对话超过近期窗口后自动滚动压缩）'}
+          </p>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  {#if loading}
+    <div class="text-[11px] text-slate-500">同步记忆中…</div>
+  {/if}
+</div>
