@@ -82,7 +82,7 @@ web:
   # 管理员登录密码（请在 .env 中配置 ADMIN_PASSWORD；留空时所有管理接口返回 503 锁定）
   admin_password: "${ADMIN_PASSWORD:-}"
   session_secret: "${WEB_SESSION_SECRET:-}"
-  # 可选：直接由 uvicorn 提供 HTTPS（例如挂载 Let's Encrypt 证书）
+  # 可选：直接启用原生 rustls HTTPS（例如挂载 Let's Encrypt 证书）
   ssl_certfile: "${WEB_SSL_CERTFILE:-}"
   ssl_keyfile: "${WEB_SSL_KEYFILE:-}"
   session_ttl_hours: 168

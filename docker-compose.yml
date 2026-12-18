@@ -11,7 +11,7 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./data:/app/data
-      # 如需原生 HTTPS TLS，请取消下面两行注释并在 .env 中配置 SSL_CERTFILE / SSL_KEYFILE：
+      # 如需原生 HTTPS TLS，请取消下面两行注释并在 .env 中配置 WEB_SSL_CERTFILE / WEB_SSL_KEYFILE：
       # - ./certs:/app/certs:ro
     ports:
       - "${WEB_PORT:-8080}:${WEB_PORT:-8080}"
