@@ -1316,83 +1316,106 @@ impl Store {
         let toks: Vec<String> = keywords
             .iter()
             .map(|k| k.trim().to_string())
-            .filter(|k| k.chars().count() >= 2)
-            .take(4)
+            .filter(|k| !k.is_empty())
+            .take(6)
             .collect();
         if skey.is_empty() || toks.is_empty() {
             return Ok(RecallResult::default());
         }
 
+        let toks_low: Vec<String> = toks.iter().map(|t| t.to_lowercase()).collect();
         let conn = self.lock_conn();
 
-        // 1. Episodes matching any keyword
+        // 1. Memories matching any keyword (include archived facts & episodes so long-term recalls never miss)
         let ep_ors = vec!["INSTR(LOWER(fact), LOWER(?)) > 0"; toks.len()].join(" OR ");
         let ep_sql = format!(
             "
             SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at
             FROM user_memories
-            WHERE session_key = ? AND kind = 'episode' AND ({ep_ors})
-            ORDER BY event_date DESC, updated_at DESC
+            WHERE session_key = ? AND ({ep_ors})
+            ORDER BY archived ASC, event_date DESC, updated_at DESC
             LIMIT ?
             "
         );
+        let ep_fetch = (limit_episodes.max(1) * 3).min(24) as i64;
         let mut ep_bind: Vec<rusqlite::types::Value> = Vec::with_capacity(toks.len() + 2);
         ep_bind.push(rusqlite::types::Value::Text(skey.to_string()));
         for t in &toks {
             ep_bind.push(rusqlite::types::Value::Text(t.clone()));
         }
-        ep_bind.push(rusqlite::types::Value::Integer(limit_episodes.max(1) as i64));
+        ep_bind.push(rusqlite::types::Value::Integer(ep_fetch));
         let mut ep_stmt = conn.prepare(&ep_sql)?;
-        let episodes = ep_stmt
+        let mut ep_candidates: Vec<UserMemory> = ep_stmt
             .query_map(rusqlite::params_from_iter(ep_bind.iter()), row_to_memory)?
             .collect::<Result<Vec<_>, _>>()?;
+        // Rank by distinct keyword hits first, then non-archived & recency
+        ep_candidates.sort_by(|a, b| {
+            let a_low = a.fact.to_lowercase();
+            let b_low = b.fact.to_lowercase();
+            let a_hits = toks_low
+                .iter()
+                .filter(|t| a_low.contains(t.as_str()))
+                .count();
+            let b_hits = toks_low
+                .iter()
+                .filter(|t| b_low.contains(t.as_str()))
+                .count();
+            b_hits
+                .cmp(&a_hits)
+                .then_with(|| a.archived.cmp(&b.archived))
+                .then_with(|| b.event_date.cmp(&a.event_date))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        ep_candidates.truncate(limit_episodes.max(1));
 
-        // 2. Older chat_messages via FTS5 trigram (len >= 3) + INSTR fallback (2-char or FTS error)
+        // 2. Older chat_messages via FTS5 trigram BM25 (len >= 3) + INSTR fallback (len 1..=2 or FTS error)
         let lim_m = limit_messages.max(1);
+        let mut candidates: Vec<(RecalledMessage, f64)> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::new();
-        let mut msgs_out: Vec<RecalledMessage> = Vec::new();
 
         let fts_toks: Vec<&String> = toks.iter().filter(|t| t.chars().count() >= 3).collect();
         let mut fts_failed = false;
+        let cand_fetch = ((lim_m * 5) + exclude_message_ids.len() + 8).min(80) as i64;
         if self.fts_enabled && !fts_toks.is_empty() {
             let match_expr = fts_toks
                 .iter()
                 .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            let fetch_lim = (lim_m + exclude_message_ids.len() + 4) as i64;
             let fts_res = conn.prepare(
                 "
-                SELECT m.id, m.role, m.content, m.created_at
+                SELECT m.id, m.role, m.content, m.created_at, bm25(chat_messages_fts) AS rank
                 FROM chat_messages_fts f
                 JOIN chat_messages m ON m.id = f.rowid
                 WHERE chat_messages_fts MATCH ? AND m.session_key = ?
-                ORDER BY m.id DESC
+                ORDER BY rank ASC, m.id DESC
                 LIMIT ?
                 ",
             );
             match fts_res {
-                Ok(mut stmt) => match stmt.query_map(params![match_expr, skey, fetch_lim], |r| {
-                    Ok(RecalledMessage {
-                        id: r.get(0)?,
-                        role: r.get(1)?,
-                        content: r.get(2)?,
-                        created_at: r.get(3)?,
-                    })
+                Ok(mut stmt) => match stmt.query_map(params![match_expr, skey, cand_fetch], |r| {
+                    Ok((
+                        RecalledMessage {
+                            id: r.get(0)?,
+                            role: r.get(1)?,
+                            content: r.get(2)?,
+                            created_at: r.get(3)?,
+                        },
+                        r.get::<_, f64>(4).unwrap_or(0.0),
+                    ))
                 }) {
                     Ok(iter) => {
                         for item in iter {
                             match item {
-                                Ok(msg) => {
+                                Ok((msg, bm25_rank)) => {
                                     if exclude_message_ids.contains(&msg.id)
                                         || !seen_ids.insert(msg.id)
                                     {
                                         continue;
                                     }
-                                    msgs_out.push(msg);
-                                    if msgs_out.len() >= lim_m {
-                                        break;
-                                    }
+                                    // SQLite bm25() is negative (more negative = stronger match)
+                                    let bm25_bonus = (-bm25_rank).clamp(0.0, 20.0) * 0.25;
+                                    candidates.push((msg, bm25_bonus));
                                 }
                                 Err(_) => {
                                     fts_failed = true;
@@ -1410,10 +1433,10 @@ impl Store {
         let short_toks: Vec<&String> = if !self.fts_enabled || fts_failed {
             toks.iter().collect()
         } else {
-            toks.iter().filter(|t| t.chars().count() == 2).collect()
+            toks.iter().filter(|t| t.chars().count() < 3).collect()
         };
 
-        if !short_toks.is_empty() && msgs_out.len() < lim_m {
+        if !short_toks.is_empty() {
             let m_ors = vec!["INSTR(LOWER(content), LOWER(?)) > 0"; short_toks.len()].join(" OR ");
             let m_sql = format!(
                 "
@@ -1429,9 +1452,7 @@ impl Store {
             for t in &short_toks {
                 m_bind.push(rusqlite::types::Value::Text((*t).clone()));
             }
-            m_bind.push(rusqlite::types::Value::Integer(
-                (lim_m + exclude_message_ids.len() + 4) as i64,
-            ));
+            m_bind.push(rusqlite::types::Value::Integer(cand_fetch));
             let mut stmt2 = conn.prepare(&m_sql)?;
             for item in stmt2.query_map(rusqlite::params_from_iter(m_bind.iter()), |r| {
                 Ok(RecalledMessage {
@@ -1445,16 +1466,107 @@ impl Store {
                 if exclude_message_ids.contains(&msg.id) || !seen_ids.insert(msg.id) {
                     continue;
                 }
+                candidates.push((msg, 0.5));
+            }
+        }
+
+        // Hybrid score: distinct keyword coverage + BM25 + recency - weather/filler noise penalty
+        let max_id = candidates
+            .iter()
+            .map(|(m, _)| m.id)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let mut scored: Vec<(RecalledMessage, f64)> = candidates
+            .into_iter()
+            .map(|(msg, bm25_bonus)| {
+                let c_low = msg.content.to_lowercase();
+                let mut kw_score = 0.0;
+                for t in &toks_low {
+                    if c_low.contains(t.as_str()) {
+                        // Longer specific tokens carry stronger signal than 1-2 char tokens
+                        let weight = match t.chars().count() {
+                            0..=1 => 1.2,
+                            2 => 2.2,
+                            _ => 3.5,
+                        };
+                        kw_score += weight;
+                    }
+                }
+                let recency = (msg.id as f64 / max_id) * 0.8;
+                let char_len = msg.content.chars().count();
+                let noise_penalty =
+                    if msg.content.contains("实况：") && msg.content.contains("今天：") {
+                        4.0
+                    } else if char_len <= 4 {
+                        1.5
+                    } else {
+                        0.0
+                    };
+                // Prefer user-originated factual statements slightly over assistant chatter on ties
+                let role_bonus = if msg.role == "user" { 0.35 } else { 0.0 };
+                let total = kw_score + bm25_bonus + recency + role_bonus - noise_penalty;
+                (msg, total)
+            })
+            .filter(|(_, score)| *score > 0.0)
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.0.id.cmp(&a.0.id))
+        });
+
+        // Select top matches and optionally pair immediate conversational neighbors for complete context
+        let mut picked_ids: HashSet<i64> = HashSet::new();
+        let mut msgs_out: Vec<RecalledMessage> = Vec::new();
+        let anchor_budget = if lim_m >= 4 { lim_m - 1 } else { lim_m };
+        for (msg, _) in scored.into_iter().take(anchor_budget) {
+            if picked_ids.insert(msg.id) {
                 msgs_out.push(msg);
+            }
+        }
+
+        // Pair the top anchor's adjacent reply/question if room remains
+        if msgs_out.len() < lim_m && !msgs_out.is_empty() {
+            let anchors: Vec<(i64, String)> = msgs_out
+                .iter()
+                .take(2)
+                .map(|m| (m.id, m.role.clone()))
+                .collect();
+            for (aid, arole) in anchors {
                 if msgs_out.len() >= lim_m {
                     break;
+                }
+                let neighbor_sql = if arole == "user" {
+                    "SELECT id, role, content, created_at FROM chat_messages WHERE session_key = ? AND id > ? AND role = 'assistant' ORDER BY id ASC LIMIT 1"
+                } else {
+                    "SELECT id, role, content, created_at FROM chat_messages WHERE session_key = ? AND id < ? AND role = 'user' ORDER BY id DESC LIMIT 1"
+                };
+                if let Ok(Some(nb)) = conn
+                    .query_row(neighbor_sql, params![skey, aid], |r| {
+                        Ok(RecalledMessage {
+                            id: r.get(0)?,
+                            role: r.get(1)?,
+                            content: r.get(2)?,
+                            created_at: r.get(3)?,
+                        })
+                    })
+                    .optional()
+                {
+                    if (nb.id - aid).abs() <= 2
+                        && !exclude_message_ids.contains(&nb.id)
+                        && picked_ids.insert(nb.id)
+                    {
+                        msgs_out.push(nb);
+                    }
                 }
             }
         }
 
         msgs_out.sort_by_key(|m| m.id);
         Ok(RecallResult {
-            episodes,
+            episodes: ep_candidates,
             messages: msgs_out,
         })
     }
