@@ -342,8 +342,9 @@ pub fn extract_meme_directive(
     let search_re = MEME_SEARCH_RE.get_or_init(|| {
         Regex::new(r"(?i)\[MEME_SEARCH\s*[:：]\s*([^\]]{1,40})\]").expect("valid regex")
     });
-    let any_re =
-        MEME_ANY_RE.get_or_init(|| Regex::new(r"(?i)\[MEME[^\]]*\]").expect("valid regex"));
+    let any_re = MEME_ANY_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[MEME(?:_SEARCH)?(?:\s*[:：][^\]]*|\s*)\]").expect("valid regex")
+    });
     let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
     let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
@@ -427,8 +428,9 @@ pub fn extract_draw_directive(raw_text: &str, allow_draw: bool) -> (String, Stri
     let edit_re = DRAW_EDIT_RE.get_or_init(|| {
         Regex::new(r"(?i)\[DRAW_EDIT\s*[:：]\s*([^\]]{2,500})\]").expect("valid regex")
     });
-    let any_re = DRAW_ANY_RE
-        .get_or_init(|| Regex::new(r"(?i)\[DRAW(?:_EDIT)?[^\]]*\]").expect("valid regex"));
+    let any_re = DRAW_ANY_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[DRAW(?:_EDIT)?(?:\s*[:：][^\]]*|\s*)\]").expect("valid regex")
+    });
     let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
     let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
@@ -799,6 +801,7 @@ impl ChatService {
             let target_drop = locks.len().saturating_sub(32);
             let idle_keys: Vec<String> = locks
                 .iter()
+                .rev()
                 .filter(|(_, lk)| Arc::strong_count(lk) == 1)
                 .map(|(k, _)| k.clone())
                 .take(target_drop)
@@ -980,7 +983,7 @@ impl ChatService {
                     .to_string(),
             );
             for ep in user_episodes.iter().take(8) {
-                let d_tag = if ep.event_date.len() == 10 {
+                let d_tag = if ep.event_date.is_ascii() && ep.event_date.len() == 10 {
                     format!("[{}] ", &ep.event_date[5..])
                 } else if !ep.event_date.is_empty() {
                     format!("[{}] ", ep.event_date)
@@ -1404,6 +1407,11 @@ impl ChatService {
             total_tokens: gen.total_tokens.unwrap_or(0),
             latency_ms: gen.latency_ms,
         });
+        let (_, today_str) = fmt_minute_time(&self.inner.tz_name, None);
+        let _ = self
+            .inner
+            .store
+            .record_session_image(session_key, &today_str);
 
         let ext = match gen.mime_type.as_str() {
             "image/png" => ".png",
@@ -1977,10 +1985,17 @@ impl ChatService {
 
         let mut meme_catalog: Vec<MemeItem> = Vec::new();
         let mut valid_meme_ids: HashSet<i64> = HashSet::new();
+        let mut has_more_local_memes = false;
         if allow_meme_this_turn {
-            meme_catalog = self.inner.store.list_memes(true, 40).unwrap_or_default();
+            meme_catalog = self.inner.store.list_memes(true, 41).unwrap_or_default();
+            if meme_catalog.len() > 40 {
+                has_more_local_memes = true;
+                meme_catalog.truncate(40);
+            }
             valid_meme_ids = meme_catalog.iter().map(|m| m.id).collect();
         }
+        let allow_meme_search =
+            allow_online_this_turn || (allow_meme_this_turn && has_more_local_memes);
 
         let use_daily_state = settings.daily_state_enabled && settings.human_mode;
         let daily_state_text = if use_daily_state {
@@ -2041,7 +2056,8 @@ impl ChatService {
             || !search_hits.is_empty()
             || search_missed_query.is_some();
         let repeated_phrases = extract_recent_repeated_phrases(&history);
-        let is_group_session = session_key.starts_with("group:");
+        let is_group_session =
+            session_key.starts_with("group:") || session_key.starts_with("channel:");
 
         let system_prompt = self.build_system_prompt(
             &settings.system_prompt,
@@ -2070,7 +2086,7 @@ impl ChatService {
             &search_hits,
             search_missed_query.as_deref(),
             &meme_catalog,
-            allow_online_this_turn && !has_web_grounding,
+            allow_meme_search && !has_web_grounding,
             !new_images.is_empty(),
             allow_meme_this_turn
                 && !has_web_grounding
@@ -2137,7 +2153,7 @@ impl ChatService {
             } else {
                 None
             },
-            allow_online_this_turn && draw_prompt.is_empty(),
+            allow_meme_search && draw_prompt.is_empty(),
         );
 
         let mut picked_meme: Option<MemeItem> =
@@ -2187,50 +2203,52 @@ impl ChatService {
             }
         }
 
-        if chosen_meme_id.is_none() && !meme_search_query.is_empty() && allow_online_this_turn {
-            if let Some(rm) = &self.inner.remote_memes {
-                let local_extra = self
-                    .inner
-                    .store
-                    .search_local_memes(&meme_search_query, true, &valid_meme_ids, 6)
-                    .unwrap_or_default();
-                if !local_extra.is_empty() {
-                    let mut rng = rand::rng();
-                    let pool = &local_extra[..local_extra.len().min(4)];
-                    if let Some(m) = pool.choose(&mut rng) {
-                        chosen_meme_id = Some(m.id);
-                        picked_meme = Some(m.clone());
-                    }
-                } else if let Some((f_bytes, f_mime, f_name, f_tags)) = rm
-                    .fetch_online_meme_for_chat(&meme_search_query, &settings.memecub_api_key)
-                    .await
-                {
-                    let mut saved_item: Option<MemeItem> = None;
-                    if settings.meme_auto_save_online {
-                        match self.inner.store.add_meme(
-                            &f_bytes,
-                            &f_mime,
-                            &f_name,
-                            &f_tags,
-                            true,
-                            "remote:memecub",
-                        ) {
-                            Ok((item, _)) => saved_item = Some(item),
-                            Err(exc) => {
-                                info!(
-                                    "Auto-saving online meme skipped ({exc}); sending ephemerally"
-                                );
+        if chosen_meme_id.is_none() && !meme_search_query.is_empty() && allow_meme_search {
+            let local_extra = self
+                .inner
+                .store
+                .search_local_memes(&meme_search_query, true, &valid_meme_ids, 6)
+                .unwrap_or_default();
+            if !local_extra.is_empty() {
+                let mut rng = rand::rng();
+                let pool = &local_extra[..local_extra.len().min(4)];
+                if let Some(m) = pool.choose(&mut rng) {
+                    chosen_meme_id = Some(m.id);
+                    picked_meme = Some(m.clone());
+                }
+            } else if allow_online_this_turn {
+                if let Some(rm) = &self.inner.remote_memes {
+                    if let Some((f_bytes, f_mime, f_name, f_tags)) = rm
+                        .fetch_online_meme_for_chat(&meme_search_query, &settings.memecub_api_key)
+                        .await
+                    {
+                        let mut saved_item: Option<MemeItem> = None;
+                        if settings.meme_auto_save_online {
+                            match self.inner.store.add_meme(
+                                &f_bytes,
+                                &f_mime,
+                                &f_name,
+                                &f_tags,
+                                true,
+                                "remote:memecub",
+                            ) {
+                                Ok((item, _)) => saved_item = Some(item),
+                                Err(exc) => {
+                                    info!(
+                                        "Auto-saving online meme skipped ({exc}); sending ephemerally"
+                                    );
+                                }
                             }
                         }
-                    }
-                    if let Some(item) = saved_item.filter(|i| i.enabled) {
-                        chosen_meme_id = Some(item.id);
-                        picked_meme = Some(item);
-                    } else {
-                        ephemeral_sha = hex::encode(Sha256::digest(&f_bytes));
-                        ephemeral_bytes = Some(f_bytes);
-                        ephemeral_mime = f_mime;
-                        ephemeral_tags = f_tags;
+                        if let Some(item) = saved_item.filter(|i| i.enabled) {
+                            chosen_meme_id = Some(item.id);
+                            picked_meme = Some(item);
+                        } else {
+                            ephemeral_sha = hex::encode(Sha256::digest(&f_bytes));
+                            ephemeral_bytes = Some(f_bytes);
+                            ephemeral_mime = f_mime;
+                            ephemeral_tags = f_tags;
+                        }
                     }
                 }
             }

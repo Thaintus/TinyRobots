@@ -6,16 +6,22 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::qq::commands::CommandHandler;
 use crate::qq::crypto::{sign_webhook_validation, verify_webhook_signature};
 use crate::service::MonitorService;
 
+const WEBHOOK_MAX_CONCURRENT_TASKS: usize = 32;
+const WEBHOOK_MAX_TIMESTAMP_SKEW_SECS: i64 = 300;
+
 #[derive(Clone)]
 pub struct WebhookState {
     pub service: Arc<MonitorService>,
     pub commands: Arc<CommandHandler>,
+    pub dispatch_sem: Arc<Semaphore>,
 }
 
 async fn webhook_handler(
@@ -99,19 +105,29 @@ async fn webhook_handler(
         .get("X-Signature-Timestamp")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !verify_webhook_signature(secret, sig_hdr, ts_hdr, &raw_body) {
+    let ts_valid = ts_hdr
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .map(|ts| (Utc::now().timestamp() - ts).abs() <= WEBHOOK_MAX_TIMESTAMP_SKEW_SECS)
+        .unwrap_or(false);
+    if !ts_valid || !verify_webhook_signature(secret, sig_hdr, ts_hdr, &raw_body) {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"detail": "Invalid Ed25519 signature"})),
+            Json(json!({"detail": "Invalid Ed25519 signature or stale timestamp"})),
         )
             .into_response();
     }
 
     if op == 0 {
         let cmds = state.commands.clone();
-        tokio::spawn(async move {
-            cmds.handle_dispatch(payload).await;
-        });
+        let sem = state.dispatch_sem.clone();
+        if let Ok(permit) = sem.try_acquire_owned() {
+            tokio::spawn(async move {
+                let _permit = permit;
+                cmds.handle_dispatch(payload).await;
+            });
+        }
     }
 
     Json(json!({"op": 12, "d": 0})).into_response()
@@ -120,7 +136,11 @@ async fn webhook_handler(
 pub fn webhook_router(service: Arc<MonitorService>) -> Router {
     let path = service.config.qq.webhook.path.clone();
     let commands = Arc::new(CommandHandler::new(service.clone(), true, true));
-    let state = WebhookState { service, commands };
+    let state = WebhookState {
+        service,
+        commands,
+        dispatch_sem: Arc::new(Semaphore::new(WEBHOOK_MAX_CONCURRENT_TASKS)),
+    };
     Router::new()
         .route(&path, post(webhook_handler))
         .with_state(state)

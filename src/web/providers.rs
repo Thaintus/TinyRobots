@@ -410,6 +410,16 @@ pub async fn update_provider(
     Json(body): Json<ProviderWriteRequest>,
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
+    let name = body.name.trim().to_string();
+    let model = body.model.trim().to_string();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(ApiError::bad_request("供应商名称不能为空且长度不超过 80"));
+    }
+    if model.is_empty() || model.chars().count() > 180 {
+        return Err(ApiError::bad_request(
+            "默认模型 ID 不能为空且长度不超过 180",
+        ));
+    }
     let protocol =
         validate_protocol(&body.protocol).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let base_url =
@@ -430,12 +440,12 @@ pub async fn update_provider(
     };
 
     let input = ProviderInput {
-        name: body.name.trim().to_string(),
+        name,
         protocol,
         base_url,
         api_key: body.api_key,
         clear_api_key: body.clear_api_key,
-        model: body.model.trim().to_string(),
+        model,
         models: body.models,
         extra_headers,
         use_proxy: body.use_proxy,

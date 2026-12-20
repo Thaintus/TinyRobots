@@ -14,7 +14,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::formatter::{format_latest_digest, format_local_time, get_zone, render_qq_plain_text};
+use crate::formatter::{
+    format_latest_digest, format_local_time, get_zone, render_qq_plain_text,
+    strip_all_domains_for_qq,
+};
 use crate::media::{
     download_image_as_input, looks_like_image_attachment, normalize_attachment_url,
     should_recall_recent_image, ImageInput, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
@@ -194,6 +197,31 @@ pub fn decode_qq_faces(text: &str) -> String {
         .into_owned()
 }
 
+fn is_bare_non_slash_cmd_allowed(first_low: &str, rest_arg: &str) -> bool {
+    if first_low.starts_with('/') {
+        return true;
+    }
+    let rest = rest_arg.trim();
+    match first_low {
+        "help" | "帮助" | "菜单" | "id" | "openid" | "订阅" | "退订" | "取消订阅" | "status"
+        | "状态" | "清空对话" | "新对话" | "重置对话" | "模型列表" => {
+            rest.is_empty()
+        }
+        "latest" | "最新" | "最近" => {
+            rest.is_empty()
+                || matches!(
+                    rest.to_ascii_lowercase().as_str(),
+                    "codex" | "c" | "antigravity" | "ag" | "反重力"
+                )
+        }
+        "check" | "检查" | "刷新" => {
+            rest.is_empty() || (!rest.contains(char::is_whitespace) && rest.is_ascii())
+        }
+        "切换模型" | "天气提醒" | "主动关心" | "惦记开关" | "改昵称" => true,
+        _ => false,
+    }
+}
+
 pub fn is_instant_command(text: &str, has_attachments: bool) -> bool {
     let raw = text.trim();
     if raw.is_empty() && !has_attachments {
@@ -204,7 +232,8 @@ pub fn is_instant_command(text: &str, has_attachments: bool) -> bool {
     }
     let mut parts = raw.splitn(2, char::is_whitespace);
     let first = parts.next().unwrap_or("").to_ascii_lowercase();
-    let has_rest = parts.next().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let rest = parts.next().unwrap_or("").trim();
+    let has_rest = !rest.is_empty();
     if SAVE_CMDS.contains(&first.as_str()) {
         return true;
     }
@@ -215,7 +244,8 @@ pub fn is_instant_command(text: &str, has_attachments: bool) -> bool {
     }
     if !has_attachments
         && (raw.starts_with('/')
-            || TEXT_ONLY_CMDS.contains(&first.as_str())
+            || (TEXT_ONLY_CMDS.contains(&first.as_str())
+                && is_bare_non_slash_cmd_allowed(&first, rest))
             || first.starts_with("/weather+")
             || first.starts_with("/天气+"))
     {
@@ -828,16 +858,19 @@ impl CommandHandler {
 
         // Attachment barrier: commands 3..14 only match when there are NO attachments
         if !raw.is_empty() && attachments.is_empty() {
+            let allow_bare = is_bare_non_slash_cmd_allowed(&first_low, rest_arg);
             // 3. Help
-            if matches!(
-                first_low.as_str(),
-                "/help" | "help" | "/start" | "帮助" | "菜单"
-            ) {
+            if allow_bare
+                && matches!(
+                    first_low.as_str(),
+                    "/help" | "help" | "/start" | "帮助" | "菜单"
+                )
+            {
                 return HELP_TEXT.to_string();
             }
 
             // 4. /id
-            if matches!(first_low.as_str(), "/id" | "id" | "openid") {
+            if allow_bare && matches!(first_low.as_str(), "/id" | "id" | "openid") {
                 let env_key = match target.target_type {
                     TargetType::C2c => "QQ_C2C_OPENIDS",
                     TargetType::Group => "QQ_GROUP_OPENIDS",
@@ -850,7 +883,7 @@ impl CommandHandler {
             }
 
             // 5. /subscribe
-            if matches!(first_low.as_str(), "/subscribe" | "/sub" | "订阅") {
+            if allow_bare && matches!(first_low.as_str(), "/subscribe" | "/sub" | "订阅") {
                 if !self.service.config.qq.allow_self_subscribe {
                     return "管理员已关闭自助订阅，请发送 /id 获取 OpenID 交由管理员配置。"
                         .to_string();
@@ -870,10 +903,12 @@ impl CommandHandler {
             }
 
             // 6. /unsubscribe
-            if matches!(
-                first_low.as_str(),
-                "/unsubscribe" | "/unsub" | "退订" | "取消订阅"
-            ) {
+            if allow_bare
+                && matches!(
+                    first_low.as_str(),
+                    "/unsubscribe" | "/unsub" | "退订" | "取消订阅"
+                )
+            {
                 return match self
                     .service
                     .store
@@ -892,7 +927,8 @@ impl CommandHandler {
             }
 
             // 7. /latest
-            if matches!(first_low.as_str(), "/latest" | "latest" | "最新" | "最近") {
+            if allow_bare && matches!(first_low.as_str(), "/latest" | "latest" | "最新" | "最近")
+            {
                 let arg_low = rest_arg
                     .split_whitespace()
                     .next()
@@ -916,12 +952,13 @@ impl CommandHandler {
             }
 
             // 8. /status
-            if matches!(first_low.as_str(), "/status" | "status" | "状态") {
+            if allow_bare && matches!(first_low.as_str(), "/status" | "status" | "状态") {
                 return self.build_status_text();
             }
 
             // 9. /check
-            if matches!(first_low.as_str(), "/check" | "check" | "检查" | "刷新") {
+            if allow_bare && matches!(first_low.as_str(), "/check" | "check" | "检查" | "刷新")
+            {
                 let tok = rest_arg.split_whitespace().next().unwrap_or("");
                 if !self.check_token(tok) {
                     return "口令不正确，无法触发手动检查。用法：/check <口令>".to_string();
@@ -940,7 +977,7 @@ impl CommandHandler {
             }
 
             // 10. /clear
-            if CLEAR_CMDS.contains(&first_low.as_str()) {
+            if allow_bare && CLEAR_CMDS.contains(&first_low.as_str()) {
                 let snap = if settings.memory_enabled {
                     self.service
                         .store
@@ -964,7 +1001,7 @@ impl CommandHandler {
             }
 
             // 11. /models
-            if matches!(first_low.as_str(), "/models" | "模型列表") {
+            if allow_bare && matches!(first_low.as_str(), "/models" | "模型列表") {
                 return self.build_models_text();
             }
 
@@ -978,22 +1015,28 @@ impl CommandHandler {
                 || first_low.starts_with("/weather+")
                 || first_low.starts_with("/天气+")
             {
-                let combined_arg = if let Some(after) = first_raw
-                    .strip_prefix("/weather+")
-                    .or_else(|| first_raw.strip_prefix("/WEATHER+"))
-                    .or_else(|| first_raw.strip_prefix("/天气+"))
-                {
-                    if rest_arg.is_empty() {
-                        after.to_string()
+                let combined_arg =
+                    if first_low.starts_with("/weather+") || first_low.starts_with("/天气+") {
+                        let after = first_raw
+                            .split_once('+')
+                            .map(|(_, tail)| tail)
+                            .unwrap_or("");
+                        if rest_arg.is_empty() {
+                            after.to_string()
+                        } else {
+                            format!("{after} {rest_arg}")
+                        }
                     } else {
-                        format!("{after} {rest_arg}")
-                    }
-                } else {
-                    rest_arg.to_string()
-                };
+                        rest_arg.to_string()
+                    };
                 let reply = self
                     .handle_weather_cmd(target, &session_key, &combined_arg)
                     .await;
+                let model_tag = if reply.contains("实况：") {
+                    "weather"
+                } else {
+                    "weather_cmd"
+                };
                 let _ =
                     self.service
                         .store
@@ -1003,7 +1046,7 @@ impl CommandHandler {
                     "assistant",
                     &reply,
                     "天气",
-                    "weather",
+                    model_tag,
                     2000,
                 );
                 return reply;
@@ -1502,6 +1545,16 @@ impl CommandHandler {
                 None,
                 None,
             );
+            let local_now = Utc::now().with_timezone(&get_zone(tz_name));
+            if local_now.format("%H:%M").to_string() >= sub.notify_time {
+                let today_str = local_now.format("%Y-%m-%d").to_string();
+                let _ = self.service.store.mark_weather_checked(
+                    session_key,
+                    &today_str,
+                    None,
+                    &sub.last_summary,
+                );
+            }
             return format!(
                 "好嘞，{} 的天气提醒已重新开启（{}，每天 {}）。",
                 sub.location_name,
@@ -1549,6 +1602,16 @@ impl CommandHandler {
                 None,
                 None,
             ) {
+                let local_now = Utc::now().with_timezone(&get_zone(tz_name));
+                if local_now.format("%H:%M").to_string() >= updated.notify_time {
+                    let today_str = local_now.format("%Y-%m-%d").to_string();
+                    let _ = self.service.store.mark_weather_checked(
+                        session_key,
+                        &today_str,
+                        None,
+                        &updated.last_summary,
+                    );
+                }
                 return format!(
                     "已更新 {} 天气提醒：{} · 每天 {}。",
                     updated.location_name,
@@ -1748,7 +1811,8 @@ impl CommandHandler {
                 if self.service.config.qq.fallback_without_url
                     && err.looks_like_url_rejection() =>
             {
-                let safe = url_re().replace_all(chunk, "[链接已省略]");
+                let step1 = url_re().replace_all(chunk, "[链接已省略]");
+                let safe = strip_all_domains_for_qq(&step1);
                 self.service
                     .qq_client
                     .send_text(target, &safe, mid, None, None)

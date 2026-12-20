@@ -103,7 +103,10 @@ impl Store {
                 MEME_MAX_FILE_BYTES / (1024 * 1024)
             )));
         }
-        let Some((mime, ext)) = meme_mime_to_ext(mime_type) else {
+        let detected_mime = crate::media::detect_image_mime_magic(raw_bytes);
+        let Some((mime, ext)) = detected_mime.and_then(meme_mime_to_ext).filter(|(m, _)| {
+            mime_type.trim().is_empty() || meme_mime_to_ext(mime_type).is_some() || !m.is_empty()
+        }) else {
             return Err(StoreError::Validation(
                 "仅支持 PNG / JPG / GIF / WEBP 格式表情包".to_string(),
             ));
@@ -173,7 +176,13 @@ impl Store {
 
         fs::create_dir_all(&self.memes_dir)?;
         let dest = self.memes_dir.join(&storage_name);
-        fs::write(&dest, raw_bytes)?;
+        let tmp_name = format!(
+            ".{storage_name}.{}.{}.tmp",
+            std::process::id(),
+            rand::random::<u32>()
+        );
+        let tmp_path = self.memes_dir.join(&tmp_name);
+        fs::write(&tmp_path, raw_bytes)?;
 
         let insert_res = {
             let conn = self.lock_conn();
@@ -199,9 +208,52 @@ impl Store {
             res.map(|_| conn.last_insert_rowid())
         };
         let new_id = match insert_res {
-            Ok(id) => id,
+            Ok(id) => {
+                if !dest.exists() {
+                    if fs::rename(&tmp_path, &dest).is_err() {
+                        let _ = fs::write(&dest, raw_bytes);
+                        let _ = fs::remove_file(&tmp_path);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                id
+            }
+            Err(rusqlite::Error::SqliteFailure(ref f, _))
+                if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                let _ = fs::remove_file(&tmp_path);
+                let dup: Option<MemeItem> = {
+                    let conn = self.lock_conn();
+                    conn.query_row(
+                        "SELECT * FROM memes WHERE sha256 = ?",
+                        params![digest],
+                        row_to_meme,
+                    )
+                    .optional()?
+                };
+                if let Some(mut item) = dup {
+                    if !clean_tags.is_empty() {
+                        let merged = normalize_meme_tags(&format!("{}, {}", item.tags, clean_tags));
+                        if merged != item.tags {
+                            let conn = self.lock_conn();
+                            conn.execute(
+                                "UPDATE memes SET tags = ? WHERE id = ?",
+                                params![merged, item.id],
+                            )?;
+                            item.tags = merged;
+                        }
+                    }
+                    let p = self.get_meme_path(&item)?;
+                    if !p.exists() {
+                        fs::write(&p, raw_bytes)?;
+                    }
+                    return Ok((item, false));
+                }
+                return Err(StoreError::Conflict("表情包写入冲突".to_string()));
+            }
             Err(e) => {
-                let _ = fs::remove_file(&dest);
+                let _ = fs::remove_file(&tmp_path);
                 return Err(StoreError::Sqlite(e));
             }
         };
@@ -269,16 +321,38 @@ impl Store {
                 bind.push(rusqlite::types::Value::Integer(id));
             }
         }
-        bind.push(rusqlite::types::Value::Integer(limit.clamp(1, 50) as i64));
+        let target_limit = limit.clamp(1, 50);
+        let fetch_limit = (target_limit * 3).min(150) as i64;
+        bind.push(rusqlite::types::Value::Integer(fetch_limit));
         let sql = format!(
             "SELECT * FROM memes WHERE {} ORDER BY use_count ASC, id DESC LIMIT ?",
             clauses.join(" AND ")
         );
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map(rusqlite::params_from_iter(bind.iter()), row_to_meme)?
             .collect::<Result<Vec<_>, _>>()?;
+        let toks_low: Vec<String> = tokens.iter().map(|t| t.to_lowercase()).collect();
+        rows.sort_by(|a, b| {
+            let a_tags = a.tags.to_lowercase();
+            let a_fn = a.filename.to_lowercase();
+            let b_tags = b.tags.to_lowercase();
+            let b_fn = b.filename.to_lowercase();
+            let a_hits = toks_low
+                .iter()
+                .filter(|t| a_tags.contains(t.as_str()) || a_fn.contains(t.as_str()))
+                .count();
+            let b_hits = toks_low
+                .iter()
+                .filter(|t| b_tags.contains(t.as_str()) || b_fn.contains(t.as_str()))
+                .count();
+            b_hits
+                .cmp(&a_hits)
+                .then_with(|| a.use_count.cmp(&b.use_count))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        rows.truncate(target_limit);
         Ok(rows)
     }
 

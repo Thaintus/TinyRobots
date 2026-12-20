@@ -22,7 +22,8 @@ use crate::llm::image::{run_generate_image, GeneratedImage};
 use crate::llm::protocols::{
     anthropic_endpoint, build_openai_body, build_openai_responses_body, extract_anthropic_text,
     extract_error_message, extract_gemini_text, extract_openai_responses_text, extract_openai_text,
-    gemini_root, merge_extra_headers, openai_endpoint, opt_i64, ANTHROPIC_IMAGE_MIMES,
+    gemini_root, merge_extra_headers, normalize_turn_messages, openai_endpoint, opt_i64,
+    ANTHROPIC_IMAGE_MIMES,
 };
 use crate::llm::quirks::{
     adapt_openai_quirks, adapt_responses_quirks, anthropic_thinking_budget, default_openai_quirks,
@@ -241,6 +242,7 @@ pub struct LLMClient {
     direct: Client,
     proxied: StdMutex<Option<Client>>,
     no_redir: Client,
+    proxied_no_redir: StdMutex<Option<Client>>,
     skip_ssrf_for_test: bool,
     openai_quirks: StdMutex<HashMap<QuirkKey, OpenAiQuirks>>,
     no_thinking_models: StdMutex<HashSet<NoThinkKey>>,
@@ -255,6 +257,7 @@ impl LLMClient {
             direct,
             proxied: StdMutex::new(None),
             no_redir,
+            proxied_no_redir: StdMutex::new(None),
             skip_ssrf_for_test: false,
             openai_quirks: StdMutex::new(HashMap::new()),
             no_thinking_models: StdMutex::new(HashSet::new()),
@@ -267,6 +270,7 @@ impl LLMClient {
             direct,
             proxied: StdMutex::new(None),
             no_redir,
+            proxied_no_redir: StdMutex::new(None),
             skip_ssrf_for_test: true,
             openai_quirks: StdMutex::new(HashMap::new()),
             no_thinking_models: StdMutex::new(HashSet::new()),
@@ -302,6 +306,22 @@ impl LLMClient {
             }
         }
         self.direct.clone()
+    }
+
+    fn get_no_redir_client(&self, use_proxy: bool) -> Client {
+        if use_proxy && !self.proxy.is_empty() {
+            let mut guard = self
+                .proxied_no_redir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(Self::build_client(Some(&self.proxy), false));
+            }
+            if let Some(c) = guard.as_ref() {
+                return c.clone();
+            }
+        }
+        self.no_redir.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -559,11 +579,17 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let mut ant_msgs: Vec<Map<String, Value>> = messages
+                let norm_msgs = normalize_turn_messages(messages);
+                let mut ant_msgs: Vec<Map<String, Value>> = norm_msgs
                     .iter()
                     .map(|m| {
                         let mut obj = Map::new();
-                        obj.insert("role".to_string(), Value::String(m.role.clone()));
+                        let role = if m.role == "assistant" {
+                            "assistant"
+                        } else {
+                            "user"
+                        };
+                        obj.insert("role".to_string(), Value::String(role.to_string()));
                         obj.insert("content".to_string(), Value::String(m.content.clone()));
                         obj
                     })
@@ -748,7 +774,8 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let mut contents: Vec<Map<String, Value>> = messages
+                let norm_msgs = normalize_turn_messages(messages);
+                let mut contents: Vec<Map<String, Value>> = norm_msgs
                     .iter()
                     .map(|m| {
                         let mut obj = Map::new();
@@ -806,6 +833,21 @@ impl LLMClient {
                 if let Some(t_cfg) =
                     gemini_thinking_config(model_clean, &desired_effort).filter(|_| !skip_thinking)
                 {
+                    if let Some(budget) = t_cfg.get("thinkingBudget").and_then(|v| v.as_i64()) {
+                        if budget > 0 {
+                            gen_cfg.insert(
+                                "maxOutputTokens".to_string(),
+                                json!(16384_i64.min(max_tokens.max(budget + 512))),
+                            );
+                        }
+                    } else if let Some(lvl) = t_cfg.get("thinkingLevel").and_then(|v| v.as_str()) {
+                        if lvl != "minimal" {
+                            gen_cfg.insert(
+                                "maxOutputTokens".to_string(),
+                                json!(16384_i64.min(max_tokens.max(2048))),
+                            );
+                        }
+                    }
                     gen_cfg.insert("thinkingConfig".to_string(), t_cfg);
                 } else {
                     applied_effort = "off".to_string();
@@ -845,6 +887,10 @@ impl LLMClient {
                     if err_low.contains("thinking") {
                         info!("Retrying Gemini request for {model_clean} without thinkingConfig");
                         gen_cfg.remove("thinkingConfig");
+                        gen_cfg.insert(
+                            "maxOutputTokens".to_string(),
+                            json!(16384_i64.min(max_tokens.max(1024))),
+                        );
                         body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
                         applied_effort = "off".to_string();
                         resp = client
@@ -936,9 +982,10 @@ impl LLMClient {
         timeout_seconds: f64,
     ) -> Result<GeneratedImage, LLMError> {
         let client = self.get_client(provider.use_proxy);
+        let no_redir = self.get_no_redir_client(provider.use_proxy);
         run_generate_image(
             &client,
-            &self.no_redir,
+            &no_redir,
             self.skip_ssrf_for_test,
             provider,
             prompt,

@@ -485,7 +485,14 @@ async fn test_end_to_end_qa_decoupling_memory_guards_and_auto_curation() {
 
     // Add a meme so meme catalog would be injected on casual turns
     store
-        .add_meme(b"fake-gif", "image/gif", "laugh.gif", "大笑", true, "")
+        .add_meme(
+            b"GIF89a\x01\x00\x01\x00\x00\x00\x00;",
+            "image/gif",
+            "laugh.gif",
+            "大笑",
+            true,
+            "",
+        )
         .unwrap();
 
     let http = reqwest::Client::builder().no_proxy().build().unwrap();

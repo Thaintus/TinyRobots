@@ -61,26 +61,50 @@
   const enabledSourcesCount = $derived(
     overview ? overview.sources.filter((s) => s.enabled).length : 0
   );
+  const failingSourcesCount = $derived(
+    overview ? overview.sources.filter((s) => s.enabled && s.consecutive_errors > 0).length : 0
+  );
+  let loadError = $state('');
 
   async function refreshAll() {
     if (!authenticated) return;
     refreshing = true;
+    loadError = '';
     try {
-      const [pRes, prRes, csRes, ovRes] = await Promise.all([
+      const results = await Promise.allSettled([
         fetchPresets(),
         fetchProviders(),
         fetchChatSettings(),
         fetchMonitorOverview(),
       ]);
-      presets = pRes.presets;
-      providers = prRes.providers;
-      proxyConfigured = prRes.proxy_configured;
-      chatSettings = csRes.settings;
-      dailyState = csRes.daily_state;
-      todayUsage = csRes.today_usage;
-      overview = ovRes;
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载控制台数据失败');
+      const errors: string[] = [];
+      if (results[0].status === 'fulfilled') {
+        presets = results[0].value.presets;
+      } else {
+        errors.push(results[0].reason instanceof Error ? results[0].reason.message : '预设加载失败');
+      }
+      if (results[1].status === 'fulfilled') {
+        providers = results[1].value.providers;
+        proxyConfigured = results[1].value.proxy_configured;
+      } else {
+        errors.push(results[1].reason instanceof Error ? results[1].reason.message : '供应商加载失败');
+      }
+      if (results[2].status === 'fulfilled') {
+        chatSettings = results[2].value.settings;
+        dailyState = results[2].value.daily_state;
+        todayUsage = results[2].value.today_usage;
+      } else {
+        errors.push(results[2].reason instanceof Error ? results[2].reason.message : '聊天设置加载失败');
+      }
+      if (results[3].status === 'fulfilled') {
+        overview = results[3].value;
+      } else {
+        errors.push(results[3].reason instanceof Error ? results[3].reason.message : '监控概览加载失败');
+      }
+      if (errors.length > 0 && authenticated) {
+        loadError = errors[0];
+        toast.error(errors[0]);
+      }
     } finally {
       refreshing = false;
     }
@@ -114,6 +138,7 @@
 
   $effect(() => {
     setUnauthorizedHandler(() => {
+      if (!authenticated) return;
       authenticated = false;
       toast.error('登录状态已失效，请重新登录');
     });
@@ -162,9 +187,17 @@
 
           <div class="flex items-center gap-2">
             {#if overview}
-              <span class="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300">
+              <span
+                class="rounded-full border px-2.5 py-1 text-xs font-medium {overview.qq_dry_run || !overview.qq_has_credentials
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                  : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'}"
+              >
                 ● {overview.qq_mode === 'websocket' ? 'WebSocket' : overview.qq_mode}
-                {overview.qq_dry_run ? ' (Dry-Run)' : ' 在线'}
+                {!overview.qq_has_credentials
+                  ? ' (未配凭据)'
+                  : overview.qq_dry_run
+                    ? ' (Dry-Run)'
+                    : ' 在线'}
               </span>
             {/if}
             <button
@@ -230,7 +263,14 @@
           </div>
         </div>
         <div class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/85 p-3.5">
-          <div class="text-[11px] text-slate-400">重置监控源 / 订阅</div>
+          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>重置监控源 / 订阅</span>
+            {#if failingSourcesCount > 0}
+              <span class="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                {failingSourcesCount} 源异常
+              </span>
+            {/if}
+          </div>
           <div class="mt-1 text-sm font-semibold text-sky-300">
             {enabledSourcesCount} / {overview?.sources.length ?? 0} 源启用
           </div>
@@ -249,20 +289,65 @@
       <!-- Active Tab Panel -->
       {#if activeTab === 'providers'}
         <ProvidersTab {presets} {providers} {proxyConfigured} onrefresh={refreshAll} />
-      {:else if activeTab === 'chat' && chatSettings}
-        <ChatSettingsTab
-          settings={chatSettings}
-          {dailyState}
-          {todayUsage}
-          {providers}
-          onupdated={refreshAll}
-        />
+      {:else if activeTab === 'chat'}
+        {#if chatSettings}
+          <ChatSettingsTab
+            settings={chatSettings}
+            {dailyState}
+            {todayUsage}
+            {providers}
+            onupdated={refreshAll}
+          />
+        {:else}
+          <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
+            <p>{refreshing ? '正在加载聊天设置…' : loadError || '未能加载聊天设置'}</p>
+            {#if !refreshing}
+              <button
+                type="button"
+                onclick={refreshAll}
+                class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                重新加载
+              </button>
+            {/if}
+          </div>
+        {/if}
       {:else if activeTab === 'history'}
         <HistoryTab />
-      {:else if activeTab === 'memes' && chatSettings}
-        <MemesTab settings={chatSettings} onsettingsChanged={refreshAll} />
-      {:else if activeTab === 'monitor' && overview}
-        <MonitorTab {overview} onrefresh={refreshAll} />
+      {:else if activeTab === 'memes'}
+        {#if chatSettings}
+          <MemesTab settings={chatSettings} onsettingsChanged={refreshAll} />
+        {:else}
+          <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
+            <p>{refreshing ? '正在加载表情包配置…' : loadError || '未能加载表情包配置'}</p>
+            {#if !refreshing}
+              <button
+                type="button"
+                onclick={refreshAll}
+                class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                重新加载
+              </button>
+            {/if}
+          </div>
+        {/if}
+      {:else if activeTab === 'monitor'}
+        {#if overview}
+          <MonitorTab {overview} onrefresh={refreshAll} />
+        {:else}
+          <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
+            <p>{refreshing ? '正在加载监控概览…' : loadError || '未能加载监控概览'}</p>
+            {#if !refreshing}
+              <button
+                type="button"
+                onclick={refreshAll}
+                class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              >
+                重新加载
+              </button>
+            {/if}
+          </div>
+        {/if}
       {/if}
     </main>
   </div>

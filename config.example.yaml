@@ -166,7 +166,7 @@ sources:
     enabled: true
     # AIHOT 官方 API 要求同一端点轮询间隔 >= 60 秒
     interval_seconds: 180
-    url: "https://aihot.news/api/v1/items"
+    url: "https://aihot.virxact.com/api/v1/items"
     query: "antigravity"
     mode: "all"
     window: "24h"
@@ -178,7 +178,7 @@ sources:
     tier: "community"
     enabled: true
     interval_seconds: 180
-    url: "https://aihot.news/api/v1/items"
+    url: "https://aihot.virxact.com/api/v1/items"
     query: "codex"
     mode: "all"
     window: "24h"

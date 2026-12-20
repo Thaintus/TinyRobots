@@ -49,8 +49,15 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
-      const payload = (await resp.json()) as { detail?: string; error?: string };
-      detail = payload.detail || payload.error || detail;
+      const rawText = (await resp.text()).trim();
+      if (rawText) {
+        try {
+          const payload = JSON.parse(rawText) as { detail?: string; error?: string; message?: string };
+          detail = payload.detail || payload.error || payload.message || detail;
+        } catch {
+          detail = rawText.length > 220 ? `${rawText.slice(0, 220)}…` : rawText;
+        }
+      }
     } catch {
       // keep status fallback
     }
@@ -162,6 +169,7 @@ export const sendPlayground = (
     model: string;
     latency_ms: number;
     meme_id?: number | null;
+    image_data_url?: string | null;
   }>('/api/chat/playground', {
     method: 'POST',
     body: JSON.stringify({ message, images }),
@@ -271,6 +279,7 @@ export const saveSessionNotes = (payload: {
   rolling_summary?: string;
   reset_summary_cursor?: boolean;
   affinity?: number;
+  checkin_enabled?: boolean;
 }) =>
   apiRequest<{ ok: boolean; notes: Record<string, unknown> }>('/api/chat/memories/notes', {
     method: 'PUT',

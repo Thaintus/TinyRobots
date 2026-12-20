@@ -203,9 +203,13 @@ export interface SessionFamiliarity {
   affinity_tier: string;
   affinity_label: string;
   overflow_count?: number;
+  checkin_enabled?: boolean;
+  last_checkin_at?: string;
+  last_checkin_local?: string;
 }
 
 export interface PlaygroundMessage {
+  clientKey?: string;
   id?: number;
   role: 'user' | 'assistant';
   content: string;
@@ -213,6 +217,7 @@ export interface PlaygroundMessage {
   model?: string;
   created_at?: string;
   meme_id?: number | null;
+  image_data_url?: string | null;
 }
 
 export interface MemePublic {
@@ -227,6 +232,7 @@ export interface MemePublic {
   use_count: number;
   created_at: string;
   created_local?: string;
+  created?: boolean;
   url: string;
 }
 

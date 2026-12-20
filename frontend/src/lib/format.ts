@@ -86,6 +86,54 @@ export function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
+export async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand fallback on HTTP / restricted clipboard contexts
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  if (!ok) {
+    throw new Error('浏览器禁止自动复制，请手动选择文本复制');
+  }
+}
+
+export function extractMemeIds(content: string): number[] {
+  const ids: number[] = [];
+  const re = /\[表情包\s*#(\d+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    const id = Number(m[1]);
+    if (Number.isFinite(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+export function safeExternalUrl(raw: string | null | undefined): string | null {
+  const s = (raw || '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.toString();
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return null;
+}
+
 export const THINKING_EFFORT_OPTIONS = [
   { value: 'minimal', label: '极轻 (minimal)' },
   { value: 'low', label: '低 (low)' },

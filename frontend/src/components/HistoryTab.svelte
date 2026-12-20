@@ -7,7 +7,7 @@
     fetchChatSessions,
     updateSessionLabel,
   } from '../lib/api';
-  import { sessionTypeBadge, shortId } from '../lib/format';
+  import { copyText, extractMemeIds, sessionTypeBadge, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type { ChatMessageItem, ChatSessionItem } from '../lib/types';
 
@@ -24,6 +24,7 @@
   let roleFilter = $state('');
   let loadingMsgs = $state(false);
   let loadedInit = $state(false);
+  let msgReqSeq = 0;
 
   let editingLabel = $state(false);
   let labelDraft = $state('');
@@ -54,6 +55,7 @@
   }
 
   async function loadMessages(appendOlder = false) {
+    const seq = ++msgReqSeq;
     loadingMsgs = true;
     try {
       const res = await fetchChatMessages({
@@ -63,6 +65,7 @@
         before_id: appendOlder && nextBeforeId ? nextBeforeId : undefined,
         limit: 100,
       });
+      if (seq !== msgReqSeq) return;
       if (appendOlder) {
         messages = [...res.messages, ...messages];
       } else {
@@ -72,9 +75,10 @@
       hasMore = res.has_more;
       nextBeforeId = res.next_before_id;
     } catch (err) {
+      if (seq !== msgReqSeq) return;
       toast.error(err instanceof Error ? err.message : '加载聊天记录失败');
     } finally {
-      loadingMsgs = false;
+      if (seq === msgReqSeq) loadingMsgs = false;
     }
   }
 
@@ -106,10 +110,10 @@
 
   async function handleCopyId(id: string) {
     try {
-      await navigator.clipboard.writeText(id);
+      await copyText(id);
       toast.success('已复制会话 ID');
-    } catch {
-      toast.error('复制失败');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '复制失败');
     }
   }
 
@@ -122,21 +126,13 @@
       const res = await clearChatSession(selectedSessionKey || undefined);
       toast.success(`已清空 ${res.deleted} 条记录`);
       await loadSessions();
+      if (selectedSessionKey && !sessions.some((s) => s.session_key === selectedSessionKey)) {
+        selectedSessionKey = '';
+      }
       await loadMessages(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '清空失败');
     }
-  }
-
-  function extractMemeIds(content: string): number[] {
-    const ids: number[] = [];
-    const re = /\[表情包\s*#(\d+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content)) !== null) {
-      const id = Number(m[1]);
-      if (Number.isFinite(id) && !ids.includes(id)) ids.push(id);
-    }
-    return ids;
   }
 </script>
 
@@ -190,7 +186,7 @@
   <!-- Two-column layout -->
   <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
     <!-- Left Sidebar: Sessions -->
-    <aside class="flex max-h-[760px] flex-col rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 lg:col-span-4">
+    <aside class="flex max-h-64 flex-col rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 lg:col-span-4 lg:max-h-[760px]">
       <div class="border-b border-slate-800 p-3">
         <input
           type="text"
@@ -323,7 +319,9 @@
       <!-- Memory Drawer (single session) -->
       {#if activeSession}
         <div class="border-b border-slate-800/80 p-3">
-          <MemoryDrawer sessionKey={activeSession.session_key} onchanged={loadSessions} />
+          {#key activeSession.session_key}
+            <MemoryDrawer sessionKey={activeSession.session_key} onchanged={loadSessions} />
+          {/key}
         </div>
       {/if}
 

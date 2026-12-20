@@ -280,6 +280,7 @@ impl Store {
             "
             SELECT content FROM chat_messages
             WHERE session_key = ? AND role = 'assistant' AND model = 'weather'
+              AND INSTR(content, '实况：') > 0
             ORDER BY id DESC
             LIMIT ?
             ",

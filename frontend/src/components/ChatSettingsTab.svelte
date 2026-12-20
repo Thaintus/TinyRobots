@@ -9,7 +9,7 @@
     sendPlayground,
     updateDailyState,
   } from '../lib/api';
-  import { fileToDataUrl, formatCompactTokens } from '../lib/format';
+  import { extractMemeIds, fileToDataUrl, formatCompactTokens } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type {
     ChatSettingsPublic,
@@ -33,31 +33,68 @@
     onupdated: () => Promise<void> | void;
   } = $props();
 
-  // Form state synced from settings prop
+  // Form state synced from settings prop without clobbering unsaved edits
+  function settingsSnapshot(s: ChatSettingsPublic): string {
+    const { updated_at: _ignore, ...rest } = s;
+    return JSON.stringify(rest);
+  }
   let form = $state<ChatSettingsPublic>(untrack(() => ({ ...settings })));
+  let lastSettingsStamp = untrack(() => settings.updated_at);
+  let baseSettingsJson = $state(untrack(() => settingsSnapshot(settings)));
+  const formDirty = $derived(settingsSnapshot(form) !== baseSettingsJson);
+
   let customDailyText = $state(untrack(() => dailyState.text));
+  let lastDailyStamp = untrack(() => `${dailyState.date}|${dailyState.text}`);
+  let baseDailyText = $state(untrack(() => dailyState.text));
+  const dailyDirty = $derived(customDailyText !== baseDailyText);
+
   let saving = $state(false);
   let dailySaving = $state(false);
 
   // Playground state
+  let pgSeq = 0;
   let pgMessages = $state<PlaygroundMessage[]>([]);
   let pgInput = $state('');
   let pgImages = $state<{ data_url: string; filename: string }[]>([]);
   let pgSending = $state(false);
   let pgLoaded = $state(false);
+  let pgScrollEl = $state<HTMLDivElement | null>(null);
+
+  function nextClientKey(id?: number): string {
+    return id ? `db-${id}` : `tmp-${++pgSeq}`;
+  }
 
   $effect(() => {
-    form = { ...settings };
+    const stamp = settings.updated_at;
+    if (!formDirty && stamp !== lastSettingsStamp) {
+      form = { ...settings };
+      baseSettingsJson = settingsSnapshot(settings);
+      lastSettingsStamp = stamp;
+    }
   });
 
   $effect(() => {
-    customDailyText = dailyState.text;
+    const stamp = `${dailyState.date}|${dailyState.text}`;
+    if (!dailyDirty && stamp !== lastDailyStamp) {
+      customDailyText = dailyState.text;
+      baseDailyText = dailyState.text;
+      lastDailyStamp = stamp;
+    }
   });
 
   $effect(() => {
     if (!pgLoaded) {
       pgLoaded = true;
       void loadPlayground();
+    }
+  });
+
+  $effect(() => {
+    const len = pgMessages.length;
+    if (len > 0 && pgScrollEl) {
+      queueMicrotask(() => {
+        if (pgScrollEl) pgScrollEl.scrollTop = pgScrollEl.scrollHeight;
+      });
     }
   });
 
@@ -69,44 +106,60 @@
   async function loadPlayground() {
     try {
       const res = await fetchPlayground();
-      pgMessages = res.messages;
+      pgMessages = res.messages.map((m) => ({
+        ...m,
+        clientKey: nextClientKey(m.id),
+      }));
     } catch {
       // ignore initial failure
     }
   }
 
+  function toInt(val: unknown, fallback: number): number {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.round(n) : fallback;
+  }
+
+  function toFloat(val: unknown, fallback: number): number {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   async function handleSaveSettings() {
     saving = true;
     try {
-      await saveChatSettings({
+      const res = await saveChatSettings({
         enabled: form.enabled,
         system_prompt: form.system_prompt,
-        temperature: Number(form.temperature),
-        max_tokens: Number(form.max_tokens),
-        history_turns: Number(form.history_turns),
-        timeout_seconds: Number(form.timeout_seconds),
+        temperature: toFloat(form.temperature, settings.temperature),
+        max_tokens: toInt(form.max_tokens, settings.max_tokens),
+        history_turns: toInt(form.history_turns, settings.history_turns),
+        timeout_seconds: toFloat(form.timeout_seconds, settings.timeout_seconds),
         inject_reset_context: form.inject_reset_context,
         human_mode: form.human_mode,
         split_bubbles: form.split_bubbles,
         memory_enabled: form.memory_enabled,
         meme_enabled: form.meme_enabled,
-        meme_cooldown_turns: Number(form.meme_cooldown_turns),
+        meme_cooldown_turns: toInt(form.meme_cooldown_turns, settings.meme_cooldown_turns),
         meme_online_search: form.meme_online_search,
         meme_auto_save_online: form.meme_auto_save_online,
         memory_provider_id: form.memory_provider_id,
         memory_model: form.memory_model,
-        memory_batch_messages: Number(form.memory_batch_messages),
-        memory_idle_minutes: Number(form.memory_idle_minutes),
+        memory_batch_messages: toInt(form.memory_batch_messages, settings.memory_batch_messages),
+        memory_idle_minutes: toInt(form.memory_idle_minutes, settings.memory_idle_minutes),
         memory_recall_enabled: form.memory_recall_enabled,
         memory_familiarity_enabled: form.memory_familiarity_enabled,
-        debounce_seconds: Number(form.debounce_seconds),
+        debounce_seconds: toFloat(form.debounce_seconds, settings.debounce_seconds),
         daily_state_enabled: form.daily_state_enabled,
-        daily_user_limit: Number(form.daily_user_limit),
-        daily_token_limit: Number(form.daily_token_limit),
+        daily_user_limit: toInt(form.daily_user_limit, settings.daily_user_limit),
+        daily_token_limit: toInt(form.daily_token_limit, settings.daily_token_limit),
         image_gen_enabled: form.image_gen_enabled,
         image_model: form.image_model,
-        daily_image_limit: Number(form.daily_image_limit),
+        daily_image_limit: toInt(form.daily_image_limit, settings.daily_image_limit),
       });
+      form = { ...res.settings };
+      baseSettingsJson = settingsSnapshot(res.settings);
+      lastSettingsStamp = res.settings.updated_at;
       toast.success('聊天设置已保存');
       await onupdated();
     } catch (err) {
@@ -121,6 +174,8 @@
     try {
       const res = await updateDailyState(reroll ? { reroll: true } : { text: customDailyText });
       customDailyText = res.daily_state.text;
+      baseDailyText = res.daily_state.text;
+      lastDailyStamp = `${res.daily_state.date}|${res.daily_state.text}`;
       toast.success(reroll ? '已重新随机今日状态' : '今日状态已更新');
       await onupdated();
     } catch (err) {
@@ -149,30 +204,41 @@
     if (pgSending || (!pgInput.trim() && pgImages.length === 0)) return;
     const text = pgInput.trim();
     const imgs = [...pgImages];
+    const userKey = nextClientKey();
     pgInput = '';
     pgImages = [];
     pgSending = true;
     pgMessages = [
       ...pgMessages,
-      { role: 'user', content: imgs.length ? `[图片×${imgs.length}] ${text}`.trim() : text },
+      {
+        clientKey: userKey,
+        role: 'user',
+        content: imgs.length ? `[图片×${imgs.length}] ${text}`.trim() : text,
+      },
     ];
     try {
       const res = await sendPlayground(text, imgs);
       const bubbles = res.bubbles.length ? res.bubbles : [res.reply];
+      const nextMsgs: PlaygroundMessage[] = [];
       for (let i = 0; i < bubbles.length; i++) {
-        pgMessages = [
-          ...pgMessages,
-          {
-            role: 'assistant',
-            content: bubbles[i],
-            provider_name: res.provider_name,
-            model: res.model,
-            meme_id: i === bubbles.length - 1 ? res.meme_id : null,
-          },
-        ];
+        const isLast = i === bubbles.length - 1;
+        nextMsgs.push({
+          clientKey: nextClientKey(),
+          role: 'assistant',
+          content: bubbles[i],
+          provider_name: res.provider_name,
+          model: res.model,
+          meme_id: isLast ? res.meme_id : null,
+          image_data_url: isLast ? res.image_data_url : null,
+        });
       }
+      pgMessages = [...pgMessages, ...nextMsgs];
       await onupdated();
     } catch (err) {
+      // Roll back optimistic bubble and restore user draft so nothing is lost
+      pgMessages = pgMessages.filter((m) => m.clientKey !== userKey);
+      pgInput = text;
+      pgImages = imgs;
       toast.error(err instanceof Error ? err.message : '发送失败');
     } finally {
       pgSending = false;
@@ -368,7 +434,9 @@
             <CustomSelect
               options={memProviderOptions}
               value={form.memory_provider_id ? String(form.memory_provider_id) : ''}
-              onchange={(v) => (form.memory_provider_id = v ? Number(v) : null)}
+              onchange={(v) => {
+                form.memory_provider_id = v ? Number(v) : null;
+              }}
             />
           </div>
           <div>
@@ -468,7 +536,7 @@
             onclick={handleSaveSettings}
             class="rounded-xl bg-emerald-500 px-5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
           >
-            {saving ? '保存中…' : '保存全部聊天设置'}
+            {saving ? '保存中…' : formDirty ? '保存全部聊天设置 *' : '保存全部聊天设置'}
           </button>
         </div>
       </div>
@@ -491,13 +559,15 @@
       </button>
     </div>
 
-    <div class="flex-1 space-y-3 overflow-y-auto p-4">
+    <div bind:this={pgScrollEl} class="flex-1 space-y-3 overflow-y-auto p-4">
       {#if pgMessages.length === 0}
         <div class="py-16 text-center text-xs text-slate-500">
           发送一句日常消息或传一张图，测试坤坤的人设与回复效果
         </div>
       {:else}
-        {#each pgMessages as m, idx (m.id ?? idx)}
+        {#each pgMessages as m (m.clientKey)}
+          {@const inlineMemeIds = m.role === 'assistant' ? extractMemeIds(m.content) : []}
+          {@const memeIds = m.meme_id && !inlineMemeIds.includes(m.meme_id) ? [...inlineMemeIds, m.meme_id] : inlineMemeIds}
           <div class="flex flex-col {m.role === 'user' ? 'items-end' : 'items-start'}">
             <div
               class="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-sm leading-relaxed {m.role === 'user'
@@ -505,11 +575,18 @@
                 : 'border border-slate-700/70 bg-[#142038] text-slate-100'}"
             >
               {m.content}
-              {#if m.meme_id}
+              {#each memeIds as mid (mid)}
                 <img
-                  src={`/api/memes/${m.meme_id}/file`}
-                  alt={`表情包 #${m.meme_id}`}
+                  src={`/api/memes/${mid}/file`}
+                  alt={`表情包 #${mid}`}
                   class="mt-2 max-h-36 rounded-lg border border-slate-700/60"
+                />
+              {/each}
+              {#if m.image_data_url}
+                <img
+                  src={m.image_data_url}
+                  alt="生成的图片或在线表情包"
+                  class="mt-2 max-h-48 rounded-lg border border-slate-700/60"
                 />
               {/if}
             </div>

@@ -271,51 +271,14 @@ impl WeatherClient {
     }
 
     async fn geocode_nominatim(&self, query: &str, has_cjk: bool) -> Option<GeoLocation> {
-        let passes: &[bool] = if has_cjk { &[true, false] } else { &[false] };
-        for &cn_only in passes {
-            let mut params = vec![
-                ("q", query),
-                ("format", "jsonv2"),
-                ("addressdetails", "1"),
-                ("limit", "5"),
-                ("accept-language", "zh-CN,zh;q=0.9"),
-            ];
-            if cn_only {
-                params.push(("countrycodes", "cn"));
-            }
-            let resp = self
-                .http
-                .get(&self.endpoints.nominatim_url)
-                .query(&params)
-                .header(reqwest::header::USER_AGENT, NOMINATIM_UA)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-                .ok()?;
-            if resp.status().as_u16() != 200 {
-                return None;
-            }
-            let items: Value = crate::net::json_capped(resp, crate::net::TEXT_CAP).await?;
-            let arr = items.as_array()?;
-            let dicts: Vec<&Value> = arr
-                .iter()
-                .filter(|x| x.is_object() && x.get("lat").is_some() && x.get("lon").is_some())
-                .collect();
-            if dicts.is_empty() {
-                continue;
-            }
-            let picked = dicts
-                .iter()
-                .copied()
-                .find(|x| {
-                    x.get("class").and_then(|v| v.as_str()) == Some("boundary")
-                        || x.get("addresstype")
-                            .and_then(|v| v.as_str())
-                            .map(|s| ADMIN_ADDR_TYPES.contains(&s.to_ascii_lowercase().as_str()))
-                            .unwrap_or(false)
-                })
-                .unwrap_or(dicts[0]);
-
+        let is_admin = |x: &Value| -> bool {
+            x.get("class").and_then(|v| v.as_str()) == Some("boundary")
+                || x.get("addresstype")
+                    .and_then(|v| v.as_str())
+                    .map(|s| ADMIN_ADDR_TYPES.contains(&s.to_ascii_lowercase().as_str()))
+                    .unwrap_or(false)
+        };
+        let to_geo = |picked: &Value| -> Option<GeoLocation> {
             let lat = value_to_f64(picked.get("lat"))?;
             let lon = value_to_f64(picked.get("lon"))?;
             let addr = picked.get("address");
@@ -342,16 +305,66 @@ impl WeatherClient {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(query)
                 .to_string();
-            return Some(GeoLocation {
+            Some(GeoLocation {
                 name,
                 display_name: format_nominatim_display(picked, query),
                 latitude: lat,
                 longitude: lon,
                 country_code: cc,
                 admin1,
-            });
+            })
+        };
+
+        let passes: &[bool] = if has_cjk { &[true, false] } else { &[false] };
+        let mut cn_non_admin_fallback: Option<GeoLocation> = None;
+
+        for &cn_only in passes {
+            let mut params = vec![
+                ("q", query),
+                ("format", "jsonv2"),
+                ("addressdetails", "1"),
+                ("limit", "5"),
+                ("accept-language", "zh-CN,zh;q=0.9"),
+            ];
+            if cn_only {
+                params.push(("countrycodes", "cn"));
+            }
+            let resp = self
+                .http
+                .get(&self.endpoints.nominatim_url)
+                .query(&params)
+                .header(reqwest::header::USER_AGENT, NOMINATIM_UA)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            if resp.status().as_u16() != 200 {
+                return cn_non_admin_fallback;
+            }
+            let items: Value = crate::net::json_capped(resp, crate::net::TEXT_CAP).await?;
+            let arr = items.as_array()?;
+            let dicts: Vec<&Value> = arr
+                .iter()
+                .filter(|x| x.is_object() && x.get("lat").is_some() && x.get("lon").is_some())
+                .collect();
+            if dicts.is_empty() {
+                continue;
+            }
+            if let Some(admin_hit) = dicts.iter().copied().find(|x| is_admin(x)) {
+                if let Some(geo) = to_geo(admin_hit) {
+                    return Some(geo);
+                }
+            }
+            if cn_only {
+                // Only roads/POIs matched in China (e.g. "东京大道"): save fallback and check global pass!
+                cn_non_admin_fallback = to_geo(dicts[0]);
+                continue;
+            }
+            if let Some(geo) = to_geo(dicts[0]) {
+                return Some(geo);
+            }
         }
-        None
+        cn_non_admin_fallback
     }
 
     pub async fn fetch_weather(
@@ -525,18 +538,21 @@ fn has_cjk_chars(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
 
-fn simplify_cn_place(raw: &str) -> String {
-    let mut text = raw.trim().to_string();
+pub fn simplify_cn_place(raw: &str) -> String {
+    let normalized = raw.replace(['，', ',', '·', '/', '、', '。'], " ");
+    let mut text = collapse_whitespace(&normalized);
     for sep in ["自治区", "省", "市"] {
         if let Some((_, tail)) = text.rsplit_once(sep) {
             let t = tail.trim();
             if t.chars().count() >= 2 {
                 text = t.to_string();
-                break;
             }
         }
     }
-    if text.chars().count() >= 3 {
+    let keep_district_suffix = ["高新区", "经开区", "开发区", "示范区", "保税区", "新区"]
+        .iter()
+        .any(|suf| text.ends_with(suf));
+    if text.chars().count() >= 3 && !keep_district_suffix {
         if let Some(stripped) = text
             .strip_suffix('市')
             .or_else(|| text.strip_suffix('区'))
@@ -545,7 +561,7 @@ fn simplify_cn_place(raw: &str) -> String {
             text = stripped.to_string();
         }
     }
-    text
+    text.trim().to_string()
 }
 
 fn format_display_name(name: &str, admin1: &str, cc: &str) -> String {
@@ -941,9 +957,9 @@ pub fn default_weather_remark(report: &WeatherReport, scene: &str, notify_time: 
             extra = "顺带提一嘴，明天预报有雪，提前把保暖鞋找出来。";
         } else if !d.is_rain_or_snow() && tmr.is_rain_or_snow() {
             extra = "明天看样子要变天下雨，伞记得放顺手的地方。";
-        } else if delta >= 4.0 {
+        } else if delta >= 4.0 && d.temp_max <= 18.0 {
             extra = "好消息是明天能回暖一点，先扛过今天。";
-        } else if delta <= -4.0 {
+        } else if delta <= -4.0 && tmr.temp_min <= 15.0 {
             extra = "明天还要再降一波温，厚衣服别急着收。";
         }
     }

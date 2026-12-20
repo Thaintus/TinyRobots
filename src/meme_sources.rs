@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
-use crate::media::{detect_image_mime, is_disallowed_ip_host};
+use crate::media::{detect_image_mime_magic, is_disallowed_ip_host};
 use crate::models::{
     collapse_whitespace, normalize_meme_tags, truncate_chars, MEME_MAX_FILE_BYTES,
 };
@@ -440,13 +440,18 @@ impl RemoteMemeClient {
             })?;
 
         let status = resp.status().as_u16();
-        if status == 403 {
+        if status == 403 || status == 429 {
             let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
                 .await
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if txt.contains("rate limit") {
+            if status == 429 || txt.contains("rate limit") {
                 if let Some(stale) = stale_copy {
+                    let mut guard = self
+                        .bqb_cats_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = Some((Instant::now() + Duration::from_secs(600), stale.clone()));
                     return Ok(stale);
                 }
                 return Err(RemoteMemeError::new(
@@ -598,13 +603,21 @@ impl RemoteMemeClient {
             if status == 404 {
                 return Err(RemoteMemeError::new("该表情包分类不存在", 404));
             }
-            if status == 403 {
+            if status == 403 || status == 429 {
                 let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
                     .await
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                if txt.contains("rate limit") {
+                if status == 429 || txt.contains("rate limit") {
                     if let Some((_, stale)) = stale_items {
+                        let mut cache = self
+                            .bqb_items_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.put(
+                            cat.to_string(),
+                            (Instant::now() + Duration::from_secs(600), stale.clone()),
+                        );
                         stale
                     } else {
                         return Err(RemoteMemeError::new(
@@ -783,7 +796,7 @@ impl RemoteMemeClient {
                 ));
             }
         }
-        let resp_mime = resp
+        let _resp_mime = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -806,17 +819,9 @@ impl RemoteMemeClient {
             return Err(RemoteMemeError::new("远程图片内容为空", 502));
         }
 
-        let mime = detect_image_mime(
-            &buf,
-            &resp_mime,
-            if !filename.is_empty() {
-                filename
-            } else {
-                cur_url.as_str()
-            },
-        )
-        .filter(|m| SUPPORTED_IMG_MIMES.contains(m))
-        .ok_or_else(|| RemoteMemeError::new("仅支持 PNG / JPG / GIF / WEBP 表情包", 400))?;
+        let mime = detect_image_mime_magic(&buf)
+            .filter(|m| SUPPORTED_IMG_MIMES.contains(m))
+            .ok_or_else(|| RemoteMemeError::new("仅支持 PNG / JPG / GIF / WEBP 表情包", 400))?;
 
         let final_name = safe_filename_from_url(
             if !filename.trim().is_empty() {

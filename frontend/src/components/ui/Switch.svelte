@@ -13,8 +13,12 @@
 
   function toggle() {
     if (disabled) return;
-    checked = !checked;
-    onchange?.(checked);
+    const next = !checked;
+    if (onchange) {
+      onchange(next);
+    } else {
+      checked = next;
+    }
   }
 </script>
 

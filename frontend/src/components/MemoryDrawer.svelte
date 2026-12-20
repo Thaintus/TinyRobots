@@ -1,5 +1,6 @@
 <script lang="ts">
   import CustomSelect from './ui/CustomSelect.svelte';
+  import Switch from './ui/Switch.svelte';
   import {
     clearMemories,
     compactMemories,
@@ -11,7 +12,7 @@
     patchMemory,
     saveSessionNotes,
   } from '../lib/api';
-  import { affinityBadgeClass, affinityTierInfo } from '../lib/format';
+  import { affinityBadgeClass, affinityTierInfo, copyText } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type { SessionFamiliarity, UserMemoryItem } from '../lib/types';
 
@@ -41,6 +42,9 @@
 
   let editingMemId = $state<number | null>(null);
   let editingMemText = $state('');
+  let editingMemDate = $state('');
+  let checkinSaving = $state(false);
+  let loadSeq = 0;
 
   let curating = $state(false);
   let compacting = $state(false);
@@ -49,20 +53,43 @@
   const episodes = $derived(memories.filter((m) => m.kind === 'episode'));
   const liveAffPreview = $derived(affinityTierInfo(affinityDraft));
 
+  function skipReasonLabel(reason: unknown, fallback: string): string {
+    const r = String(reason || '').trim();
+    switch (r) {
+      case 'too_few_messages':
+        return '新消息条数不足，暂无需处理';
+      case 'busy':
+        return '后台已有任务在处理中，请稍候';
+      case 'no_provider':
+        return '尚未配置可用的模型供应商';
+      case 'cleared':
+        return '会话记录已清空';
+      case 'empty_summary':
+        return '模型未返回有效摘要';
+      case 'invalid':
+        return '会话参数无效';
+      default:
+        return r || fallback;
+    }
+  }
+
   async function load() {
     if (!sessionKey) return;
+    const seq = ++loadSeq;
     loading = true;
     try {
       const res = await fetchMemories(sessionKey, includeArchived);
+      if (seq !== loadSeq) return;
       memories = res.memories;
       familiarity = res.familiarity;
       personaDraft = res.familiarity.persona_note;
       summaryDraft = res.familiarity.rolling_summary;
       affinityDraft = res.familiarity.affinity;
     } catch (err) {
+      if (seq !== loadSeq) return;
       toast.error(err instanceof Error ? err.message : '加载记忆失败');
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
@@ -99,12 +126,40 @@
   async function handleSaveEdit(m: UserMemoryItem) {
     if (!editingMemText.trim()) return;
     try {
-      await patchMemory(m.id, { fact: editingMemText.trim() });
+      const patch: Record<string, unknown> = { fact: editingMemText.trim() };
+      if (m.kind === 'episode') {
+        patch.event_date = editingMemDate.trim();
+      }
+      await patchMemory(m.id, patch);
       editingMemId = null;
       toast.success('已更新记忆');
       await load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新失败');
+    }
+  }
+
+  async function handleToggleArchived(m: UserMemoryItem) {
+    try {
+      await patchMemory(m.id, { archived: !m.archived });
+      toast.success(m.archived ? '已恢复该记忆' : '已归档该记忆');
+      await load();
+      onchanged?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '归档状态切换失败');
+    }
+  }
+
+  async function handleToggleCheckin(next: boolean) {
+    checkinSaving = true;
+    try {
+      await saveSessionNotes({ session_key: sessionKey, checkin_enabled: next });
+      toast.success(next ? '已开启本会话主动惦记' : '已关闭本会话主动惦记');
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新主动惦记失败');
+    } finally {
+      checkinSaving = false;
     }
   }
 
@@ -132,7 +187,7 @@
     try {
       const res = await curateMemories(sessionKey);
       if (res.skipped) {
-        toast.info(`跳过归纳：${String(res.reason || '暂无新消息')}`);
+        toast.info(`跳过归纳：${skipReasonLabel(res.reason, '暂无新消息')}`);
       } else {
         toast.success(
           `归纳完成：+${res.added_facts} 画像 / +${res.added_episodes} 日记 / 好感 ${Number(res.affinity_delta) >= 0 ? '+' : ''}${res.affinity_delta}`
@@ -152,7 +207,7 @@
     try {
       const res = await compactMemories(sessionKey);
       if (res.skipped) {
-        toast.info(`跳过压缩：${String(res.reason || '溢出消息不足')}`);
+        toast.info(`跳过压缩：${skipReasonLabel(res.reason, '溢出消息不足')}`);
       } else {
         toast.success(`已压缩 ${res.processed_messages} 条前情摘要`);
       }
@@ -167,7 +222,7 @@
   async function handleCopyMarkdown() {
     try {
       const res = await exportMemoriesMarkdown(sessionKey);
-      await navigator.clipboard.writeText(res.markdown);
+      await copyText(res.markdown);
       toast.success('已复制 Markdown 记忆档案到剪贴板');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '复制失败');
@@ -232,6 +287,18 @@
         {:else}
           <span class="text-[11px] text-slate-500">已同步</span>
         {/if}
+        <div
+          class="inline-flex items-center gap-1.5 rounded-full border border-slate-700/70 bg-slate-900/80 px-2 py-0.5"
+          title={familiarity.last_checkin_local ? `上次主动惦记：${familiarity.last_checkin_local}` : '开启后会对到期未完成的待跟进日记克制问候'}
+        >
+          <span class="text-[10px] text-slate-300">主动惦记</span>
+          <Switch
+            checked={Boolean(familiarity.checkin_enabled)}
+            disabled={checkinSaving}
+            label="切换主动惦记"
+            onchange={handleToggleCheckin}
+          />
+        </div>
       {/if}
     </div>
 
@@ -379,6 +446,14 @@
             </button>
             <button
               type="button"
+              onclick={() => handleToggleArchived(m)}
+              title={m.archived ? '恢复为活跃画像' : '归档此条画像'}
+              class="text-[10px] text-slate-400 hover:text-amber-300"
+            >
+              {m.archived ? '恢复' : '档'}
+            </button>
+            <button
+              type="button"
               onclick={() => handleDeleteMem(m.id)}
               aria-label="删除记忆"
               class="text-slate-400 hover:text-rose-400"
@@ -396,30 +471,83 @@
     <div class="flex flex-wrap items-center gap-1.5">
       <span class="text-[11px] text-slate-400">日记：</span>
       {#each episodes as m (m.id)}
-        <span
-          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] {m.follow_up
-            ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-            : 'border-sky-500/30 bg-sky-500/10 text-sky-200'} {m.archived ? 'opacity-50' : ''}"
-        >
-          {#if m.event_date}
-            <span class="opacity-70">[{m.event_date.slice(5)}]</span>
-          {/if}
-          <button
-            type="button"
-            onclick={() => handleToggleFollowUp(m)}
-            title="点击切换「待跟进」状态"
+        {#if editingMemId === m.id}
+          <div class="flex flex-wrap items-center gap-1">
+            <input
+              type="text"
+              bind:value={editingMemDate}
+              placeholder="YYYY-MM-DD"
+              class="w-24 rounded-md border border-sky-500/50 bg-[#09101f] px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+            />
+            <input
+              type="text"
+              bind:value={editingMemText}
+              class="w-48 rounded-md border border-emerald-500/60 bg-[#09101f] px-2 py-0.5 text-xs text-slate-100"
+            />
+            <button
+              type="button"
+              onclick={() => handleSaveEdit(m)}
+              class="rounded bg-emerald-500 px-1.5 py-0.5 text-[11px] font-medium text-slate-950"
+            >
+              存
+            </button>
+            <button
+              type="button"
+              onclick={() => (editingMemId = null)}
+              class="text-slate-400 hover:text-slate-200"
+            >
+              ✕
+            </button>
+          </div>
+        {:else}
+          <span
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] {m.follow_up
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              : 'border-sky-500/30 bg-sky-500/10 text-sky-200'} {m.archived ? 'opacity-50' : ''}"
           >
-            {m.fact}{m.follow_up ? ' ★' : ''}
-          </button>
-          <button
-            type="button"
-            onclick={() => handleDeleteMem(m.id)}
-            aria-label="删除日记"
-            class="opacity-70 hover:text-rose-300"
-          >
-            ×
-          </button>
-        </span>
+            {#if m.event_date}
+              <span class="opacity-70">[{m.event_date.length === 10 ? m.event_date.slice(5) : m.event_date}]</span>
+            {/if}
+            <button
+              type="button"
+              onclick={() => {
+                editingMemId = m.id;
+                editingMemText = m.fact;
+                editingMemDate = m.event_date;
+              }}
+              class="hover:underline"
+              title="点击编辑日记内容与日期"
+            >
+              {m.fact}
+            </button>
+            {#if !m.archived}
+              <button
+                type="button"
+                onclick={() => handleToggleFollowUp(m)}
+                title={m.follow_up ? '取消待跟进标记' : '标记为待跟进'}
+                class="opacity-80 hover:opacity-100"
+              >
+                {m.follow_up ? '★' : '☆'}
+              </button>
+            {/if}
+            <button
+              type="button"
+              onclick={() => handleToggleArchived(m)}
+              title={m.archived ? '恢复日记' : '归档日记'}
+              class="text-[10px] opacity-70 hover:text-amber-200 hover:opacity-100"
+            >
+              {m.archived ? '恢复' : '档'}
+            </button>
+            <button
+              type="button"
+              onclick={() => handleDeleteMem(m.id)}
+              aria-label="删除日记"
+              class="opacity-70 hover:text-rose-300"
+            >
+              ×
+            </button>
+          </span>
+        {/if}
       {/each}
     </div>
   {/if}
@@ -495,8 +623,11 @@
               {#if familiarity.rolling_summary}
                 <button
                   type="button"
-                  onclick={() =>
-                    handleSaveNotes({ rolling_summary: '', reset_summary_cursor: true })}
+                  onclick={() => {
+                    if (confirm('确定清空前情压缩摘要并重置摘要游标吗？')) {
+                      void handleSaveNotes({ rolling_summary: '', reset_summary_cursor: true });
+                    }
+                  }}
                   class="text-[11px] text-slate-400 hover:text-rose-300"
                 >
                   重置

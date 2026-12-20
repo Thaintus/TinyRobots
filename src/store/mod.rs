@@ -143,11 +143,11 @@ impl Store {
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA foreign_keys=ON;
-            PRAGMA cache_size=-1024;
+            PRAGMA cache_size=-4096;
             PRAGMA temp_store=MEMORY;
             PRAGMA mmap_size=0;
-            PRAGMA wal_autocheckpoint=128;
-            PRAGMA journal_size_limit=1048576;
+            PRAGMA wal_autocheckpoint=512;
+            PRAGMA journal_size_limit=2097152;
             ",
         )?;
 
@@ -306,6 +306,7 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_key, id);
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session_role_time ON chat_messages(session_key, role, created_at);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_role_created ON chat_messages(role, created_at, session_key);
 
             CREATE TABLE IF NOT EXISTS session_labels (
                 session_key TEXT PRIMARY KEY,
@@ -454,6 +455,18 @@ impl Store {
                 "last_checkin_at",
                 "ALTER TABLE memory_cursor ADD COLUMN last_checkin_at TEXT NOT NULL DEFAULT ''",
             ),
+            (
+                "daily_quota_date",
+                "ALTER TABLE memory_cursor ADD COLUMN daily_quota_date TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "daily_user_turns",
+                "ALTER TABLE memory_cursor ADD COLUMN daily_user_turns INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "daily_image_count",
+                "ALTER TABLE memory_cursor ADD COLUMN daily_image_count INTEGER NOT NULL DEFAULT 0",
+            ),
         ];
         Self::apply_additive_migrations(conn, "memory_cursor", cur_migrations)?;
 
@@ -591,6 +604,10 @@ impl Store {
         let start_utc = tz
             .from_local_datetime(&midnight_naive)
             .earliest()
+            .or_else(|| {
+                date.and_hms_opt(1, 0, 0)
+                    .and_then(|dt| tz.from_local_datetime(&dt).earliest())
+            })
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|| local_now.with_timezone(&Utc));
         let weekday = local_now.weekday().num_days_from_monday(); // 0=Mon..6=Sun
@@ -715,5 +732,37 @@ impl Store {
             params![serialized],
         )?;
         Ok(payload)
+    }
+
+    /// Prune old finished push queue rows (>30d), suppressed seen_events (>90d), and usage logs
+    /// (>180d) so SQLite stays compact over long-running deployments.
+    pub fn prune_old_operational_rows(
+        &self,
+        now: Option<DateTime<Utc>>,
+    ) -> StoreResult<(usize, usize, usize)> {
+        let now_utc = now.unwrap_or_else(Utc::now);
+        let cut_push = iso_utc(now_utc - chrono::Duration::days(30));
+        let cut_seen = iso_utc(now_utc - chrono::Duration::days(90));
+        let cut_usage = iso_utc(now_utc - chrono::Duration::days(180));
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let pq = tx.execute(
+            "DELETE FROM push_queue WHERE status IN ('sent', 'dry_run', 'failed') AND created_at < ?",
+            params![cut_push],
+        )?;
+        let seen = tx.execute(
+            "
+            DELETE FROM seen_events
+            WHERE status = 'suppressed' AND first_seen_at < ?
+              AND NOT EXISTS (SELECT 1 FROM push_queue pq WHERE pq.fingerprint = seen_events.fingerprint)
+            ",
+            params![cut_seen],
+        )?;
+        let usage = tx.execute(
+            "DELETE FROM llm_usage_logs WHERE created_at < ?",
+            params![cut_usage],
+        )?;
+        tx.commit()?;
+        Ok((pq, seen, usage))
     }
 }

@@ -154,8 +154,8 @@
           class="flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-[#09101f] px-3 py-1.5 text-xs text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
         >
           <span class="font-medium">{preset.name}</span>
-          <span class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            {preset.protocol}
+          <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+            {protocolLabel(preset.protocol)}
           </span>
         </button>
       {/each}
@@ -261,8 +261,9 @@
                       >
                         <button
                           type="button"
+                          disabled={busyMap[`act-${p.id}`]}
                           onclick={() => handleActivate(p, m)}
-                          class="px-1 font-mono text-[11px] hover:text-emerald-300"
+                          class="px-1 font-mono text-[11px] hover:text-emerald-300 disabled:opacity-50"
                           title="点击切换为当前模型"
                         >
                           {m}

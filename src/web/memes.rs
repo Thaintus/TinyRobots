@@ -225,7 +225,11 @@ pub async fn search_remote_memecub(
         )
         .await
         .map_err(|e| {
-            let st = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            // Never forward upstream 401 as console 401 (which would forcibly log out the admin!)
+            let st = match e.status_code {
+                401 | 403 => StatusCode::BAD_GATEWAY,
+                code => StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            };
             ApiError::new(st, e.to_string())
         })?;
     let total = items.len();
@@ -254,7 +258,11 @@ pub async fn list_remote_bqb_categories(
         .list_bqb_categories(q.refresh)
         .await
         .map_err(|e| {
-            let st = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            // Never forward upstream 401 as console 401 (which would forcibly log out the admin!)
+            let st = match e.status_code {
+                401 | 403 => StatusCode::BAD_GATEWAY,
+                code => StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            };
             ApiError::new(st, e.to_string())
         })?;
     let count = cats.len();
@@ -278,7 +286,11 @@ pub async fn list_remote_bqb_items(
         .list_bqb_items(&q.category, &q.q, limit, offset, q.shuffle, q.refresh)
         .await
         .map_err(|e| {
-            let st = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            // Never forward upstream 401 as console 401 (which would forcibly log out the admin!)
+            let st = match e.status_code {
+                401 | 403 => StatusCode::BAD_GATEWAY,
+                code => StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            };
             ApiError::new(st, e.to_string())
         })?;
     let public_items: Vec<Value> = items.iter().map(|it| it.to_public_value()).collect();

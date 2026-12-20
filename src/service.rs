@@ -38,9 +38,13 @@ pub struct MonitorService {
     pub chat_service: Arc<ChatService>,
     pub chat: Arc<dyn ChatBackend>,
     poll_lock: AsyncMutex<()>,
+    weather_lock: AsyncMutex<()>,
     last_weather_tick: StdMutex<Option<Instant>>,
     last_checkin_tick: StdMutex<Option<Instant>>,
+    last_prune_tick: StdMutex<Option<Instant>>,
     weather_fail_until: StdMutex<HashMap<String, Instant>>,
+    weather_push_attempts: StdMutex<HashMap<String, (String, u8)>>,
+    checkin_fail_until: StdMutex<HashMap<String, Instant>>,
 }
 
 impl MonitorService {
@@ -95,9 +99,13 @@ impl MonitorService {
             chat_service,
             chat,
             poll_lock: AsyncMutex::new(()),
+            weather_lock: AsyncMutex::new(()),
             last_weather_tick: StdMutex::new(None),
             last_checkin_tick: StdMutex::new(None),
+            last_prune_tick: StdMutex::new(None),
             weather_fail_until: StdMutex::new(HashMap::new()),
+            weather_push_attempts: StdMutex::new(HashMap::new()),
+            checkin_fail_until: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -128,9 +136,13 @@ impl MonitorService {
             chat_service,
             chat,
             poll_lock: AsyncMutex::new(()),
+            weather_lock: AsyncMutex::new(()),
             last_weather_tick: StdMutex::new(None),
             last_checkin_tick: StdMutex::new(None),
+            last_prune_tick: StdMutex::new(None),
             weather_fail_until: StdMutex::new(HashMap::new()),
+            weather_push_attempts: StdMutex::new(HashMap::new()),
+            checkin_fail_until: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -565,6 +577,7 @@ impl MonitorService {
         dry_run: bool,
         force: bool,
     ) -> WeatherTickStats {
+        let _wguard = self.weather_lock.lock().await;
         let now_inst = Instant::now();
         {
             let mut last = self
@@ -600,6 +613,11 @@ impl MonitorService {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             fails.retain(|k, _| active_keys.contains(k.as_str()));
+            let mut att = self
+                .weather_push_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            att.retain(|k, (d, _)| active_keys.contains(k.as_str()) && d == &today_str);
         }
 
         let mut tick_reports: HashMap<(i64, i64), WeatherReport> = HashMap::new();
@@ -714,6 +732,13 @@ impl MonitorService {
                 .await
             {
                 Ok(_) => {
+                    {
+                        let mut att = self
+                            .weather_push_attempts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        att.remove(&sub.session_key);
+                    }
                     let _ = self.store.mark_weather_checked(
                         &sub.session_key,
                         &today_str,
@@ -740,14 +765,40 @@ impl MonitorService {
                         "推送失败: {}",
                         crate::models::truncate_chars(&err.to_string(), 60)
                     );
-                    let _ = self.store.mark_weather_checked(
-                        &sub.session_key,
-                        &today_str,
-                        None,
-                        &fail_summary,
-                    );
+                    let attempts = {
+                        let mut att = self
+                            .weather_push_attempts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let entry = att
+                            .entry(sub.session_key.clone())
+                            .or_insert_with(|| (today_str.clone(), 0));
+                        if entry.0 != today_str {
+                            *entry = (today_str.clone(), 0);
+                        }
+                        entry.1 = entry.1.saturating_add(1);
+                        entry.1
+                    };
+                    if attempts >= 3 {
+                        let _ = self.store.mark_weather_checked(
+                            &sub.session_key,
+                            &today_str,
+                            None,
+                            &fail_summary,
+                        );
+                    } else {
+                        let backoff = if attempts == 1 { 300 } else { 900 };
+                        let mut fails = self
+                            .weather_fail_until
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fails.insert(
+                            sub.session_key.clone(),
+                            Instant::now() + Duration::from_secs(backoff),
+                        );
+                    }
                     warn!(
-                        "Weather push failed for {} ({}): {err}",
+                        "Weather push failed for {} ({}, attempt {attempts}/3): {err}",
                         sub.session_key, sub.location_name
                     );
                 }
@@ -803,6 +854,19 @@ impl MonitorService {
             .unwrap_or_default();
         let mut sent = 0usize;
         for (skey, ep) in due {
+            if !force {
+                let in_backoff = {
+                    let mut fails = self
+                        .checkin_fail_until
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    fails.retain(|_, until| *until > now_inst);
+                    fails.get(&skey).map(|&u| u > now_inst).unwrap_or(false)
+                };
+                if in_backoff {
+                    continue;
+                }
+            }
             let Some((tt_raw, tid)) = skey.split_once(':') else {
                 continue;
             };
@@ -825,6 +889,13 @@ impl MonitorService {
                 .await
             {
                 Ok(_) => {
+                    {
+                        let mut fails = self
+                            .checkin_fail_until
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fails.remove(&skey);
+                    }
                     let _ = self.store.mark_checkin_sent(&skey, ep.id, Some(now_utc));
                     let _ = self.store.append_chat_message(
                         &skey,
@@ -841,11 +912,41 @@ impl MonitorService {
                     );
                 }
                 Err(err) => {
-                    warn!("Proactive check-in push failed for {skey}: {err}");
+                    {
+                        let mut fails = self
+                            .checkin_fail_until
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fails.insert(skey.clone(), Instant::now() + Duration::from_secs(6 * 3600));
+                    }
+                    warn!("Proactive check-in push failed for {skey} (backing off 6h): {err}");
                 }
             }
         }
         sent
+    }
+
+    fn maybe_prune_old_rows(&self) {
+        let now_inst = Instant::now();
+        {
+            let mut last = self
+                .last_prune_tick
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *last {
+                if now_inst.duration_since(prev) < Duration::from_secs(86_400) {
+                    return;
+                }
+            }
+            *last = Some(now_inst);
+        }
+        if let Ok((pq, seen, usage)) = self.store.prune_old_operational_rows(None) {
+            if pq > 0 || seen > 0 || usage > 0 {
+                info!(
+                    "Pruned stale operational rows: push_queue={pq}, seen_events={seen}, llm_usage_logs={usage}"
+                );
+            }
+        }
     }
 
     // -------------------- Background Poll Loop --------------------
@@ -865,6 +966,7 @@ impl MonitorService {
             let _ = self.poll_once(false, false, dry_run, None).await;
             let _ = self.check_weather_reminders(None, dry_run, false).await;
             let _ = self.check_proactive_checkins(None, dry_run, false).await;
+            self.maybe_prune_old_rows();
 
             tokio::select! {
                 _ = tokio::time::sleep(tick) => {}

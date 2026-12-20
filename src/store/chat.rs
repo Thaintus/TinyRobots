@@ -61,14 +61,25 @@ impl Store {
         tz_name: &str,
         now: Option<DateTime<Utc>>,
     ) -> StoreResult<i64> {
-        let (start_utc, _, _) = Self::local_day_bounds(tz_name, now);
+        let (start_utc, today_str, _) = Self::local_day_bounds(tz_name, now);
+        let skey = session_key.trim();
         let conn = self.lock_conn();
         let cnt: i64 = conn.query_row(
             "SELECT COUNT(*) FROM chat_messages WHERE session_key = ? AND role = 'user' AND created_at >= ?",
-            params![session_key.trim(), start_utc],
+            params![skey, start_utc],
             |r| r.get(0),
         )?;
-        Ok(cnt)
+        let persisted: i64 = conn
+            .query_row(
+                "SELECT daily_quota_date, daily_user_turns FROM memory_cursor WHERE session_key = ?",
+                params![skey],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .filter(|(d, _)| d == &today_str)
+            .map(|(_, n)| n)
+            .unwrap_or(0);
+        Ok(cnt.max(persisted))
     }
 
     pub fn count_session_today_images(
@@ -77,7 +88,8 @@ impl Store {
         tz_name: &str,
         now: Option<DateTime<Utc>>,
     ) -> StoreResult<i64> {
-        let (start_utc, _, _) = Self::local_day_bounds(tz_name, now);
+        let (start_utc, today_str, _) = Self::local_day_bounds(tz_name, now);
+        let skey = session_key.trim();
         let conn = self.lock_conn();
         let cnt: i64 = conn.query_row(
             "
@@ -85,10 +97,20 @@ impl Store {
             WHERE session_key = ? AND role = 'assistant' AND created_at >= ?
               AND (INSTR(content, '[生成图片') > 0 OR INSTR(content, '[改图') > 0)
             ",
-            params![session_key.trim(), start_utc],
+            params![skey, start_utc],
             |r| r.get(0),
         )?;
-        Ok(cnt)
+        let persisted: i64 = conn
+            .query_row(
+                "SELECT daily_quota_date, daily_image_count FROM memory_cursor WHERE session_key = ?",
+                params![skey],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .filter(|(d, _)| d == &today_str)
+            .map(|(_, n)| n)
+            .unwrap_or(0);
+        Ok(cnt.max(persisted))
     }
 
     pub fn append_chat_message(
@@ -864,15 +886,29 @@ impl Store {
         }
         let d_str = truncate_chars(local_date.trim(), 10);
         let conn = self.lock_conn();
-        let row: Option<(i64, String, i64)> = conn
+        let row: Option<(i64, String, i64, String, i64, i64)> = conn
             .query_row(
-                "SELECT active_days, last_active_date, total_user_turns FROM memory_cursor WHERE session_key = ?",
+                "
+                SELECT active_days, last_active_date, total_user_turns,
+                       daily_quota_date, daily_user_turns, daily_image_count
+                FROM memory_cursor
+                WHERE session_key = ?
+                ",
                 params![skey],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
 
-        if let Some((mut days, prev_d, prev_turns)) = row {
+        if let Some((mut days, prev_d, prev_turns, prev_qdate, prev_dturns, prev_dimgs)) = row {
             if !d_str.is_empty() && d_str != prev_d {
                 days += 1;
             }
@@ -886,10 +922,34 @@ impl Store {
                 days = days.max(d_cnt);
                 turns = turns.max(u_cnt);
             }
-            let next_d = if !d_str.is_empty() { d_str } else { prev_d };
+            let next_d = if !d_str.is_empty() {
+                d_str.clone()
+            } else {
+                prev_d
+            };
+            let (next_qdate, next_dturns, next_dimgs) = if d_str.is_empty() {
+                (prev_qdate, prev_dturns, prev_dimgs)
+            } else if prev_qdate == d_str {
+                (d_str, prev_dturns + 1, prev_dimgs)
+            } else {
+                (d_str, 1, 0)
+            };
             conn.execute(
-                "UPDATE memory_cursor SET active_days = ?, last_active_date = ?, total_user_turns = ? WHERE session_key = ?",
-                params![days, next_d, turns, skey],
+                "
+                UPDATE memory_cursor
+                SET active_days = ?, last_active_date = ?, total_user_turns = ?,
+                    daily_quota_date = ?, daily_user_turns = ?, daily_image_count = ?
+                WHERE session_key = ?
+                ",
+                params![
+                    days,
+                    next_d,
+                    turns,
+                    next_qdate,
+                    next_dturns,
+                    next_dimgs,
+                    skey
+                ],
             )?;
         } else {
             let (u_cnt, d_cnt): (i64, i64) = conn.query_row(
@@ -899,12 +959,52 @@ impl Store {
             )?;
             let init_days = d_cnt.max(if d_str.is_empty() { 0 } else { 1 });
             let init_turns = u_cnt.max(1);
+            let init_dturns = if d_str.is_empty() { 0 } else { 1 };
             conn.execute(
                 "
-                INSERT INTO memory_cursor (session_key, last_message_id, last_curated_at, active_days, last_active_date, total_user_turns)
-                VALUES (?, 0, '', ?, ?, ?)
+                INSERT INTO memory_cursor (
+                    session_key, last_message_id, last_curated_at,
+                    active_days, last_active_date, total_user_turns,
+                    daily_quota_date, daily_user_turns, daily_image_count
+                ) VALUES (?, 0, '', ?, ?, ?, ?, ?, 0)
                 ",
-                params![skey, init_days, d_str, init_turns],
+                params![skey, init_days, d_str, init_turns, d_str, init_dturns],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn record_session_image(&self, session_key: &str, local_date: &str) -> StoreResult<()> {
+        let skey = session_key.trim();
+        let d_str = truncate_chars(local_date.trim(), 10);
+        if skey.is_empty() || d_str.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn();
+        let row: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT daily_quota_date, daily_user_turns, daily_image_count FROM memory_cursor WHERE session_key = ?",
+                params![skey],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((prev_d, prev_turns, prev_imgs)) = row {
+            let (next_turns, next_imgs) = if prev_d == d_str {
+                (prev_turns, prev_imgs + 1)
+            } else {
+                (0, 1)
+            };
+            conn.execute(
+                "UPDATE memory_cursor SET daily_quota_date = ?, daily_user_turns = ?, daily_image_count = ? WHERE session_key = ?",
+                params![d_str, next_turns, next_imgs, skey],
+            )?;
+        } else {
+            conn.execute(
+                "
+                INSERT INTO memory_cursor (session_key, daily_quota_date, daily_user_turns, daily_image_count)
+                VALUES (?, ?, 0, 1)
+                ",
+                params![skey, d_str],
             )?;
         }
         Ok(())
@@ -1656,13 +1756,29 @@ impl Store {
             WHERE c.checkin_enabled = 1
               AND (c.last_checkin_at = '' OR c.last_checkin_at <= ?)
               AND COALESCE((SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_key = c.session_key), '') <= ?
+              AND EXISTS (
+                  SELECT 1 FROM user_memories u
+                  WHERE u.session_key = c.session_key
+                    AND u.kind = 'episode'
+                    AND u.archived = 0
+                    AND u.follow_up = 1
+                    AND u.event_date != ''
+                    AND u.event_date <= ?
+                    AND u.event_date >= ?
+              )
             ORDER BY c.last_checkin_at ASC
             LIMIT ?
             ",
         )?;
         let skeys: Vec<String> = stmt
             .query_map(
-                params![cd_cutoff, idle_cutoff, (limit.clamp(1, 10) * 2) as i64],
+                params![
+                    cd_cutoff,
+                    idle_cutoff,
+                    today_str,
+                    earliest_ep_date,
+                    (limit.clamp(1, 10) * 2) as i64
+                ],
                 |r| r.get(0),
             )?
             .collect::<Result<_, _>>()?;

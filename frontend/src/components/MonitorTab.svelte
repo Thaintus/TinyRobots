@@ -11,7 +11,7 @@
     triggerTestPush,
     updateWeatherSub,
   } from '../lib/api';
-  import { shortId } from '../lib/format';
+  import { safeExternalUrl, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type { MonitorOverview, SourceTestResult, WeatherSubItem } from '../lib/types';
 
@@ -26,9 +26,10 @@
   let checking = $state(false);
   let pushing = $state(false);
   let testingSourceName = $state<string | null>(null);
+  let sourceBusy = $state<Record<string, boolean>>({});
   let sourceTestModal = $state<SourceTestResult | null>(null);
 
-  // Weather edit state
+  // Weather edit & preview state
   let editingWeather = $state<WeatherSubItem | null>(null);
   let wLocation = $state('');
   let wMode = $state<'daily' | 'rain_snow'>('daily');
@@ -36,14 +37,22 @@
   let wEnabled = $state(true);
   let wSaving = $state(false);
   let wTestingKey = $state<string | null>(null);
+  let weatherPreviewModal = $state<{ title: string; message: string; isRainSnow: boolean } | null>(null);
+
+  const eventCountEntries = $derived(
+    Object.entries(overview.event_counts || {}).filter(([, v]) => v > 0)
+  );
 
   async function handleCheckNow() {
     checking = true;
     try {
       const res = await triggerMonitorCheck();
-      toast.success(
-        `检查完成：源 ${res.sources_checked}（304: ${res.sources_not_modified}，失败: ${res.sources_failed}），新事件 ${res.new_events}，发送 ${res.sent}`
-      );
+      const summary = `检查完成：源 ${res.sources_checked}（304: ${res.sources_not_modified}，失败: ${res.sources_failed}），新事件 ${res.new_events}，发送 ${res.sent}`;
+      if (res.sources_failed > 0) {
+        toast.info(summary);
+      } else {
+        toast.success(summary);
+      }
       await onrefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '检查失败');
@@ -57,7 +66,17 @@
     try {
       const res = await triggerTestPush();
       const okCnt = res.results.filter((r) => r.ok).length;
-      toast.success(`测试推送完成：${okCnt}/${res.results.length} 成功`);
+      const total = res.results.length;
+      if (total === 0) {
+        toast.info('当前没有可推送的 QQ 目标');
+      } else if (okCnt === total) {
+        toast.success(`测试推送完成：${okCnt}/${total} 成功`);
+      } else if (okCnt === 0) {
+        const firstErr = res.results.find((r) => r.error)?.error || '全部推送失败';
+        toast.error(`测试推送失败（0/${total}）：${firstErr}`);
+      } else {
+        toast.info(`测试推送部分成功：${okCnt}/${total}`);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '推送测试失败');
     } finally {
@@ -66,12 +85,18 @@
   }
 
   async function handleToggleSource(name: string, enabled: boolean) {
+    if (sourceBusy[name]) return;
+    sourceBusy = { ...sourceBusy, [name]: true };
     try {
       await toggleMonitorSource(name, enabled);
       toast.success(`${name} 已${enabled ? '启用' : '禁用'}`);
       await onrefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '切换失败');
+    } finally {
+      const next = { ...sourceBusy };
+      delete next[name];
+      sourceBusy = next;
     }
   }
 
@@ -98,9 +123,11 @@
     if (!editingWeather) return;
     wSaving = true;
     try {
+      const origLoc = (editingWeather.location_query || editingWeather.location_name).trim();
+      const trimmedLoc = wLocation.trim();
       await updateWeatherSub({
         session_key: editingWeather.session_key,
-        location_query: wLocation.trim() !== editingWeather.location_query ? wLocation.trim() : undefined,
+        location_query: trimmedLoc && trimmedLoc !== origLoc ? trimmedLoc : undefined,
         mode: wMode,
         notify_time: wTime.trim(),
         enabled: wEnabled,
@@ -116,10 +143,18 @@
   }
 
   async function handleTestWeather(w: WeatherSubItem, send: boolean) {
-    wTestingKey = w.session_key;
+    wTestingKey = `${w.session_key}:${send ? 'send' : 'preview'}`;
     try {
       const res = await testWeatherSub(w.session_key, send);
-      toast.success(send ? `已向 ${w.label || shortId(w.target_id)} 推送测试天气` : `预览：${res.message.slice(0, 80)}…`);
+      if (send) {
+        toast.success(`已向 ${w.label || shortId(w.target_id)} 推送测试天气`);
+      } else {
+        weatherPreviewModal = {
+          title: `天气预报预览 · ${w.location_name}`,
+          message: res.message,
+          isRainSnow: res.is_rain_or_snow,
+        };
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '天气测试失败');
     } finally {
@@ -155,6 +190,11 @@
             </span>
           {/if}
           <span class="text-xs text-slate-400">待重试队列：{overview.pending_pushes}</span>
+          {#each eventCountEntries as [st, cnt] (st)}
+            <span class="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
+              {st}: {cnt}
+            </span>
+          {/each}
         </div>
         <div class="flex flex-wrap gap-1.5 pt-1">
           {#if overview.targets.length === 0}
@@ -227,11 +267,19 @@
               <div class="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={wTestingKey === w.session_key}
+                  disabled={wTestingKey !== null}
+                  onclick={() => handleTestWeather(w, false)}
+                  class="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                >
+                  {wTestingKey === `${w.session_key}:preview` ? '加载中…' : '预览'}
+                </button>
+                <button
+                  type="button"
+                  disabled={wTestingKey !== null}
                   onclick={() => handleTestWeather(w, true)}
                   class="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
                 >
-                  {wTestingKey === w.session_key ? '发送中…' : '测试推送'}
+                  {wTestingKey === `${w.session_key}:send` ? '发送中…' : '测试推送'}
                 </button>
                 <button
                   type="button"
@@ -288,6 +336,7 @@
               </div>
               <Switch
                 checked={s.enabled}
+                disabled={Boolean(sourceBusy[s.name])}
                 label={`切换数据源 ${s.name}`}
                 onchange={(v) => handleToggleSource(s.name, v)}
               />
@@ -299,7 +348,10 @@
                 抓取 {s.last_raw_count} 条 · 累计命中 {s.total_seen} · {s.last_duration_ms}ms
               </div>
               {#if s.last_error}
-                <div class="truncate text-rose-400" title={s.last_error}>
+                <div class="mt-1 rounded-md border border-rose-500/25 bg-rose-950/30 px-2 py-1 text-rose-300 break-words">
+                  {#if s.last_error.includes('Schema')}
+                    <span class="mr-1 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-semibold text-amber-300">Schema 异常</span>
+                  {/if}
                   异常({s.consecutive_errors}): {s.last_error}
                 </div>
               {/if}
@@ -332,6 +384,7 @@
     {:else}
       <div class="space-y-2">
         {#each overview.latest_events as ev (ev.fingerprint)}
+          {@const extUrl = safeExternalUrl(ev.url)}
           <div class="rounded-xl border border-slate-800 bg-[#09101f] p-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -344,8 +397,23 @@
                 {#if ev.scope}
                   <span class="text-slate-400">范围：{ev.scope}</span>
                 {/if}
+                {#if ev.author}
+                  <span class="font-mono text-[11px] text-slate-400">{ev.author}</span>
+                {/if}
               </div>
-              <span class="text-[11px] text-slate-500">{ev.published_at} · {ev.source_label}</span>
+              <div class="flex items-center gap-2 text-[11px] text-slate-500">
+                <span>{ev.published_at} · {ev.source_label}</span>
+                {#if extUrl}
+                  <a
+                    href={extUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-sky-400 hover:text-sky-300 hover:underline"
+                  >
+                    原帖 ↗
+                  </a>
+                {/if}
+              </div>
             </div>
             <p class="mt-1.5 font-medium text-slate-100">{ev.title}</p>
             {#if ev.summary}
@@ -398,6 +466,31 @@
       {:else if sourceTestModal.ok}
         <p class="text-slate-400">当前无命中重置关键词的条目（源本身连接正常）。</p>
       {/if}
+    </div>
+  {/if}
+</Modal>
+
+<!-- Weather Preview Modal -->
+<Modal
+  open={weatherPreviewModal !== null}
+  title={weatherPreviewModal ? weatherPreviewModal.title : ''}
+  maxWidth="max-w-lg"
+  onclose={() => (weatherPreviewModal = null)}
+>
+  {#if weatherPreviewModal}
+    <div class="space-y-3 text-xs">
+      <div class="flex items-center gap-2">
+        <span
+          class="rounded-full px-2.5 py-0.5 font-medium {weatherPreviewModal.isRainSnow
+            ? 'bg-sky-500/15 text-sky-300'
+            : 'bg-emerald-500/15 text-emerald-300'}"
+        >
+          {weatherPreviewModal.isRainSnow ? '有雨雪（会触发仅雨雪模式）' : '无雨雪'}
+        </span>
+      </div>
+      <div class="whitespace-pre-wrap rounded-xl border border-slate-800 bg-[#09101f] p-3.5 text-sm leading-relaxed text-slate-100">
+        {weatherPreviewModal.message}
+      </div>
     </div>
   {/if}
 </Modal>

@@ -50,6 +50,15 @@
   let testing = $state(false);
   let saving = $state(false);
   let testOutput = $state('');
+  let modalSession = 0;
+
+  const baseUrlPlaceholder = $derived(
+    protocol === 'anthropic'
+      ? 'https://api.anthropic.com'
+      : protocol === 'gemini'
+        ? 'https://generativelanguage.googleapis.com'
+        : 'https://api.openai.com/v1'
+  );
 
   const modalTitle = $derived(
     editing ? `编辑供应商 · ${editing.name}` : preset ? `添加 ${preset.name}` : '添加自定义供应商'
@@ -73,9 +82,16 @@
   });
 
   $effect(() => {
-    if (!open) return;
+    modalSession += 1;
+    if (!open) {
+      fetchingModels = false;
+      testing = false;
+      return;
+    }
     testOutput = '';
     fetchedModels = [];
+    fetchingModels = false;
+    testing = false;
     showKey = false;
     clearApiKey = false;
     if (editing) {
@@ -164,36 +180,42 @@
   async function handleFetchModels() {
     const payload = buildProbePayload();
     if (!payload) return;
+    const seq = modalSession;
     fetchingModels = true;
     try {
       const res = await probeProviderModels(payload);
+      if (seq !== modalSession) return;
       fetchedModels = res.models;
       if (res.models.length > 0 && !model.trim()) {
         model = res.models[0];
       }
       toast.success(`拉取到 ${res.count} 个模型`);
     } catch (err) {
+      if (seq !== modalSession) return;
       toast.error(err instanceof Error ? err.message : '拉取模型失败');
     } finally {
-      fetchingModels = false;
+      if (seq === modalSession) fetchingModels = false;
     }
   }
 
   async function handleTest() {
     const payload = buildProbePayload();
     if (!payload) return;
+    const seq = modalSession;
     testing = true;
     testOutput = '';
     try {
       const res = await testProvider(payload);
+      if (seq !== modalSession) return;
       testOutput = `成功（${res.latency_ms}ms · ${res.model} · 思考:${res.thinking_effort}）：${res.reply}`;
       toast.success(`连接测试成功 (${res.latency_ms}ms)`);
     } catch (err) {
+      if (seq !== modalSession) return;
       const msg = err instanceof Error ? err.message : '连接测试失败';
       testOutput = `测试失败：${msg}`;
       toast.error(msg);
     } finally {
-      testing = false;
+      if (seq === modalSession) testing = false;
     }
   }
 
@@ -222,7 +244,7 @@
       models: parsedModelsList,
       extra_headers: headers,
       use_proxy: useProxy,
-      set_active: setActive,
+      set_active: setActive ? true : null,
       thinking_enabled: thinkingEnabled,
       thinking_effort: thinkingEffort,
       model_thinking: cleanMt,
@@ -295,7 +317,7 @@
         id="prov-url"
         type="text"
         bind:value={baseUrl}
-        placeholder="https://api.openai.com/v1"
+        placeholder={baseUrlPlaceholder}
         class="w-full rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
       />
     </div>

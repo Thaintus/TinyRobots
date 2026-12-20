@@ -73,7 +73,7 @@ impl TokenManager {
         if status >= 400 {
             return Err(QQAuthError(format!(
                 "获取 QQ Token HTTP {status}: {}",
-                &raw_text[..raw_text.len().min(200)]
+                crate::models::truncate_chars(&raw_text, 200)
             )));
         }
 

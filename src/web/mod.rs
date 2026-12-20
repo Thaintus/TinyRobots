@@ -98,9 +98,28 @@ pub fn is_authenticated(state: &WebState, headers: &HeaderMap) -> bool {
     if let Some(auth_val) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if auth_val.len() >= 7 && auth_val[..7].eq_ignore_ascii_case("bearer ") {
             let bearer = auth_val[7..].trim();
-            if check_password(expected, bearer) {
+            if verify_session_token(Some(bearer), expected, &state.install_secret, None) {
                 return true;
             }
+            let ip = extract_client_ip(headers, None);
+            let blocked = {
+                let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
+                lim.retry_after_seconds(&ip) > 0
+            };
+            if blocked {
+                return false;
+            }
+            if check_password(expected, bearer) {
+                let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
+                lim.reset(&ip);
+                return true;
+            }
+            {
+                let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
+                lim.record_failure(&ip);
+            }
+            warn!("Failed web Bearer auth attempt from {ip}");
+            return false;
         }
     }
     let cookie_val = extract_cookie(headers, SESSION_COOKIE_NAME);
@@ -113,6 +132,25 @@ pub fn require_auth(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
             StatusCode::SERVICE_UNAVAILABLE,
             "管理控制台未设置 ADMIN_PASSWORD，已在服务端安全锁定。请在 .env 配置 ADMIN_PASSWORD 后重启。",
         ));
+    }
+    if let Some(auth_val) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if auth_val.len() >= 7 && auth_val[..7].eq_ignore_ascii_case("bearer ") {
+            let bearer = auth_val[7..].trim();
+            let expected = state.service.config.web.admin_password.as_str();
+            if !verify_session_token(Some(bearer), expected, &state.install_secret, None) {
+                let ip = extract_client_ip(headers, None);
+                let wait = {
+                    let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
+                    lim.retry_after_seconds(&ip)
+                };
+                if wait > 0 {
+                    return Err(ApiError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("认证失败次数过多，请 {wait} 秒后再试"),
+                    ));
+                }
+            }
+        }
     }
     if !is_authenticated(state, headers) {
         return Err(ApiError::new(
@@ -505,9 +543,56 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
     }
 
     router
+        .layer(middleware::from_fn(csrf_origin_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
+}
+
+async fn csrf_origin_middleware(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().clone();
+    let is_mutating = matches!(
+        method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    if is_mutating && req.uri().path().starts_with("/api/") {
+        let headers = req.headers();
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs.trim().eq_ignore_ascii_case("cross-site") {
+                return ApiError::new(StatusCode::FORBIDDEN, "禁止跨站请求（CSRF 校验未通过）")
+                    .into_response();
+            }
+        }
+        if let Some(origin_raw) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+            let origin = origin_raw.trim();
+            if !origin.is_empty() && origin != "null" {
+                if let Some(host_raw) = headers.get("host").and_then(|v| v.to_str().ok()) {
+                    let host_expected = host_raw.trim().to_ascii_lowercase();
+                    let origin_host = url::Url::parse(origin)
+                        .ok()
+                        .and_then(|u| {
+                            let h = u.host_str()?.to_ascii_lowercase();
+                            Some(match u.port() {
+                                Some(p) => format!("{h}:{p}"),
+                                None => h,
+                            })
+                        })
+                        .unwrap_or_default();
+                    if !origin_host.is_empty() && origin_host != host_expected {
+                        return ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "请求来源与当前站点不匹配（CSRF 校验未通过）",
+                        )
+                        .into_response();
+                    }
+                }
+            }
+        }
+    }
+    next.run(req).await
 }
 
 pub async fn serve_web(

@@ -1359,7 +1359,7 @@ impl ChatService {
             return Ok(make_empty(true, "too_few_messages"));
         }
 
-        let is_group = skey.starts_with("group:");
+        let is_group = skey.starts_with("group:") || skey.starts_with("channel:");
         let addr_rule = if is_group {
             "这是群聊：称大家为「群里」，严禁写入单个成员的私人隐私。"
         } else {

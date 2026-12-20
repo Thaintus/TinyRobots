@@ -102,6 +102,18 @@ pub fn extract_web_search_query(user_text: &str) -> Option<String> {
         return None;
     }
 
+    // Skip past-tense / conversation-memory references (e.g. "昨天搜的那个", "帮我搜一下之前聊过的")
+    static PAST_MEMORY_RE: OnceLock<Regex> = OnceLock::new();
+    let past_mem_re = PAST_MEMORY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:(?:昨天|前天|上次|之前|以前|刚才).{0,6}(?:搜|查)|(?:搜|查)(?:一下|一搜|下)?.{0,6}(?:之前|上次|以前|聊过|说过|提过|记忆|记录))",
+        )
+        .expect("valid regex")
+    });
+    if past_mem_re.is_match(clean) {
+        return None;
+    }
+
     let explicit_re = EXPLICIT_RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:帮我(?:联网)?搜(?:一下|一搜|下)?|联网(?:搜|查)(?:一下|下)?|上网(?:搜|查)(?:一下|下)?|搜一下|搜一搜|查一下最新|查查最新|百度一下|谷歌一下|google一下)",
@@ -179,19 +191,29 @@ async fn validate_url_ssrf(url_str: &str, skip_ssrf: bool) -> Result<Url, String
 /// Extract clean title & readable plain text from raw HTML without external DOM crates.
 pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
     static TITLE_RE: OnceLock<Regex> = OnceLock::new();
-    static NOISE_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    static SELF_CLOSING_NOISE_RE: OnceLock<Regex> = OnceLock::new();
+    static NOISE_TAG_RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    static UNCLOSED_TAIL_RE: OnceLock<Regex> = OnceLock::new();
     static BLOCK_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static ANY_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
     let title_re =
         TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("regex"));
-    let noise_re = NOISE_BLOCK_RE.get_or_init(|| {
-        Regex::new(
-            r"(?is)<(?:script|style|noscript|svg|iframe|nav|footer|aside)[^>]*>.*?</(?:script|style|noscript|svg|iframe|nav|footer|aside)>",
-        )
-        .expect("regex")
+    let self_closing_re = SELF_CLOSING_NOISE_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?:script|style|noscript|svg|iframe|nav|footer|aside)\b[^>]*/>")
+            .expect("regex")
     });
+    let noise_res = NOISE_TAG_RES.get_or_init(|| {
+        [
+            "script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside",
+        ]
+        .iter()
+        .map(|tag| Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")).expect("regex"))
+        .collect()
+    });
+    let unclosed_tail_re = UNCLOSED_TAIL_RE
+        .get_or_init(|| Regex::new(r"(?is)<(?:script|style)\b[^>]*>.*$").expect("regex"));
     let block_re = BLOCK_TAG_RE.get_or_init(|| {
         Regex::new(r"(?i)</?(?:p|div|br|li|tr|h[1-6]|section|article|blockquote|pre)[^>]*>")
             .expect("regex")
@@ -208,7 +230,11 @@ pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
     let title_decoded = html_escape::decode_html_entities(&title_no_tags);
     let title = truncate_chars(&collapse_whitespace(&title_decoded), 120);
 
-    let stripped = noise_re.replace_all(html, " ");
+    let mut stripped = self_closing_re.replace_all(html, " ").into_owned();
+    for re in noise_res {
+        stripped = re.replace_all(&stripped, " ").into_owned();
+    }
+    let stripped = unclosed_tail_re.replace(&stripped, " ");
     let with_breaks = block_re.replace_all(&stripped, "\n");
     let no_tags = tag_re.replace_all(&with_breaks, " ");
     let decoded = html_escape::decode_html_entities(&no_tags);
@@ -296,6 +322,12 @@ pub async fn fetch_url_summary(
         };
         if title.is_empty() && excerpt.is_empty() {
             return Err("网页正文为空".to_string());
+        }
+        let sample_chars = title.chars().count() + excerpt.chars().count();
+        let bad_chars = title.chars().filter(|&c| c == '\u{FFFD}').count()
+            + excerpt.chars().filter(|&c| c == '\u{FFFD}').count();
+        if bad_chars >= 8 && sample_chars > 0 && bad_chars * 100 / sample_chars >= 15 {
+            return Err("该网页为非 UTF-8 编码，暂无法直读正文".to_string());
         }
         return Ok(WebPageSummary {
             url: cur_url.to_string(),
@@ -400,9 +432,10 @@ pub fn parse_ddg_lite_hits(html: &str, limit: usize) -> Vec<SearchHit> {
     });
     let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("regex"));
 
-    let links: Vec<(String, String)> = anchor_re
+    let links: Vec<(usize, usize, String, String)> = anchor_re
         .captures_iter(html)
         .filter_map(|c| {
+            let full = c.get(0)?;
             let attrs = c.get(1).map(|m| m.as_str()).unwrap_or("");
             if !attrs.to_ascii_lowercase().contains("result-link") {
                 return None;
@@ -419,30 +452,38 @@ pub fn parse_ddg_lite_hits(html: &str, limit: usize) -> Vec<SearchHit> {
                 )),
                 120,
             );
-            Some((u, t))
-        })
-        .collect();
-    let snips: Vec<String> = snip_re
-        .captures_iter(html)
-        .map(|c| {
-            let raw_s = c.get(1).map(|m| m.as_str()).unwrap_or("");
-            truncate_chars(
-                &collapse_whitespace(&html_escape::decode_html_entities(
-                    &tag_re.replace_all(raw_s, ""),
-                )),
-                260,
-            )
+            Some((full.start(), full.end(), u, t))
         })
         .collect();
 
     let mut hits = Vec::new();
-    for (idx, (u, t)) in links.into_iter().enumerate() {
-        let s = snips.get(idx).cloned().unwrap_or_default();
-        if !t.is_empty() && !s.is_empty() {
+    for (idx, (_start, end, u, t)) in links.iter().enumerate() {
+        if t.is_empty() {
+            continue;
+        }
+        let next_start = links
+            .get(idx + 1)
+            .map(|(s, _, _, _)| *s)
+            .unwrap_or(html.len());
+        if *end >= next_start {
+            continue;
+        }
+        let slice = &html[*end..next_start];
+        let Some(cap) = snip_re.captures(slice) else {
+            continue;
+        };
+        let raw_s = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let s = truncate_chars(
+            &collapse_whitespace(&html_escape::decode_html_entities(
+                &tag_re.replace_all(raw_s, ""),
+            )),
+            260,
+        );
+        if !s.is_empty() {
             hits.push(SearchHit {
-                title: t,
+                title: t.clone(),
                 snippet: s,
-                url: u,
+                url: u.clone(),
                 source: "ddg".to_string(),
             });
             if hits.len() >= limit {
@@ -475,7 +516,7 @@ async fn try_github_release_lookup(client: &Client, query: &str) -> Option<Searc
     let matched = REPOS.iter().find(|(keys, _, _)| {
         keys.iter().any(|k| {
             if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
-                low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                low.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '_')
                     .any(|w| w == *k)
             } else {
                 low.contains(k)
@@ -644,7 +685,7 @@ pub async fn web_search(client: &Client, query: &str, limit: usize) -> Vec<Searc
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
+            Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
                 if let Ok(xml) = text_capped(resp, MAX_SEARCH_BYTES).await {
                     let parsed = parse_bing_rss_items(&xml, lim.saturating_sub(results.len()));
                     results.extend(parsed);
@@ -666,7 +707,7 @@ pub async fn web_search(client: &Client, query: &str, limit: usize) -> Vec<Searc
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
+            Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
                 if let Ok(html) = text_capped(resp, MAX_SEARCH_BYTES).await {
                     results.extend(parse_ddg_lite_hits(&html, lim));
                 }

@@ -553,7 +553,8 @@ async fn test_qq_ed25519_webhook_client_and_commands() {
 
     // Valid signature -> 200 {"op":12,"d":0}
     let body_bytes = br#"{"op":0,"t":"FRIEND_ADD","d":{"openid":"u1"}}"#;
-    let ts = "1730000001";
+    let ts_str = Utc::now().timestamp().to_string();
+    let ts = ts_str.as_str();
     let mut to_sign = ts.as_bytes().to_vec();
     to_sign.extend_from_slice(body_bytes);
     let sig_hex = hex::encode(

@@ -11,6 +11,39 @@ use crate::models::truncate_chars;
 
 pub const ANTHROPIC_IMAGE_MIMES: &[&str] = &["image/jpeg", "image/png", "image/gif", "image/webp"];
 
+/// Merge consecutive same-role turns (e.g. proactive weather/check-in pushes followed by normal
+/// assistant replies) and ensure conversation history does not start with an orphan `assistant`
+/// turn, preventing HTTP 400 from strict APIs (Anthropic, Gemini, DeepSeek-Reasoner).
+pub fn normalize_turn_messages(messages: &[ChatTurnMessage]) -> Vec<ChatTurnMessage> {
+    let mut merged: Vec<ChatTurnMessage> = Vec::with_capacity(messages.len() + 1);
+    for m in messages {
+        let role = match m.role.as_str() {
+            "user" | "assistant" | "system" | "developer" => m.role.as_str(),
+            _ => "user",
+        };
+        if let Some(last) = merged.last_mut() {
+            if last.role == role {
+                if !m.content.is_empty() {
+                    if !last.content.is_empty() {
+                        last.content.push_str("\n\n");
+                    }
+                    last.content.push_str(&m.content);
+                }
+                continue;
+            }
+        }
+        merged.push(ChatTurnMessage::new(role, m.content.clone()));
+    }
+    if merged
+        .first()
+        .map(|m| m.role == "assistant")
+        .unwrap_or(false)
+    {
+        merged.insert(0, ChatTurnMessage::new("user", "（此前主动消息）"));
+    }
+    merged
+}
+
 pub fn openai_endpoint(base_url: &str, suffix: &str) -> Result<String, LLMError> {
     let root = validate_base_url(base_url)?;
     if root.ends_with(suffix) {
@@ -153,7 +186,8 @@ pub fn build_openai_body(
     reasoning_effort: Option<&str>,
 ) -> Value {
     let sys_text = system_prompt.trim();
-    let mut copied: Vec<Map<String, Value>> = messages
+    let normalized = normalize_turn_messages(messages);
+    let mut copied: Vec<Map<String, Value>> = normalized
         .iter()
         .map(|m| {
             let mut obj = Map::new();
@@ -323,7 +357,8 @@ pub fn build_openai_responses_body(
     images: &[ImageInput],
     reasoning_effort: Option<&str>,
 ) -> Value {
-    let mut copied: Vec<(String, String)> = messages
+    let normalized = normalize_turn_messages(messages);
+    let mut copied: Vec<(String, String)> = normalized
         .iter()
         .map(|m| {
             let role = if matches!(

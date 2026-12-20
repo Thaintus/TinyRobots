@@ -415,7 +415,13 @@ pub fn gemini_thinking_config(model_clean: &str, desired_effort: &str) -> Option
         return Some(json!({ "thinkingLevel": level }));
     }
     let budget = match desired_effort {
-        "off" => 0,
+        "off" => {
+            if low.contains("gemini-2.5-pro") {
+                128
+            } else {
+                0
+            }
+        }
         "minimal" => 512,
         "low" => 1024,
         "medium" => 2048,

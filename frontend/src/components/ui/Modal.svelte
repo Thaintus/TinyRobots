@@ -16,6 +16,17 @@
     children: Snippet;
     footer?: Snippet;
   } = $props();
+
+  $effect(() => {
+    if (!open) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !ev.defaultPrevented) {
+        onclose();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  });
 </script>
 
 {#if open}

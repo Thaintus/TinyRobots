@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -210,6 +210,28 @@ pub struct SessionNotesWriteRequest {
     pub reset_summary_cursor: bool,
     #[serde(default)]
     pub affinity: Option<i32>,
+    #[serde(default)]
+    pub checkin_enabled: Option<bool>,
+}
+
+fn sanitize_event_date_input(raw: &str) -> Result<String, ApiError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let b = s.as_bytes();
+    let valid = b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+    if !valid {
+        return Err(ApiError::bad_request(
+            "事件日期格式应为 YYYY-MM-DD（例如 2026-12-21）",
+        ));
+    }
+    Ok(s.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,11 +577,26 @@ pub async fn get_chat_memories(
         .get_session_familiarity(&skey, tz, Some(win_msgs))
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let (last_cur_local, _, _) = format_iso_local_parts(&fam.last_curated_at, tz);
+    let (checkin_enabled, last_checkin_at, _) = state
+        .service
+        .store
+        .get_checkin_status(&skey)
+        .unwrap_or((false, String::new(), 0));
+    let (last_checkin_local, _, _) = format_iso_local_parts(&last_checkin_at, tz);
     let mut fam_val = serde_json::to_value(&fam).unwrap_or_else(|_| json!({}));
     if let Some(obj) = fam_val.as_object_mut() {
         obj.insert(
             "last_curated_local".to_string(),
             Value::String(last_cur_local),
+        );
+        obj.insert("checkin_enabled".to_string(), Value::Bool(checkin_enabled));
+        obj.insert(
+            "last_checkin_at".to_string(),
+            Value::String(last_checkin_at),
+        );
+        obj.insert(
+            "last_checkin_local".to_string(),
+            Value::String(last_checkin_local),
         );
     }
     Ok(Json(json!({
@@ -642,7 +679,20 @@ pub async fn put_chat_memory_notes(
             body.affinity,
         )
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(json!({ "ok": true, "notes": notes })))
+    if let Some(en) = body.checkin_enabled {
+        let _ = state.service.store.set_checkin_enabled(&skey, en);
+    }
+    let (checkin_enabled, last_checkin_at, _) = state
+        .service
+        .store
+        .get_checkin_status(&skey)
+        .unwrap_or((false, String::new(), 0));
+    Ok(Json(json!({
+        "ok": true,
+        "notes": notes,
+        "checkin_enabled": checkin_enabled,
+        "last_checkin_at": last_checkin_at,
+    })))
 }
 
 pub async fn create_chat_memory(
@@ -664,7 +714,7 @@ pub async fn create_chat_memory(
             .format("%Y-%m-%d")
             .to_string()
     } else {
-        body.event_date.trim().to_string()
+        sanitize_event_date_input(&body.event_date)?
     };
     let saved = state
         .service
@@ -685,6 +735,10 @@ pub async fn patch_chat_memory(
     Json(body): Json<UserMemoryPatchRequest>,
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
+    let clean_ev_date = match body.event_date.as_deref() {
+        Some(raw) => Some(sanitize_event_date_input(raw)?),
+        None => None,
+    };
     let updated = state
         .service
         .store
@@ -693,7 +747,7 @@ pub async fn patch_chat_memory(
             None,
             body.fact.as_deref(),
             body.kind.as_deref(),
-            body.event_date.as_deref(),
+            clean_ev_date.as_deref(),
             body.follow_up,
             body.archived,
         )
@@ -801,6 +855,16 @@ pub async fn send_playground_message(
                 ApiError::bad_request("聊天总开关已关闭，请先在“聊天设置”中开启。")
             } else if code == "NO_PROVIDER" {
                 ApiError::bad_request("尚未启用任何模型供应商，请先添加并启用。")
+            } else if code == "DAILY_USER_LIMIT" {
+                ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "当前会话今日对话次数已达上限，可在“聊天设置”调高或明日再试。",
+                )
+            } else if code == "DAILY_TOKEN_LIMIT" {
+                ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "全站今日 Token 预算已达上限，可在“聊天设置”调整配额。",
+                )
             } else {
                 ApiError::bad_gateway(code)
             }
@@ -811,6 +875,18 @@ pub async fn send_playground_message(
     } else {
         reply.bubbles
     };
+    let image_data_url: Option<String> = reply.meme_bytes.as_ref().map(|bytes| {
+        use base64::Engine;
+        let mime = if reply.meme_mime.trim().is_empty() {
+            "image/png"
+        } else {
+            reply.meme_mime.as_str()
+        };
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    });
     Ok(Json(json!({
         "reply": reply.text,
         "bubbles": bubbles,
@@ -820,6 +896,7 @@ pub async fn send_playground_message(
         "prompt_tokens": reply.prompt_tokens,
         "completion_tokens": reply.completion_tokens,
         "meme_id": reply.meme_id,
+        "image_data_url": image_data_url,
     })))
 }
 

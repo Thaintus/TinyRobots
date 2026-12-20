@@ -100,7 +100,7 @@ pub fn looks_like_image_attachment(content_type: &str, filename: &str, url: &str
         || u_low.contains("multimedia.nt.qq.com.cn/")
 }
 
-pub fn detect_image_mime(raw: &[u8], declared_mime: &str, filename: &str) -> Option<&'static str> {
+pub fn detect_image_mime_magic(raw: &[u8]) -> Option<&'static str> {
     if raw.len() >= 8 && raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
     }
@@ -115,6 +115,13 @@ pub fn detect_image_mime(raw: &[u8], declared_mime: &str, filename: &str) -> Opt
     }
     if raw.len() >= 2 && raw.starts_with(b"BM") {
         return Some("image/bmp");
+    }
+    None
+}
+
+pub fn detect_image_mime(raw: &[u8], declared_mime: &str, filename: &str) -> Option<&'static str> {
+    if let Some(magic) = detect_image_mime_magic(raw) {
+        return Some(magic);
     }
 
     let norm_ct = declared_mime
@@ -472,20 +479,8 @@ pub async fn download_image_as_input(
         return Err(MediaError::Invalid("图片内容为空".to_string()));
     }
 
-    let mime = detect_image_mime(
-        &buf,
-        if !resp_mime.is_empty() {
-            &resp_mime
-        } else {
-            declared_mime
-        },
-        if !filename.is_empty() {
-            filename
-        } else {
-            cur_url.as_str()
-        },
-    )
-    .ok_or_else(|| MediaError::Invalid("未能识别图片格式".to_string()))?;
+    let mime = detect_image_mime_magic(&buf)
+        .ok_or_else(|| MediaError::Invalid("未能识别图片格式（文件头校验未通过）".to_string()))?;
 
     let final_name = if !filename.trim().is_empty() {
         filename.trim().to_string()
@@ -522,8 +517,15 @@ pub fn parse_data_url_image(
             "仅支持 base64 编码的图片数据".to_string(),
         ));
     }
-    let declared = header[5..].split(';').next().unwrap_or("").trim();
+    let _declared = header[5..].split(';').next().unwrap_or("").trim();
     let clean_b64: String = b64_part.split_whitespace().collect();
+    let max_b64_len = (max_bytes / 3 + 2) * 4;
+    if clean_b64.len() > max_b64_len {
+        return Err(MediaError::Invalid(format!(
+            "单张图片不能超过 {}MB",
+            max_bytes / (1024 * 1024)
+        )));
+    }
     let raw = BASE64
         .decode(clean_b64.as_bytes())
         .map_err(|_| MediaError::Invalid("图片 base64 解码失败".to_string()))?;
@@ -536,7 +538,7 @@ pub fn parse_data_url_image(
             max_bytes / (1024 * 1024)
         )));
     }
-    let mime = detect_image_mime(&raw, declared, filename).ok_or_else(|| {
+    let mime = detect_image_mime_magic(&raw).ok_or_else(|| {
         MediaError::Invalid("不支持的图片格式（支持 PNG / JPG / GIF / WEBP）".to_string())
     })?;
     Ok(ImageInput {

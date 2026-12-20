@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import CustomSelect from './ui/CustomSelect.svelte';
   import Switch from './ui/Switch.svelte';
   import {
     autoTagMeme,
@@ -53,6 +54,7 @@
 
   // MemeCub state
   let mcQuery = $state('无语');
+  let mcKind = $state('');
   let mcItems = $state<RemoteMemeItem[]>([]);
   let mcLoading = $state(false);
   let mcCooldown = $state(0);
@@ -62,7 +64,10 @@
   let bqbSelectedCat = $state('');
   let bqbFilter = $state('');
   let bqbItems = $state<RemoteMemeItem[]>([]);
+  let bqbOffset = $state(0);
+  let bqbTotal = $state(0);
   let bqbLoading = $state(false);
+  let bqbReqSeq = 0;
 
   // Batch import selection
   let selectedUrls = $state<Record<string, RemoteMemeItem>>({});
@@ -71,7 +76,17 @@
   // Editing local tags
   let editingId = $state<number | null>(null);
   let editingTags = $state('');
-  let busyId = $state<number | null>(null);
+  let busyMap = $state<Record<number, boolean>>({});
+
+  function setCardBusy(id: number, busy: boolean) {
+    if (busy) {
+      busyMap = { ...busyMap, [id]: true };
+    } else {
+      const next = { ...busyMap };
+      delete next[id];
+      busyMap = next;
+    }
+  }
 
   $effect(() => {
     onlineSearch = settings.meme_online_search;
@@ -109,13 +124,24 @@
   }
 
   async function handleFiles(fileList: FileList | File[]) {
-    const arr = Array.from(fileList)
+    if (uploading) return;
+    const allImgs = Array.from(fileList)
       .filter((f) => f.type.startsWith('image/'))
       .slice(0, 10);
-    if (arr.length === 0) {
+    if (allImgs.length === 0) {
       toast.error('请选择图片文件（PNG / JPG / GIF / WEBP）');
       return;
     }
+    const maxBytes = 4 * 1024 * 1024;
+    const arr = allImgs.filter((f) => {
+      if (f.size > maxBytes) {
+        toast.info(`跳过 ${f.name}（超过 4MB 上限）`);
+        return false;
+      }
+      return true;
+    });
+    if (arr.length === 0) return;
+
     uploading = true;
     try {
       const items = [];
@@ -130,7 +156,13 @@
       }
       const res = await uploadMemes(items);
       for (const w of res.warnings) toast.info(w);
-      toast.success(`成功入库 ${res.memes.length} 张表情包`);
+      const createdCnt = res.memes.filter((m) => m.created !== false).length;
+      const dupCnt = res.memes.length - createdCnt;
+      toast.success(
+        dupCnt > 0
+          ? `上传完成：新增 ${createdCnt} 张，重复去重 ${dupCnt} 张`
+          : `成功入库 ${createdCnt} 张表情包`
+      );
       uploadTags = '';
       await loadLocal();
     } catch (err) {
@@ -150,7 +182,7 @@
   }
 
   async function handleSaveTags(m: MemePublic) {
-    busyId = m.id;
+    setCardBusy(m.id, true);
     try {
       await patchMeme(m.id, { tags: editingTags });
       editingId = null;
@@ -159,24 +191,24 @@
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新标签失败');
     } finally {
-      busyId = null;
+      setCardBusy(m.id, false);
     }
   }
 
   async function handleToggleEnabled(m: MemePublic, enabled: boolean) {
-    busyId = m.id;
+    setCardBusy(m.id, true);
     try {
       await patchMeme(m.id, { enabled });
       await loadLocal();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '切换失败');
     } finally {
-      busyId = null;
+      setCardBusy(m.id, false);
     }
   }
 
   async function handleAutoTag(m: MemePublic) {
-    busyId = m.id;
+    setCardBusy(m.id, true);
     try {
       const res = await autoTagMeme(m.id);
       toast.success(`#${m.id} 自动打标：${res.meme.tags}`);
@@ -184,13 +216,13 @@
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'AI 打标失败');
     } finally {
-      busyId = null;
+      setCardBusy(m.id, false);
     }
   }
 
   async function handleDelete(m: MemePublic) {
     if (!confirm(`确定删除表情包 #${m.id} 吗？`)) return;
-    busyId = m.id;
+    setCardBusy(m.id, true);
     try {
       await deleteMeme(m.id);
       toast.success(`已删除 #${m.id}`);
@@ -198,7 +230,7 @@
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
     } finally {
-      busyId = null;
+      setCardBusy(m.id, false);
     }
   }
 
@@ -228,7 +260,7 @@
     if (!mcQuery.trim()) return;
     mcLoading = true;
     try {
-      const res = await searchMemeCub(mcQuery.trim(), 18);
+      const res = await searchMemeCub(mcQuery.trim(), 18, mcKind);
       mcItems = res.items;
       mcCooldown = res.cooldown_seconds;
       if (res.items.length === 0) toast.info('未找到匹配表情包，换个词试试');
@@ -247,7 +279,7 @@
       bqbCats = res.categories;
       if (!bqbSelectedCat && res.categories.length > 0) {
         bqbSelectedCat = res.categories[0].name;
-        await loadBqbCategory(bqbSelectedCat, false);
+        await loadBqbCategory(bqbSelectedCat, false, 0);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载 ChineseBQB 分类失败');
@@ -256,21 +288,27 @@
     }
   }
 
-  async function loadBqbCategory(cat: string, shuffle = false) {
+  async function loadBqbCategory(cat: string, shuffle = false, offset = 0) {
+    const seq = ++bqbReqSeq;
     bqbSelectedCat = cat;
+    bqbOffset = shuffle ? 0 : Math.max(0, offset);
     bqbLoading = true;
     try {
       const res = await fetchBqbItems({
         category: cat,
         q: bqbFilter.trim() || undefined,
         limit: 24,
+        offset: bqbOffset,
         shuffle,
       });
+      if (seq !== bqbReqSeq) return;
       bqbItems = res.items;
+      bqbTotal = res.total;
     } catch (err) {
+      if (seq !== bqbReqSeq) return;
       toast.error(err instanceof Error ? err.message : '加载 ChineseBQB 图片失败');
     } finally {
-      bqbLoading = false;
+      if (seq === bqbReqSeq) bqbLoading = false;
     }
   }
 
@@ -300,6 +338,11 @@
     try {
       const res = await importRemoteMemes(items);
       selectedUrls = {};
+      if (res.failed.length > 0) {
+        for (const f of res.failed.slice(0, 3)) {
+          toast.error(`导入失败：${f}`);
+        }
+      }
       toast.success(
         `导入完成：新增 ${res.created_count} 张，去重 ${res.duplicate_count} 张${res.failed.length ? `，失败 ${res.failed.length} 张` : ''}`
       );
@@ -528,24 +571,24 @@
             <div class="flex items-center justify-between gap-1 border-t border-slate-800/80 pt-2">
               <Switch
                 checked={m.enabled}
-                disabled={busyId === m.id}
+                disabled={Boolean(busyMap[m.id])}
                 label={`启用表情包 #${m.id}`}
                 onchange={(v) => handleToggleEnabled(m, v)}
               />
               <div class="flex items-center gap-1">
                 <button
                   type="button"
-                  disabled={busyId === m.id}
+                  disabled={Boolean(busyMap[m.id])}
                   onclick={() => handleAutoTag(m)}
-                  class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700"
+                  class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700 disabled:opacity-50"
                 >
                   AI打标
                 </button>
                 <button
                   type="button"
-                  disabled={busyId === m.id}
+                  disabled={Boolean(busyMap[m.id])}
                   onclick={() => handleDelete(m)}
-                  class="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20"
+                  class="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                 >
                   删
                 </button>
@@ -562,8 +605,21 @@
         type="text"
         bind:value={mcQuery}
         placeholder="输入中文情绪关键词，如 无语、摆烂猫、笑死…"
-        class="min-w-[16rem] flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 text-xs text-slate-100"
+        class="min-w-[14rem] flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 text-xs text-slate-100"
       />
+      <div class="w-28">
+        <CustomSelect
+          size="sm"
+          options={[
+            { value: '', label: '全部类型' },
+            { value: 'meme', label: '梗图' },
+            { value: 'gif', label: 'GIF 动图' },
+            { value: 'sticker', label: '贴纸' },
+          ]}
+          value={mcKind}
+          onchange={(v) => (mcKind = v)}
+        />
+      </div>
       <button
         type="submit"
         disabled={mcLoading}
@@ -572,6 +628,13 @@
         {mcLoading ? '搜索中…' : '搜索 MemeCub'}
       </button>
       {#if selectedCount > 0}
+        <button
+          type="button"
+          onclick={() => (selectedUrls = {})}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700"
+        >
+          清空已选
+        </button>
         <button
           type="button"
           disabled={importing}
@@ -624,34 +687,70 @@
         <input
           type="text"
           bind:value={bqbFilter}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' && bqbSelectedCat) {
+              e.preventDefault();
+              void loadBqbCategory(bqbSelectedCat, false, 0);
+            }
+          }}
           placeholder="在当前分类内筛选关键词…"
           class="w-56 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100"
         />
         <button
           type="button"
           disabled={bqbLoading || !bqbSelectedCat}
-          onclick={() => loadBqbCategory(bqbSelectedCat, false)}
-          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200"
+          onclick={() => loadBqbCategory(bqbSelectedCat, false, 0)}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 disabled:opacity-50"
         >
           筛选
         </button>
         <button
           type="button"
           disabled={bqbLoading || !bqbSelectedCat}
-          onclick={() => loadBqbCategory(bqbSelectedCat, true)}
-          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200"
+          onclick={() => loadBqbCategory(bqbSelectedCat, true, 0)}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 disabled:opacity-50"
         >
           随机一批
         </button>
+        {#if bqbTotal > 24}
+          <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <button
+              type="button"
+              disabled={bqbLoading || bqbOffset <= 0}
+              onclick={() => loadBqbCategory(bqbSelectedCat, false, Math.max(0, bqbOffset - 24))}
+              class="rounded border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 disabled:opacity-40"
+            >
+              上一页
+            </button>
+            <span>{bqbOffset + 1}-{Math.min(bqbOffset + bqbItems.length, bqbTotal)} / {bqbTotal}</span>
+            <button
+              type="button"
+              disabled={bqbLoading || bqbOffset + 24 >= bqbTotal}
+              onclick={() => loadBqbCategory(bqbSelectedCat, false, bqbOffset + 24)}
+              class="rounded border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 disabled:opacity-40"
+            >
+              下一页
+            </button>
+          </div>
+        {/if}
         {#if selectedCount > 0}
-          <button
-            type="button"
-            disabled={importing}
-            onclick={handleBatchImport}
-            class="ml-auto rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950"
-          >
-            {importing ? '导入中…' : `一键入库 (${selectedCount})`}
-          </button>
+          <div class="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              onclick={() => (selectedUrls = {})}
+              class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+            >
+              清空已选
+            </button>
+            <button
+              type="button"
+              disabled={importing}
+              onclick={handleBatchImport}
+              class="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-50"
+            >
+              {importing ? '导入中…' : `一键入库 (${selectedCount})`}
+            </button>
+          </div>
         {/if}
       </div>
 

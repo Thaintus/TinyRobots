@@ -28,9 +28,12 @@
   );
 
   function choose(val: string) {
-    value = val;
     open = false;
-    onchange?.(val);
+    if (onchange) {
+      onchange(val);
+    } else {
+      value = val;
+    }
   }
 
   $effect(() => {
@@ -41,7 +44,10 @@
       }
     };
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') open = false;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        open = false;
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey);

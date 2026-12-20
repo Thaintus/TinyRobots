@@ -145,6 +145,9 @@ impl QQWebSocketRunner {
             .get_token(false)
             .await
             .map_err(|e| e.to_string())?;
+        let used_resume = session_id.is_some() && last_seq.is_some();
+        let mut resumed_ok = false;
+        let conn_started = Instant::now();
         let auth_payload = if let (Some(sid), Some(seq)) = (session_id.as_deref(), *last_seq) {
             json!({
                 "op": 6,
@@ -215,7 +218,27 @@ impl QQWebSocketRunner {
                             let _ = write.send(Message::Pong(p)).await;
                             continue;
                         }
-                        Message::Close(_) => return Ok(()),
+                        Message::Close(frame_opt) => {
+                            if let Some(cf) = frame_opt {
+                                let code: u16 = cf.code.into();
+                                warn!(
+                                    "QQ WebSocket closed by server (code={code}, reason={})",
+                                    cf.reason
+                                );
+                                if matches!(code, 4004 | 4007 | 4009) {
+                                    *session_id = None;
+                                    *last_seq = None;
+                                    if code == 4004 {
+                                        self.service.qq_client.invalidate_token().await;
+                                    }
+                                }
+                            }
+                            if used_resume && !resumed_ok && conn_started.elapsed().as_secs() < 15 {
+                                *session_id = None;
+                                *last_seq = None;
+                            }
+                            return Ok(());
+                        }
                         _ => continue,
                     };
 
@@ -255,8 +278,10 @@ impl QQWebSocketRunner {
                                     .unwrap_or("bot");
                                 info!("QQ Bot WebSocket READY (bot={bot_name}, intents={})", self.intents());
                             } else if ev_t == "RESUMED" {
+                                resumed_ok = true;
                                 info!("QQ Bot WebSocket RESUMED");
                             } else {
+                                while bg_tasks.try_join_next().is_some() {}
                                 let cmds = self.commands.clone();
                                 bg_tasks.spawn(async move {
                                     cmds.handle_dispatch(payload).await;

@@ -2,16 +2,6 @@
 
 :root {
   --bg: #070c18;
-  --bg-elev: #0c1426;
-  --card: #121c30;
-  --input: #09101f;
-  --border: rgba(148, 163, 184, 0.16);
-  --accent: #22c55e;
-  --sky: #38bdf8;
-  --cyan: #22d3ee;
-  --violet: #a78bfa;
-  --amber: #f59e0b;
-  --danger: #ef4444;
   color-scheme: dark;
 }
 

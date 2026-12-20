@@ -1,0 +1,739 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::Query;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use chrono::{Duration, Utc};
+use ed25519_dalek::Signer;
+use reqwest::Client;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+use tinyrobots::config::{
+    AppSettings, BehaviorSettings, Config, QQSettings, WebSettings, WebhookSettings,
+};
+use tinyrobots::llm::chat::{
+    extract_draw_directive, extract_meme_directive, ChatService, QueryIntent,
+};
+use tinyrobots::llm::protocols::normalize_turn_messages;
+use tinyrobots::llm::quirks::gemini_thinking_config;
+use tinyrobots::llm::{ChatTurnMessage, LLMClient};
+use tinyrobots::media::{parse_data_url_image, MAX_IMAGE_BYTES};
+use tinyrobots::meme_sources::{MemeSourceEndpoints, RemoteMemeClient};
+use tinyrobots::models::{
+    Confidence, Product, PushTarget, ResetEvent, TargetType, Tier, UserMemory,
+};
+use tinyrobots::qq::commands::{is_instant_command, CommandHandler, ReplyMeta};
+use tinyrobots::qq::crypto::derive_signing_key;
+use tinyrobots::qq::webhook_bot::create_standalone_webhook_app;
+use tinyrobots::service::MonitorService;
+use tinyrobots::store::{ProviderInput, Store, UsageRecord};
+use tinyrobots::weather::{simplify_cn_place, WeatherClient, WeatherEndpoints};
+use tinyrobots::web::create_web_app;
+use tinyrobots::web_fetch::{extract_web_search_query, html_to_readable_text, parse_ddg_lite_hits};
+
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+async fn spawn_server(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+fn make_config(tmp: &TempDir) -> Config {
+    Config {
+        app: AppSettings {
+            db_path: tmp.path().join("audit.db"),
+            timezone: "Asia/Shanghai".to_string(),
+            ..Default::default()
+        },
+        behavior: BehaviorSettings::default(),
+        qq: QQSettings {
+            mode: "websocket".to_string(),
+            app_id: "1001".to_string(),
+            client_secret: "audit_test_secret_ed25519".to_string(),
+            dry_run: true,
+            subscribe_token: "tok123".to_string(),
+            webhook: WebhookSettings::default(),
+            ..Default::default()
+        },
+        web: WebSettings {
+            enabled: true,
+            admin_password: "admin-pass-123".to_string(),
+            ..Default::default()
+        },
+        sources: vec![],
+        config_path: tmp.path().join("config.yaml"),
+    }
+}
+
+#[tokio::test]
+async fn test_bearer_rate_limit_csrf_and_memecub_error_mapping() {
+    // Mock upstream MemeCub returning 401 so we verify the Web API maps it to 502 (not 401!)
+    let mc_mock = Router::new().route(
+        "/search",
+        get(|| async { (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad key"}))) }),
+    );
+    let mc_base = spawn_server(mc_mock).await;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_config(&tmp);
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let qq = Arc::new(tinyrobots::qq::client::QQBotClient::new(
+        cfg.qq.clone(),
+        cfg.app.timezone.clone(),
+    ));
+    let weather = Arc::new(WeatherClient::new(http.clone()));
+    let remote_memes = Arc::new(RemoteMemeClient::with_endpoints(
+        http.clone(),
+        MemeSourceEndpoints {
+            memecub_url: format!("{mc_base}/search"),
+            bqb_contents_url: format!("{mc_base}/bqb"),
+            skip_ssrf_for_test: true,
+        },
+    ));
+    let llm = Arc::new(LLMClient::for_tests(http.clone(), http.clone()));
+    let chat = Arc::new(ChatService::new(
+        store.clone(),
+        llm,
+        Some(remote_memes.clone()),
+        "Asia/Shanghai",
+    ));
+    let svc = Arc::new(MonitorService::with_components(
+        cfg,
+        store.clone(),
+        http.clone(),
+        qq,
+        weather,
+        remote_memes,
+        chat,
+    ));
+    let app = create_web_app(svc, false);
+    let base = spawn_server(app).await;
+
+    // 1. CSRF middleware blocks cross-site mutating requests with 403
+    let csrf_sfs = http
+        .post(format!("{base}/api/chat/memories"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&json!({"session_key": "c2c:u1", "fact": "爱喝茶", "kind": "fact"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_sfs.status(), StatusCode::FORBIDDEN);
+
+    let csrf_origin = http
+        .post(format!("{base}/api/chat/memories"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .header("Origin", "https://evil.attacker.example")
+        .json(&json!({"session_key": "c2c:u1", "fact": "爱喝茶", "kind": "fact"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_origin.status(), StatusCode::FORBIDDEN);
+
+    // 2. Non-ASCII / malformed event_date rejected with 400
+    let bad_date = http
+        .post(format!("{base}/api/chat/memories"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "session_key": "c2c:u1",
+            "fact": "周三去体检",
+            "kind": "episode",
+            "event_date": "十二月二十日"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_date.status(), StatusCode::BAD_REQUEST);
+
+    // 3. checkin_enabled round-trip via PUT /api/chat/memories/notes -> GET /api/chat/memories
+    let put_notes = http
+        .put(format!("{base}/api/chat/memories/notes"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "session_key": "c2c:u1",
+            "checkin_enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_notes.status(), StatusCode::OK);
+    let get_mem: Value = http
+        .get(format!("{base}/api/chat/memories?session_key=c2c%3Au1"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_mem["familiarity"]["checkin_enabled"], true);
+
+    // 4. Upstream MemeCub 401 maps to 502 Bad Gateway (never logs out admin with 401!)
+    let mc_resp = http
+        .get(format!(
+            "{base}/api/memes/remote/memecub/search?q=%E7%8C%AB"
+        ))
+        .header("Authorization", "Bearer admin-pass-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mc_resp.status(), StatusCode::BAD_GATEWAY);
+
+    // 5. Provider update validates non-empty name/model
+    let created: Value = http
+        .post(format!("{base}/api/providers"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "name": "P1",
+            "protocol": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4.1-mini"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid = created["provider"]["id"].as_i64().unwrap();
+    let empty_name = http
+        .put(format!("{base}/api/providers/{pid}"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "name": "   ",
+            "protocol": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4.1-mini"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_name.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Bearer brute-force attempts get rate-limited to 429 (H1)
+    let mut saw_429 = false;
+    for _ in 0..10 {
+        let r = http
+            .get(format!("{base}/api/providers"))
+            .header("Authorization", "Bearer wrong-password")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(saw_429, "repeated bad Bearer tokens must trigger 429");
+}
+
+#[tokio::test]
+async fn test_turn_normalization_gemini_thinking_and_clear_quota_persistence() {
+    // 1. Consecutive assistant turns & leading assistant turn normalized safely (H3)
+    let raw = vec![
+        ChatTurnMessage::new("assistant", "早安天气提醒"),
+        ChatTurnMessage::new("assistant", "顺嘴问一句面试咋样"),
+        ChatTurnMessage::new("user", "挺顺的！"),
+        ChatTurnMessage::new("user", "刚吃完饭"),
+    ];
+    let norm = normalize_turn_messages(&raw);
+    assert_eq!(norm.len(), 3);
+    assert_eq!(norm[0].role, "user");
+    assert_eq!(norm[1].role, "assistant");
+    assert!(norm[1].content.contains("早安天气提醒"));
+    assert!(norm[1].content.contains("顺嘴问一句面试咋样"));
+    assert_eq!(norm[2].role, "user");
+    assert!(norm[2].content.contains("挺顺的！"));
+    assert!(norm[2].content.contains("刚吃完饭"));
+
+    // 2. Gemini 2.5 Pro "off" uses minimum budget 128 (never 0) and bumps maxOutputTokens (H8)
+    let cfg_pro_off = gemini_thinking_config("gemini-2.5-pro", "off").unwrap();
+    assert_eq!(cfg_pro_off["thinkingBudget"], 128);
+    let cfg_flash_off = gemini_thinking_config("gemini-2.5-flash", "off").unwrap();
+    assert_eq!(cfg_flash_off["thinkingBudget"], 0);
+
+    let captured_gem = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cg = captured_gem.clone();
+    let mock_llm = Router::new()
+        .route(
+            "/v1beta/models/{model_action}",
+            post({
+                let cg = cg.clone();
+                move |Json(body): Json<Value>| {
+                    let cg = cg.clone();
+                    async move {
+                        cg.lock().unwrap().push(body);
+                        Json(json!({
+                            "candidates": [{"content": {"parts": [{"text": "ok!"}]}}]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{"message": {"content": "哈哈收到"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                }))
+            }),
+        );
+    let llm_base = spawn_server(mock_llm).await;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path().join("t.db")).unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let llm = Arc::new(LLMClient::for_tests(http.clone(), http.clone()));
+
+    let gem_prov = store
+        .create_provider(&ProviderInput {
+            name: "Gem".into(),
+            protocol: "gemini".into(),
+            base_url: llm_base.clone(),
+            api_key: Some("k".into()),
+            clear_api_key: false,
+            model: "gemini-2.5-flash".into(),
+            models: vec![],
+            extra_headers: HashMap::new(),
+            use_proxy: false,
+            set_active: Some(false),
+            thinking_enabled: Some(true),
+            thinking_effort: Some("medium".into()),
+            model_thinking: None,
+        })
+        .unwrap();
+    let _ = llm
+        .chat(
+            &gem_prov,
+            &raw,
+            &[],
+            "sys",
+            0.5,
+            512, // smaller than 2048 budget -> must auto-bump!
+            10.0,
+        )
+        .await
+        .unwrap();
+    {
+        let bodies = captured_gem.lock().unwrap();
+        let req = &bodies[0];
+        let max_out = req["generationConfig"]["maxOutputTokens"].as_i64().unwrap();
+        assert!(
+            max_out >= 2048 + 512,
+            "Gemini thinking must bump maxOutputTokens, got {max_out}"
+        );
+        assert_eq!(req["contents"][0]["role"], "user");
+        assert_eq!(req["contents"][1]["role"], "model");
+        assert_eq!(req["contents"][2]["role"], "user");
+    }
+
+    // 3. /clear MUST NOT reset daily user turn limit (H5)
+    store
+        .create_provider(&ProviderInput {
+            name: "OAI".into(),
+            protocol: "openai".into(),
+            base_url: format!("{llm_base}/v1"),
+            api_key: Some("k".into()),
+            clear_api_key: false,
+            model: "gpt-4.1-mini".into(),
+            models: vec![],
+            extra_headers: HashMap::new(),
+            use_proxy: false,
+            set_active: Some(true),
+            thinking_enabled: Some(false),
+            thinking_effort: Some("medium".into()),
+            model_thinking: None,
+        })
+        .unwrap();
+    let mut s = store.get_chat_settings().unwrap();
+    s.daily_user_limit = 2;
+    s.memory_enabled = false;
+    s.meme_enabled = false;
+    store.save_chat_settings(&s).unwrap();
+
+    let chat = ChatService::new(store.clone(), llm, None, "Asia/Shanghai");
+    chat.reply("c2c:quota_u", "第1句", vec![]).await.unwrap();
+    chat.reply("c2c:quota_u", "第2句", vec![]).await.unwrap();
+    // User tries to bypass quota via /clear
+    store.clear_chat_history(Some("c2c:quota_u")).unwrap();
+    let err = chat
+        .reply("c2c:quota_u", "第3句", vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "DAILY_USER_LIMIT");
+
+    // 4. Non-ASCII event_date in DB does NOT panic build_system_prompt (H2)
+    let bad_ep = UserMemory {
+        id: 1,
+        session_key: "c2c:u".into(),
+        fact: "测试事件".into(),
+        kind: "episode".into(),
+        event_date: "一二三x".into(), // 10 bytes, non-ASCII!
+        follow_up: false,
+        archived: false,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let sys = chat.build_system_prompt(
+        "base",
+        false,
+        false,
+        None,
+        true,
+        QueryIntent::Casual,
+        false,
+        false,
+        false,
+        "",
+        false,
+        "",
+        &[],
+        "",
+        None,
+        "",
+        &[],
+        &[bad_ep],
+        "",
+        None,
+        false,
+        &[],
+        &[],
+        &[],
+        None,
+        &[],
+        false,
+        false,
+        false,
+        false,
+    );
+    assert!(sys.contains("[一二三x]"));
+
+    // 5. Tightened [MEME] / [DRAW] directive regexes don't eat normal brackets (L5)
+    let valid_ids: HashSet<i64> = [7].into_iter().collect();
+    let (txt1, mid, _) =
+        extract_meme_directive("结构体 [MemeItem] 挺好用 [MEME:7]", Some(&valid_ids), false);
+    assert_eq!(mid, Some(7));
+    assert!(txt1.contains("[MemeItem]"));
+    let (txt2, dp, _) = extract_draw_directive("参考 [drawing] 规范 [DRAW:小猫]", true);
+    assert_eq!(dp, "小猫");
+    assert!(txt2.contains("[drawing]"));
+}
+
+#[test]
+fn test_web_fetch_html_ddg_and_search_guards() {
+    // Self-closing <svg/> + separate <nav> & <footer> + truncated unclosed <script> (H7)
+    let html = r#"
+        <html><head><title>测试页面</title></head>
+        <body>
+            <nav>顶部菜单</nav>
+            <svg class="icon" />
+            <p>这是真正的文章正文内容。</p>
+            <svg><path d="M0 0"/></svg>
+            <footer>底部版权</footer>
+            <script>var leak_should_never_appear = 12345;
+    "#;
+    let (title, excerpt) = html_to_readable_text(html, 500);
+    assert_eq!(title, "测试页面");
+    assert!(excerpt.contains("这是真正的文章正文内容"));
+    assert!(!excerpt.contains("顶部菜单"));
+    assert!(!excerpt.contains("底部版权"));
+    assert!(!excerpt.contains("leak_should_never_appear"));
+
+    // DDG Lite snippet alignment when first link has no snippet (H7)
+    let ddg_html = r#"
+        <table>
+            <tr><td><a class="result-link" href="https://ad.example/">广告无摘要</a></td></tr>
+            <tr><td><a class="result-link" href="https://real.example/">真正结果</a></td></tr>
+            <tr><td class="result-snippet">这是真正结果的摘要说明</td></tr>
+        </table>
+    "#;
+    let hits = parse_ddg_lite_hits(ddg_html, 5);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "真正结果");
+    assert_eq!(hits[0].snippet, "这是真正结果的摘要说明");
+
+    // Past-tense/memory reference must not trigger live web search (M7)
+    assert!(extract_web_search_query("昨天帮我搜一下那个资料还记得吗").is_none());
+    assert!(extract_web_search_query("帮我搜一下之前聊过的那家店").is_none());
+    assert!(extract_web_search_query("帮我搜一下 Rust 最新稳定版本号").is_some());
+}
+
+#[tokio::test]
+async fn test_weather_overseas_cn_geocode_simplify_and_remark_guards() {
+    let mock = Router::new().route(
+        "/nominatim",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let q = params.get("q").map(String::as_str).unwrap_or("");
+            let cc = params.get("countrycodes").map(String::as_str).unwrap_or("");
+            if q == "东京" && cc == "cn" {
+                // Non-admin street match inside China
+                Json(json!([{
+                    "name": "东京大道",
+                    "class": "highway",
+                    "addresstype": "road",
+                    "lat": "34.81",
+                    "lon": "114.31",
+                    "address": {"province": "河南省", "city": "开封市", "country_code": "cn"}
+                }]))
+            } else if q == "东京" {
+                // Global pass returns actual Tokyo
+                Json(json!([{
+                    "name": "東京都",
+                    "class": "boundary",
+                    "addresstype": "province",
+                    "lat": "35.6762",
+                    "lon": "139.6503",
+                    "address": {"state": "東京都", "country_code": "jp"}
+                }]))
+            } else {
+                Json(json!([]))
+            }
+        }),
+    );
+    let base = spawn_server(mock).await;
+    let http = Client::builder().no_proxy().build().unwrap();
+    let wc = WeatherClient::with_endpoints(
+        http,
+        WeatherEndpoints {
+            nominatim_url: format!("{base}/nominatim"),
+            geocode_url: format!("{base}/geocode"),
+            forecast_url: format!("{base}/forecast"),
+        },
+    );
+
+    let tokyo = wc.geocode_location("东京").await.unwrap();
+    assert_eq!(tokyo.country_code, "JP");
+    assert!((tokyo.latitude - 35.6762).abs() < 0.01);
+
+    // simplify_cn_place fixes (M5)
+    assert_eq!(simplify_cn_place("浙江省杭州市余杭区"), "余杭");
+    assert_eq!(simplify_cn_place("上海市浦东新区"), "浦东新区");
+    assert_eq!(simplify_cn_place("成都市·高新区"), "高新区");
+    assert_eq!(simplify_cn_place("成都·高新区"), "成都 高新区");
+
+    // Weather remark dedup ignores non-forecast replies (M5)
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path().join("w.db")).unwrap();
+    store
+        .append_chat_message(
+            "c2c:u1",
+            "assistant",
+            "你还没设置天气提醒呀",
+            "天气",
+            "weather",
+            100,
+        )
+        .unwrap();
+    store
+        .append_chat_message(
+            "c2c:u1",
+            "assistant",
+            "☀️ 烟台市·莱山区\n实况：晴 10.0°C\n今天：晴 5~12°C\n\n风有点凉记得加外套。",
+            "天气提醒",
+            "weather",
+            100,
+        )
+        .unwrap();
+    let remarks = store.list_recent_weather_remarks("c2c:u1", 5).unwrap();
+    assert_eq!(remarks.len(), 1);
+    assert!(remarks[0].contains("风有点凉"));
+}
+
+#[tokio::test]
+async fn test_meme_concurrency_magic_bytes_checkin_prune_and_qq_guards() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path().join("m.db")).unwrap();
+
+    // 1. Spoofed non-image rejected by magic byte check (M3)
+    let spoof_data_url = format!(
+        "data:image/png;base64,{}",
+        BASE64.encode(b"<html><body>not an image</body></html>")
+    );
+    assert!(parse_data_url_image(&spoof_data_url, "evil.png", MAX_IMAGE_BYTES).is_err());
+    assert!(store
+        .add_meme(
+            b"<html>not png</html>",
+            "image/png",
+            "evil.png",
+            "test",
+            true,
+            ""
+        )
+        .is_err());
+
+    // 2. Concurrent identical add_meme never fails or deletes live file (H4)
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let s = store.clone();
+        handles.push(std::thread::spawn(move || {
+            s.add_meme(
+                TINY_PNG,
+                "image/png",
+                "same.png",
+                &format!("标签{i}"),
+                true,
+                "web:admin",
+            )
+        }));
+    }
+    let mut first_item = None;
+    for h in handles {
+        let (item, _) = h.join().unwrap().unwrap();
+        first_item = Some(item);
+    }
+    let meme = first_item.unwrap();
+    assert!(store.get_meme_path(&meme).unwrap().exists());
+
+    // 3. Local meme search ranks multi-keyword hits higher (M10)
+    let mut png2 = TINY_PNG.to_vec();
+    png2.push(0x00);
+    let mut png3 = TINY_PNG.to_vec();
+    png3.push(0x01);
+    let (m_one, _) = store
+        .add_meme(&png2, "image/png", "a.png", "猫猫", true, "")
+        .unwrap();
+    let (m_two, _) = store
+        .add_meme(&png3, "image/png", "b.png", "猫猫, 摆烂", true, "")
+        .unwrap();
+    let ranked = store
+        .search_local_memes("猫猫 摆烂", true, &HashSet::new(), 5)
+        .unwrap();
+    assert_eq!(ranked[0].id, m_two.id);
+    assert!(ranked.iter().any(|m| m.id == m_one.id));
+
+    // 4. Proactive check-in SQL does NOT starve behind sessions with no follow-up episodes (M4)
+    let old_ts = Utc::now() - Duration::hours(12);
+    for i in 0..6 {
+        let sk = format!("c2c:empty_{i}");
+        store.set_checkin_enabled(&sk, true).unwrap();
+    }
+    store.set_checkin_enabled("c2c:has_ep", true).unwrap();
+    let today_str = Utc::now().format("%Y-%m-%d").to_string();
+    store
+        .add_user_memory(
+            "c2c:has_ep",
+            "今天去复查牙齿",
+            "episode",
+            &today_str,
+            true,
+            10,
+        )
+        .unwrap();
+    let due = store
+        .list_due_proactive_checkins("Asia/Shanghai", 1, 1, Some(old_ts + Duration::hours(12)), 2)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, "c2c:has_ep");
+
+    // 5. Operational row pruning removes old rows and preserves recent rows (M8)
+    let old_dt = Utc::now() - Duration::days(200);
+    let ev_old = ResetEvent {
+        fingerprint: "fp_old_sup".into(),
+        source_name: "src".into(),
+        source_label: "Src".into(),
+        tier: Tier::Community,
+        product: Product::Codex,
+        title: "old".into(),
+        summary: String::new(),
+        url: String::new(),
+        original_url: String::new(),
+        canonical_url: String::new(),
+        tweet_id: None,
+        author: String::new(),
+        event_kind: String::new(),
+        scope: String::new(),
+        confidence: Confidence::High,
+        attribution: String::new(),
+        published_at: old_dt,
+        published_is_fallback: false,
+        match_reasons: vec![],
+        extra: Default::default(),
+    };
+    store
+        .save_event(&ev_old, "suppressed", Some("too_old"), Some(old_dt))
+        .unwrap();
+    store
+        .record_llm_usage(&UsageRecord {
+            provider_id: None,
+            provider_name: "P".into(),
+            model: "m".into(),
+            source: "chat".into(),
+            thinking_effort: "off".into(),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            reasoning_tokens: 0,
+            total_tokens: 2,
+            latency_ms: 10,
+        })
+        .unwrap();
+    let (_pq, seen_del, _usage_del) = store.prune_old_operational_rows(None).unwrap();
+    assert_eq!(seen_del, 1);
+
+    // 6. Webhook rejects stale X-Signature-Timestamp replay (>300s) even with valid Ed25519 sig (M9)
+    let cfg = make_config(&tmp);
+    let secret = cfg.qq.client_secret.clone();
+    let svc = Arc::new(MonitorService::new(cfg).unwrap());
+    let wh_base = spawn_server(create_standalone_webhook_app(svc.clone())).await;
+    let hc = Client::builder().no_proxy().build().unwrap();
+
+    let body_bytes = br#"{"op":0,"t":"FRIEND_ADD","d":{"openid":"u1"}}"#;
+    let stale_ts = (Utc::now().timestamp() - 600).to_string();
+    let mut to_sign = stale_ts.as_bytes().to_vec();
+    to_sign.extend_from_slice(body_bytes);
+    let sig_hex = hex::encode(
+        derive_signing_key(&secret)
+            .unwrap()
+            .sign(&to_sign)
+            .to_bytes(),
+    );
+    let resp = hc
+        .post(format!("{wh_base}/qq/webhook"))
+        .header("X-Signature-Ed25519", &sig_hex)
+        .header("X-Signature-Timestamp", &stale_ts)
+        .body(Bytes::from_static(body_bytes))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 7. Non-slash Chinese chat sentences are NOT hijacked as commands (M11)
+    assert!(!is_instant_command("最近 有点累不想加班", false));
+    assert!(!is_instant_command("状态 不太好头疼", false));
+    assert!(!is_instant_command("检查 一下这段代码哪里错了", false));
+    assert!(!is_instant_command("帮助 我看看这个日志", false));
+    assert!(is_instant_command("状态", false));
+    assert!(is_instant_command("最近", false));
+    assert!(is_instant_command("最新 codex", false));
+
+    let cmd = CommandHandler::new(svc, false, false);
+    let tgt = PushTarget::new(TargetType::C2c, "u_chat", "subscriber");
+    let mut meta = ReplyMeta::default();
+    // Since no provider is configured, natural chat returns NO_PROVIDER notice (NOT /status or /latest!)
+    let rep = cmd
+        .handle_command(&tgt, "状态 不太好有点感冒", &[], &mut meta)
+        .await;
+    assert!(
+        !rep.contains("监控运行中"),
+        "natural chat was hijacked by /status: {rep}"
+    );
+}
