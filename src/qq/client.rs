@@ -15,8 +15,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::info;
 
 use crate::config::QQSettings;
-use crate::formatter::format_event_message;
-use crate::models::{PushTarget, ResetEvent, TargetType};
+use crate::formatter::{format_event_message, strip_all_domains_for_qq};
+use crate::models::{truncate_chars, PushTarget, ResetEvent, TargetType};
 use crate::qq::auth::TokenManager;
 
 #[derive(Debug, Error)]
@@ -37,9 +37,17 @@ impl QQApiError {
     }
 
     pub fn looks_like_url_rejection(&self) -> bool {
+        if self.code == Some(40054005) {
+            return true;
+        }
         let lower = self.message.to_lowercase();
-        (lower.contains("url") || lower.contains("链接") || lower.contains("外链"))
+        (lower.contains("url")
+            || lower.contains("domain")
+            || lower.contains("链接")
+            || lower.contains("外链")
+            || lower.contains("网址"))
             && (lower.contains("not allow")
+                || lower.contains("prohibit")
                 || lower.contains("不允许")
                 || lower.contains("禁止")
                 || lower.contains("拦截"))
@@ -257,11 +265,12 @@ impl QQBotClient {
             let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             if status >= 400 {
                 let code = parsed.get("code").and_then(|v| v.as_i64());
+                let raw_preview = truncate_chars(raw.trim(), 200);
                 let msg = parsed
                     .get("message")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&raw[..raw.len().min(200)]);
+                    .unwrap_or(&raw_preview);
                 return Err(QQApiError::new(
                     format!("QQ HTTP {status} (code={code:?}): {msg}"),
                     status,
@@ -511,13 +520,14 @@ impl QQBotClient {
             .await
         {
             Ok(v) => Ok(v),
-            Err(err)
-                if self.settings.url_mode == "raw"
-                    && self.settings.fallback_without_url
-                    && err.looks_like_url_rejection() =>
-            {
-                let safe_msg = format_event_message(event, &self.tz_name, "omit");
-                self.send_text(target, &safe_msg, None, None, dry_run_override)
+            Err(err) if self.settings.fallback_without_url && err.looks_like_url_rejection() => {
+                let safe_base = if self.settings.url_mode == "raw" {
+                    format_event_message(event, &self.tz_name, "omit")
+                } else {
+                    msg
+                };
+                let ultra_safe = strip_all_domains_for_qq(&safe_base);
+                self.send_text(target, &ultra_safe, None, None, dry_run_override)
                     .await
             }
             Err(err) => Err(err),

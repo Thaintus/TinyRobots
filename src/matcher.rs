@@ -393,3 +393,38 @@ pub fn match_reset_announcement(
         reasons,
     }
 }
+
+/// Infer a more specific `event_kind` from raw announcement text when an upstream feed
+/// does not provide a structured kind field (e.g. raw X tweet evidence or RSS items).
+pub fn infer_event_kind(text: &str) -> &'static str {
+    static COMPLETED_RE: OnceLock<Regex> = OnceLock::new();
+    static ROLLING_RE: OnceLock<Regex> = OnceLock::new();
+    static SCHEDULED_RE: OnceLock<Regex> = OnceLock::new();
+
+    let comp = COMPLETED_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\bback\s+to\s+100%|\breset\s+landed\b|\breset\s+is\s+(?:done|complete|live)\b|\breset\s+complete\b|\bhas\s+been\s+reset\b|\bwe\s+have\s+reset\b|已重置|已经重置|刚重置|已回满|回满了|已到账|已生效)",
+        )
+        .expect("regex")
+    });
+    if comp.is_match(text) {
+        return "completed";
+    }
+    let roll = ROLLING_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\brolling\s+out\b|\bresetting\b|正在重置|推送中|逐步生效)")
+            .expect("regex")
+    });
+    if roll.is_match(text) {
+        return "rolling_out";
+    }
+    let sched = SCHEDULED_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\breset\s+land(?:s|ing)\b|\btomorrow\b|\bwill\s+(?:be\s+)?reset\b|\bupcoming\b|即将重置|计划重置|将于|明天.*重置)",
+        )
+        .expect("regex")
+    });
+    if sched.is_match(text) {
+        return "scheduled";
+    }
+    "announcement"
+}

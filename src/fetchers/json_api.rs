@@ -2,7 +2,9 @@ use serde_json::{Map, Value};
 
 use crate::config::SourceConfig;
 use crate::fetchers::{compact_fingerprint, opt_bool, opt_str, parse_timestamp};
-use crate::matcher::{clean_text, extract_tweet_id, match_reset_announcement, normalize_url};
+use crate::matcher::{
+    clean_text, extract_tweet_id, infer_event_kind, match_reset_announcement, normalize_url,
+};
 use crate::models::{Confidence, Product, ResetEvent};
 
 fn dig<'a>(obj: &'a Value, dotted_path: &str) -> Option<&'a Value> {
@@ -103,7 +105,7 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
         let event_kind = {
             let k = value_as_text(dig(item, kind_field)).trim().to_string();
             if k.is_empty() {
-                "announcement".to_string()
+                infer_event_kind(&format!("{title}\n{summary}")).to_string()
             } else {
                 k
             }

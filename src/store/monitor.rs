@@ -450,15 +450,29 @@ impl Store {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        bind.push(rusqlite::types::Value::Integer(lim));
+        let fetch_lim = (lim * 2).min(250);
+        bind.push(rusqlite::types::Value::Integer(fetch_lim));
         let sql = format!(
             "SELECT * FROM seen_events {where_sql} ORDER BY published_at DESC, first_seen_at DESC LIMIT ?"
         );
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(&sql)?;
-        let items = stmt
+        let raw_items = stmt
             .query_map(rusqlite::params_from_iter(bind.iter()), row_to_event)?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut seen_tweets = std::collections::HashSet::new();
+        let mut items = Vec::with_capacity(lim as usize);
+        for ev in raw_items {
+            if let Some(tid) = ev.tweet_id.as_deref().filter(|s| !s.is_empty()) {
+                if !seen_tweets.insert(tid.to_string()) {
+                    continue;
+                }
+            }
+            items.push(ev);
+            if items.len() >= lim as usize {
+                break;
+            }
+        }
         Ok(items)
     }
 
@@ -540,6 +554,78 @@ impl Store {
     }
 
     // -------------------- Push Queue & Exponential Backoff --------------------
+
+    /// Atomically persist an event as `queued` and enqueue all target pushes inside one transaction
+    /// so a mid-write crash can never leave an orphaned `queued` event without `push_queue` entries.
+    pub fn save_event_and_enqueue(
+        &self,
+        event: &ResetEvent,
+        targets: &[PushTarget],
+        now: Option<DateTime<Utc>>,
+    ) -> StoreResult<usize> {
+        let ts = iso_utc(now.unwrap_or_else(Utc::now));
+        let reasons_json =
+            serde_json::to_string(&event.match_reasons).unwrap_or_else(|_| "[]".to_string());
+        let extra_json = serde_json::to_string(&event.extra).unwrap_or_else(|_| "{}".to_string());
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "
+            INSERT OR IGNORE INTO seen_events (
+                fingerprint, source_name, source_label, tier, product,
+                title, summary, url, original_url, canonical_url,
+                tweet_id, author, event_kind, scope, confidence,
+                attribution, published_at, published_is_fallback, first_seen_at,
+                status, suppress_reason, match_reasons_json, extra_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?)
+            ",
+            params![
+                event.fingerprint,
+                event.source_name,
+                event.source_label,
+                event.tier.as_str(),
+                event.product.as_str(),
+                event.title,
+                event.summary,
+                event.url,
+                event.original_url,
+                event.canonical_url,
+                event.tweet_id,
+                event.author,
+                event.event_kind,
+                event.scope,
+                event.confidence.as_str(),
+                event.attribution,
+                iso_utc(event.published_at),
+                if event.published_is_fallback { 1 } else { 0 },
+                ts,
+                reasons_json,
+                extra_json,
+            ],
+        )?;
+        let mut queued = 0usize;
+        for target in targets {
+            let changed = tx.execute(
+                "
+                INSERT OR IGNORE INTO push_queue (
+                    fingerprint, target_type, target_id, status, attempts, next_attempt_at, created_at
+                ) VALUES (?, ?, ?, 'pending', 0, ?, ?)
+                ",
+                params![
+                    event.fingerprint,
+                    target.target_type.as_str(),
+                    target.target_id,
+                    ts,
+                    ts,
+                ],
+            )?;
+            if changed > 0 {
+                queued += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(queued)
+    }
 
     pub fn enqueue_push(
         &self,
@@ -657,9 +743,10 @@ impl Store {
         } else if next_attempts >= max_retries {
             ("failed", ts)
         } else {
-            let shift = (attempts_so_far.clamp(0, 10)) as u32;
-            let delay_secs = (30i64.saturating_mul(1i64 << shift)).min(900);
-            ("pending", ts + Duration::seconds(delay_secs))
+            // Progressive outage-resilient backoff: 30s -> 2m -> 5m -> 15m -> 30m
+            const BACKOFF_SECS: [i64; 5] = [30, 120, 300, 900, 1800];
+            let idx = (attempts_so_far.max(0) as usize).min(BACKOFF_SECS.len() - 1);
+            ("pending", ts + Duration::seconds(BACKOFF_SECS[idx]))
         };
 
         let conn = self.lock_conn();

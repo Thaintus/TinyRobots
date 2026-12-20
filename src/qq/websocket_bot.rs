@@ -111,10 +111,13 @@ impl QQWebSocketRunner {
         ws_cfg.max_message_size = Some(4 * 1024 * 1024);
         ws_cfg.max_frame_size = Some(4 * 1024 * 1024);
 
-        let (ws_stream, _) =
-            tokio_tungstenite::connect_async_with_config(&gateway_url, Some(ws_cfg), false)
-                .await
-                .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+        let (ws_stream, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio_tungstenite::connect_async_with_config(&gateway_url, Some(ws_cfg), false),
+        )
+        .await
+        .map_err(|_| "WebSocket connect timed out after 20s".to_string())?
+        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
         let (mut write, mut read) = ws_stream.split();
 
         // 1. Await Hello (op=10) within 15s

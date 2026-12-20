@@ -304,7 +304,9 @@ impl MonitorService {
                 let client = self.fetch_client.clone();
                 let st = all_states.get(&src.name).cloned();
                 let timeout = self.config.app.http_timeout_seconds;
-                let use_cache = !seed_only;
+                // Bypass stale ETag/Last-Modified validators after >= 2 consecutive errors so a source self-heals
+                let stale_errors = st.as_ref().map(|s| s.consecutive_errors).unwrap_or(0) >= 2;
+                let use_cache = !seed_only && !stale_errors;
                 futs.push(async move {
                     let _permit = sem_c.acquire_owned().await;
                     let res = fetch_source(&client, &src, st.as_ref(), use_cache, timeout).await;
@@ -365,8 +367,27 @@ impl MonitorService {
                     new_for_source += 1;
 
                     if is_seeding {
-                        let _ = self.store.save_event(&ev, "seeded", None, Some(now));
-                        summary.seeded += 1;
+                        // Avoid seeding duplicate tweet_id / canonical_url rows that already exist from another source
+                        let dup_during_seed = ev
+                            .tweet_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|tid| {
+                                self.store
+                                    .find_duplicate_by_tweet_id(tid, Some(&ev.source_name))
+                                    .ok()
+                                    .flatten()
+                            })
+                            .map(|(_, other)| format!("seed_dup_tweet:{other}"));
+                        if let Some(reason) = dup_during_seed {
+                            let _ =
+                                self.store
+                                    .save_event(&ev, "suppressed", Some(&reason), Some(now));
+                            summary.suppressed += 1;
+                        } else {
+                            let _ = self.store.save_event(&ev, "seeded", None, Some(now));
+                            summary.seeded += 1;
+                        }
                         continue;
                     }
 
@@ -382,16 +403,10 @@ impl MonitorService {
                     summary.matched_events.push(ev.clone());
 
                     if !targets.is_empty() {
-                        let _ = self.store.save_event(&ev, "queued", None, Some(now));
-                        for tgt in &targets {
-                            if self
-                                .store
-                                .enqueue_push(&ev.fingerprint, tgt, Some(now))
-                                .unwrap_or(false)
-                            {
-                                summary.queued += 1;
-                            }
-                        }
+                        summary.queued += self
+                            .store
+                            .save_event_and_enqueue(&ev, &targets, Some(now))
+                            .unwrap_or(0);
                     } else {
                         let direct_status = if effective_dry { "dry_run" } else { "pushed" };
                         let _ = self.store.save_event(&ev, direct_status, None, Some(now));

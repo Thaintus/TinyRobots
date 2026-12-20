@@ -5,7 +5,8 @@ use serde_json::{Map, Value};
 use crate::config::SourceConfig;
 use crate::fetchers::{compact_fingerprint, opt_bool, opt_str, parse_timestamp};
 use crate::matcher::{
-    clean_text, extract_tweet_id, match_reset_announcement, normalize_url, strip_html,
+    clean_text, extract_tweet_id, infer_event_kind, match_reset_announcement, normalize_url,
+    strip_html,
 };
 use crate::models::{Confidence, Product, ResetEvent};
 
@@ -258,7 +259,8 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             canonical_url: normalize_url(&entry.link),
             tweet_id,
             author: entry.author.clone(),
-            event_kind: "announcement".to_string(),
+            event_kind: infer_event_kind(&format!("{}\n{}", entry.title, entry.summary))
+                .to_string(),
             scope: String::new(),
             confidence,
             attribution: String::new(),

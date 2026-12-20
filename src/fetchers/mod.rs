@@ -161,81 +161,116 @@ async fn http_get_capped(
         }
     }
 
-    let mut req = client
-        .get(&source.url)
-        .headers(headers)
-        .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)));
-    if !query_params.is_empty() {
-        req = req.query(query_params);
-    }
-
-    let resp = req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            "ReadTimeout".to_string()
-        } else {
-            e.to_string()
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
         }
-    })?;
+        let mut req = client
+            .get(&source.url)
+            .headers(headers.clone())
+            .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)));
+        if !query_params.is_empty() {
+            req = req.query(query_params);
+        }
 
-    let etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let last_modified = resp
-        .headers()
-        .get("last-modified")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = if e.is_timeout() {
+                    "ReadTimeout".to_string()
+                } else {
+                    e.to_string()
+                };
+                if attempt == 0 && (e.is_timeout() || e.is_connect() || e.is_request()) {
+                    last_err = msg;
+                    continue;
+                }
+                return Err(msg);
+            }
+        };
 
-    let status = resp.status().as_u16();
-    if status == 304 {
-        return Ok(None);
-    }
-    if status >= 400 {
-        let mut snippet_bytes = Vec::new();
-        let mut st = resp.bytes_stream();
-        while let Some(Ok(chunk)) = st.next().await {
-            let take = 1024usize.saturating_sub(snippet_bytes.len());
-            snippet_bytes.extend_from_slice(&chunk[..take.min(chunk.len())]);
-            if snippet_bytes.len() >= 1024 {
-                break;
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let last_modified = resp
+            .headers()
+            .get("last-modified")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let status = resp.status().as_u16();
+        if status == 304 {
+            return Ok(None);
+        }
+        if status >= 400 {
+            let mut snippet_bytes = Vec::new();
+            let mut st = resp.bytes_stream();
+            while let Some(Ok(chunk)) = st.next().await {
+                let take = 1024usize.saturating_sub(snippet_bytes.len());
+                snippet_bytes.extend_from_slice(&chunk[..take.min(chunk.len())]);
+                if snippet_bytes.len() >= 1024 {
+                    break;
+                }
+            }
+            let body_str = String::from_utf8_lossy(&snippet_bytes[..snippet_bytes.len().min(512)]);
+            let snippet = truncate_chars(body_str.trim(), 200);
+            let msg = if snippet.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {snippet}")
+            };
+            if attempt == 0 && matches!(status, 429 | 500 | 502 | 503 | 504) {
+                last_err = msg;
+                continue;
+            }
+            return Err(msg);
+        }
+
+        if let Some(cl) = resp.content_length() {
+            if cl as usize > MAX_RESPONSE_BYTES {
+                return Err(format!(
+                    "Response too large ({cl} bytes > {MAX_RESPONSE_BYTES} bytes)"
+                ));
             }
         }
-        let body_str = String::from_utf8_lossy(&snippet_bytes[..snippet_bytes.len().min(512)]);
-        let snippet = truncate_chars(body_str.trim(), 200);
-        return if snippet.is_empty() {
-            Err(format!("HTTP {status}"))
-        } else {
-            Err(format!("HTTP {status}: {snippet}"))
-        };
-    }
 
-    if let Some(cl) = resp.content_length() {
-        if cl as usize > MAX_RESPONSE_BYTES {
-            return Err(format!(
-                "Response too large ({cl} bytes > {MAX_RESPONSE_BYTES} bytes)"
-            ));
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<String> = None;
+        while let Some(chunk_res) = stream.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                        return Err(format!(
+                            "Response exceeded limit (> {MAX_RESPONSE_BYTES} bytes)"
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
+            }
         }
-    }
-
-    let mut buf = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| e.to_string())?;
-        if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(format!(
-                "Response exceeded limit (> {MAX_RESPONSE_BYTES} bytes)"
-            ));
+        if let Some(se) = stream_err {
+            if attempt == 0 {
+                last_err = se;
+                continue;
+            }
+            return Err(se);
         }
-        buf.extend_from_slice(&chunk);
-    }
 
-    Ok(Some(RawFetched {
-        bytes: buf,
-        etag,
-        last_modified,
-    }))
+        return Ok(Some(RawFetched {
+            bytes: buf,
+            etag,
+            last_modified,
+        }));
+    }
+    Err(last_err)
 }
 
 pub async fn fetch_source(
@@ -316,16 +351,35 @@ pub async fn fetch_source(
 
     let duration_ms = started.elapsed().as_millis() as i64;
     match parsed {
-        Ok((events, raw_count)) => FetchResult {
-            source_name: source.name.clone(),
-            events,
-            not_modified: false,
-            etag: fetched.etag,
-            last_modified: fetched.last_modified,
-            error: None,
-            raw_count,
-            duration_ms,
-        },
+        Ok((events, raw_count)) => {
+            // Guard against silent schema drift in dedicated trackers (e.g. raw=146, matched=0)
+            if matches!(
+                source.source_type.as_str(),
+                "antigravity_resets" | "resetbeacon"
+            ) && raw_count >= 10
+                && events.is_empty()
+            {
+                return FetchResult {
+                    source_name: source.name.clone(),
+                    error: Some(format!(
+                        "Schema anomaly: upstream returned {raw_count} items but 0 matched events"
+                    )),
+                    raw_count,
+                    duration_ms,
+                    ..Default::default()
+                };
+            }
+            FetchResult {
+                source_name: source.name.clone(),
+                events,
+                not_modified: false,
+                etag: fetched.etag,
+                last_modified: fetched.last_modified,
+                error: None,
+                raw_count,
+                duration_ms,
+            }
+        }
         Err(err) => FetchResult {
             source_name: source.name.clone(),
             error: Some(err),

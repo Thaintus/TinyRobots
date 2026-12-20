@@ -11,7 +11,24 @@ const MAX_QQ_TEXT_LEN: usize = 1200;
 
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("valid url regex"))
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:https?://\S+|\b(?:pic\.twitter\.com|t\.co|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|github\.com|youtu\.be|bit\.ly)/\S+)",
+        )
+        .expect("valid url regex")
+    })
+}
+
+/// Aggressive fallback scrubber used only when QQ rejects a message for containing URL/domain text.
+pub fn strip_all_domains_for_qq(text: &str) -> String {
+    static DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
+    let re = DOMAIN_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:https?://\S+|\b(?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|co|dev|app|gg|me|cn|uk|de|jp|tv|in|news|do|ly|be)(?:/\S*)?)",
+        )
+        .expect("valid domain regex")
+    });
+    re.replace_all(text, "[链接已省略]").into_owned()
 }
 
 pub fn get_zone(tz_name: &str) -> Tz {
