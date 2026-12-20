@@ -91,7 +91,15 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
                 title.clone()
             }
         };
-        let author = clean_text(&value_as_text(dig(item, author_field)), 80);
+        let mut author = clean_text(&value_as_text(dig(item, author_field)), 80);
+        let url_low = url.to_ascii_lowercase();
+        if !author.is_empty()
+            && !author.starts_with('@')
+            && !author.contains(char::is_whitespace)
+            && (url_low.contains("x.com/") || url_low.contains("twitter.com/"))
+        {
+            author = format!("@{author}");
+        }
         let event_kind = {
             let k = value_as_text(dig(item, kind_field)).trim().to_string();
             if k.is_empty() {
@@ -101,7 +109,15 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             }
         };
         let (published_at, published_is_fallback) = parse_timestamp(dig(item, time_field), None);
-        let tweet_id = extract_tweet_id(&[&url, &summary]);
+        let mut tweet_id = extract_tweet_id(&[&url, &summary]);
+        if tweet_id.is_none()
+            && (url_low.contains("x.com/") || url_low.contains("twitter.com/"))
+            && raw_id.len() >= 15
+            && raw_id.chars().all(|c| c.is_ascii_digit())
+        {
+            tweet_id = Some(raw_id.clone());
+        }
+        let attribution = opt_str(source, "attribution").unwrap_or("").to_string();
 
         events.push(ResetEvent {
             fingerprint: compact_fingerprint(&source.name, &raw_id),
@@ -120,7 +136,7 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             event_kind,
             scope: String::new(),
             confidence,
-            attribution: String::new(),
+            attribution,
             published_is_fallback,
             match_reasons: reasons,
             extra: Map::new(),

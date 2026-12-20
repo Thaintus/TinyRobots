@@ -66,6 +66,12 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let event_kind_raw = obj
+            .get("eventKind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         let phase = obj
             .get("phase")
             .and_then(|v| v.as_str())
@@ -79,12 +85,12 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             .trim()
             .to_ascii_lowercase();
 
-        let event_kind = if !phase.is_empty() {
-            phase.clone()
-        } else if !status.is_empty() {
-            status.clone()
+        let event_kind = if !event_kind_raw.is_empty() {
+            event_kind_raw
         } else if !kind.is_empty() {
             kind.clone()
+        } else if !phase.is_empty() {
+            phase.clone()
         } else {
             "announcement".to_string()
         };
@@ -93,6 +99,12 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             if !allow.iter().any(|k| k == &event_kind) {
                 continue;
             }
+        }
+        // Avoid delayed false-alarm alerts when an older scheduled window ages out to missed/expired
+        if !opt_bool(source, "include_missed", false)
+            && matches!(status.as_str(), "missed" | "expired")
+        {
+            continue;
         }
 
         let fulfilled_by = obj
@@ -132,8 +144,9 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
         let scope = scope_parts.join(" · ");
 
         let title = clean_text(
-            obj.get("title")
+            obj.get("operativeSentence")
                 .and_then(|v| v.as_str())
+                .or_else(|| obj.get("title").and_then(|v| v.as_str()))
                 .or_else(|| obj.get("summary").and_then(|v| v.as_str()))
                 .unwrap_or("Codex 额度重置动态"),
             200,
@@ -149,7 +162,7 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             .get("publicNote")
             .and_then(|v| v.as_str())
             .map(|s| clean_text(s, 180))
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !summary.contains(s.as_str()))
         {
             if !summary.is_empty() {
                 summary.push_str(&format!("（备注：{note}）"));

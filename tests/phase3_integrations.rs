@@ -145,6 +145,52 @@ fn test_matcher_rules_and_url_normalization() {
         match_reset_announcement("Antigravity 额度用完了掉得太快", "", Tier::Community, None);
     assert!(!rant.matched);
 
+    // 2b. Official Tibo shorthand phrases (Dec 19 & Dec 20 real tweets)
+    let tibo_sched = match_reset_announcement(
+        "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
+        "",
+        Tier::Official,
+        Some(Product::Codex),
+    );
+    assert!(
+        tibo_sched.matched
+            && tibo_sched.product == Product::Codex
+            && tibo_sched.confidence == Confidence::High
+    );
+    let tibo_done = match_reset_announcement(
+        "Back to 100%. What will you do this weekend?",
+        "",
+        Tier::Official,
+        Some(Product::Codex),
+    );
+    assert!(
+        tibo_done.matched
+            && tibo_done.product == Product::Codex
+            && tibo_done.confidence == Confidence::High
+    );
+    // "Back to 100%" must NOT false-positive on Community feeds
+    assert!(
+        !match_reset_announcement(
+            "My laptop battery is back to 100% after replacing it",
+            "",
+            Tier::Community,
+            Some(Product::Codex),
+        )
+        .matched
+    );
+    // Casual non-reset Tibo tweets must NOT match
+    for casual in [
+        "🤐",
+        "What do you mean 6.3 Astra is cooked.",
+        "Interesting",
+        "Try harder",
+    ] {
+        assert!(
+            !match_reset_announcement(casual, "", Tier::Official, Some(Product::Codex)).matched,
+            "unexpected match for casual tweet: {casual}"
+        );
+    }
+
     // 3. Tweet ID & URL canonicalization
     assert_eq!(
         extract_tweet_id(&["https://fxtwitter.com/thsottiaux/status/1987654321098765?s=20"]),
@@ -240,20 +286,38 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
                     "items": [
                         {
                             "id": "rb1",
-                            "phase": "completed",
+                            "phase": "action_claimed",
+                            "eventKind": "completed",
                             "status": "resolved",
                             "scope": "all",
-                            "title": "Codex Reset Complete",
+                            "operativeSentence": "Reset landed.",
                             "summary": "All users reset",
                             "announcedAt": Utc::now().to_rfc3339(),
                             "sources": [{"url": "https://x.com/thsottiaux/status/999888777666555"}]
                         },
                         {
                             "id": "rb_sched",
-                            "phase": "scheduled",
+                            "phase": "official_intent",
+                            "eventKind": "scheduled",
                             "status": "fulfilled",
                             "fulfilledBy": "rb1",
-                            "title": "Scheduled Reset",
+                            "operativeSentence": "Reset lands by 8pm PST.",
+                            "announcedAt": Utc::now().to_rfc3339()
+                        },
+                        {
+                            "id": "rb_policy",
+                            "phase": "action_claimed",
+                            "eventKind": "policy_change",
+                            "status": "recorded",
+                            "summary": "3X usage in paid plans",
+                            "announcedAt": Utc::now().to_rfc3339()
+                        },
+                        {
+                            "id": "rb_missed",
+                            "phase": "official_intent",
+                            "eventKind": "scheduled",
+                            "status": "missed",
+                            "summary": "Expired scheduled window",
                             "announcedAt": Utc::now().to_rfc3339()
                         }
                     ]
@@ -351,7 +415,12 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
     let r2 = fetch_source(&client, &s_ag, Some(&st_with_etag), true, 10.0).await;
     assert!(r2.not_modified);
 
-    // 2. Test ResetBeacon fulfilledBy fingerprint, AIHot null publishedAt, RSS DOCTYPE, V2EX, JsonApi
+    // 2. Test ResetBeacon eventKind (NOT phase!) + include_event_kinds + missed filter + fulfilledBy fingerprint
+    let mut rb_opts = Map::new();
+    rb_opts.insert(
+        "include_event_kinds".into(),
+        json!(["intent", "scheduled", "completed"]),
+    );
     let s_rb = SourceConfig {
         name: "resetbeacon".into(),
         label: "RB".into(),
@@ -360,7 +429,7 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
         enabled: true,
         interval_seconds: 60,
         url: format!("{base}/rb"),
-        options: Map::new(),
+        options: rb_opts,
     };
     let r_rb = fetch_source(&client, &s_rb, None, false, 10.0).await;
     assert_eq!(r_rb.events.len(), 2);
@@ -368,6 +437,7 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
         r_rb.events[0].fingerprint,
         "resetbeacon:rb1:completed:resolved"
     );
+    assert_eq!(r_rb.events[0].title, "Reset landed.");
     assert_eq!(r_rb.events[1].fingerprint, "resetbeacon:rb_sched");
 
     let s_ah = SourceConfig {

@@ -122,11 +122,11 @@ sources:
     );
     assert!(cfg.behavior.quiet_window().unwrap().is_some());
 
-    // Load real repo config.example.yaml (16 sources)
+    // Load real repo config.example.yaml (17 sources)
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
     let mut clean_env = HashMap::new();
     let ex_cfg = load_config_with_env(&example_path, &mut clean_env).unwrap();
-    assert_eq!(ex_cfg.sources.len(), 16);
+    assert_eq!(ex_cfg.sources.len(), 17);
     assert_eq!(ex_cfg.app.timezone, "Asia/Shanghai");
 
     // Duplicate source name rejected

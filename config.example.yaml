@@ -124,6 +124,24 @@ sources:
       - "credit_granted"
       # - "policy_change"
 
+  - name: "resetbeacon_x_evidence"
+    label: "Tibo 官方推文流 (Reset Beacon)"
+    type: "json_api"
+    tier: "official"
+    enabled: true
+    interval_seconds: 60
+    url: "https://resetbeacon.com/api/v1/evidence?limit=20"
+    default_product: "codex"
+    items_path: "items"
+    id_field: "sourceId"
+    title_field: "textFull"
+    summary_field: "textFull"
+    url_field: "sourceUrl"
+    time_field: "sourceTimestamp"
+    author_field: "authorHandle"
+    attribution: "Reset Beacon"
+    skip_keyword_filter: false
+
   - name: "codexreset_in"
     label: "Codex Reset Tracker (备用专源)"
     type: "json_api"

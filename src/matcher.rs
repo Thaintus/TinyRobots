@@ -15,6 +15,7 @@ struct MatcherRegexes {
     codex: Regex,
     antigravity: Regex,
     strong_phrases: Vec<(&'static str, Regex)>,
+    official_strong_phrases: Vec<(&'static str, Regex)>,
     generic_action: Regex,
     quota_context: Regex,
     global_signal: Regex,
@@ -45,6 +46,14 @@ fn rx() -> &'static MatcherRegexes {
             (
                 "en_reset_again",
                 Regex::new(r"(?i)\b(?:reset(?:ting)?\s+again|reset\s+is\s+(?:done|complete|live|rolling\s+out))\b").unwrap(),
+            ),
+            (
+                "en_reset_landing",
+                Regex::new(r"(?i)\breset\s+land(?:s|ed|ing)\b").unwrap(),
+            ),
+            (
+                "en_we_reset",
+                Regex::new(r"(?i)\bwe\s+reset(?:\s+again)?\b").unwrap(),
             ),
             (
                 "zh_global_reset",
@@ -80,6 +89,17 @@ fn rx() -> &'static MatcherRegexes {
             ),
         ];
 
+        let official_strong_phrases = vec![
+            (
+                "en_official_back_100",
+                Regex::new(r"(?i)\bback\s+to\s+100%").unwrap(),
+            ),
+            (
+                "en_official_reset_live",
+                Regex::new(r"(?i)\breset\s+(?:is\s+)?(?:live|done|complete|out)\b").unwrap(),
+            ),
+        ];
+
         MatcherRegexes {
             tag: Regex::new(r"<[^>]+>").unwrap(),
             ws: Regex::new(r"\s+").unwrap(),
@@ -95,6 +115,7 @@ fn rx() -> &'static MatcherRegexes {
             )
             .unwrap(),
             strong_phrases,
+            official_strong_phrases,
             generic_action: Regex::new(
                 r"(?i)(?:\breset(?:ting|s)?\b|\brefresh(?:ed|ing)?\b|\brefill(?:ed|ing)?\b|重置|清零|回满|补偿|翻倍|双倍)",
             )
@@ -298,12 +319,19 @@ pub fn match_reset_announcement(
         .filter(|(_, pat)| pat.is_match(title))
         .map(|(name, _)| *name)
         .collect();
-    let strong_hits: Vec<&str> = r
+    let mut strong_hits: Vec<&str> = r
         .strong_phrases
         .iter()
         .filter(|(_, pat)| pat.is_match(&combined))
         .map(|(name, _)| *name)
         .collect();
+    if tier == Tier::Official {
+        for (name, pat) in &r.official_strong_phrases {
+            if pat.is_match(&combined) {
+                strong_hits.push(*name);
+            }
+        }
+    }
     let title_has_action = r.generic_action.is_match(title);
     let title_has_quota = r.quota_context.is_match(title);
     let has_action = r.generic_action.is_match(&combined);
