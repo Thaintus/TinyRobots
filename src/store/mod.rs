@@ -64,6 +64,8 @@ const DAILY_MOODS_WORK: &[&str] = &[
     "今天莫名心情不错，想跟人唠两句闲嗑",
     "今天有点想摆烂，全靠干饭撑着",
     "今天脑子还挺清醒，偶尔想皮一下",
+    "今天节奏慢悠悠的，懒得跟琐事较劲",
+    "今天精神头还行，适合边听歌边混过去",
 ];
 const DAILY_FOODS: &[&str] = &[
     "红烧牛肉面加煎蛋",
@@ -78,6 +80,14 @@ const DAILY_FOODS: &[&str] = &[
     "葱油拌面配卤蛋",
     "鲜虾云吞面",
     "柠檬茶配炸鸡",
+    "酸菜鱼米饭",
+    "铁板鱿鱼配炒饭",
+    "沙县蒸饺配拌面",
+    "螺蛳粉加炸蛋",
+    "煎饼果子加薄脆",
+    "煲仔饭锅巴",
+    "关东煮配饭团",
+    "椒麻鸡拌面",
 ];
 const DAILY_PLANS_WORK: &[&str] = &[
     "下班窝着刷两集剧",
@@ -86,13 +96,31 @@ const DAILY_PLANS_WORK: &[&str] = &[
     "晚上打两把轻松小游戏",
     "戴耳机听歌发会儿呆",
     "晚上早点洗漱追点老番",
+    "回家顺手把收藏夹里的视频清一清",
+    "晚上去买点水果窝沙发上吃",
 ];
 const DAILY_PLANS_WEEKEND: &[&str] = &[
     "下午补个回笼觉",
     "瘫着把囤的剧和视频清一清",
-    "出门晃悠买杯冰奶茶",
+    "出门晃悠买杯冰饮晒太阳",
     "宅家打游戏听歌摆烂",
     "顺手把桌角杂物归置一下再躺平",
+    "找部老电影配零食慢悠悠看",
+    "傍晚出门散个步顺便觅食",
+];
+const DAILY_MICRO_EVENTS: &[&str] = &[
+    "刚刷到个笑死人的沙雕视频",
+    "顺手把桌面乱七八糟的数据线理顺了",
+    "刚才发呆盯了会儿窗外",
+    "耳机里循环到一首老歌还挺上头",
+    "刚泡了杯热茶差点烫到嘴",
+    "楼下路过一只圆滚滚的流浪猫",
+    "手机电量常年徘徊在 30% 边缘",
+    "刚清理了一波攒了好久的截图",
+    "本来想早睡结果昨晚又多刷了半小时",
+    "刚伸了个大懒腰骨头嘎嘣响",
+    "今天风声听着有点大",
+    "刚把待办清单划掉一项成就感拉满",
 ];
 
 impl Store {
@@ -418,6 +446,14 @@ impl Store {
             ("summary_through_id", "ALTER TABLE memory_cursor ADD COLUMN summary_through_id INTEGER NOT NULL DEFAULT 0"),
             ("persona_note", "ALTER TABLE memory_cursor ADD COLUMN persona_note TEXT NOT NULL DEFAULT ''"),
             ("affinity", &aff_sql),
+            (
+                "checkin_enabled",
+                "ALTER TABLE memory_cursor ADD COLUMN checkin_enabled INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "last_checkin_at",
+                "ALTER TABLE memory_cursor ADD COLUMN last_checkin_at TEXT NOT NULL DEFAULT ''",
+            ),
         ];
         Self::apply_additive_migrations(conn, "memory_cursor", cur_migrations)?;
 
@@ -583,7 +619,8 @@ impl Store {
             let m = moods[rng.random_range(0..moods.len())];
             let f = DAILY_FOODS[rng.random_range(0..DAILY_FOODS.len())];
             let p = plans[rng.random_range(0..plans.len())];
-            text = format!("{m}；今天嘴馋{f}；打算{p}。");
+            let ev = DAILY_MICRO_EVENTS[rng.random_range(0..DAILY_MICRO_EVENTS.len())];
+            text = format!("{m}；{ev}；今天嘴馋{f}；打算{p}。");
             if text != avoid {
                 return text;
             }

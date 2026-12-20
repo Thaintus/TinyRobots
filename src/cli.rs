@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use tracing::info;
 
 use crate::config::load_config;
+use crate::eval::{print_eval_report, run_live_eval, run_offline_checks, EvalSuite};
 use crate::formatter::{format_event_message, format_latest_digest, format_local_time};
 use crate::models::{Product, PushTarget, TargetType};
 use crate::qq::webhook_bot::create_standalone_webhook_app;
@@ -76,6 +77,27 @@ impl From<TargetTypeArg> for TargetType {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EvalSuiteArg {
+    All,
+    Qa,
+    Memory,
+    Human,
+    New,
+}
+
+impl From<EvalSuiteArg> for EvalSuite {
+    fn from(v: EvalSuiteArg) -> Self {
+        match v {
+            EvalSuiteArg::All => EvalSuite::All,
+            EvalSuiteArg::Qa => EvalSuite::Qa,
+            EvalSuiteArg::Memory => EvalSuite::Memory,
+            EvalSuiteArg::Human => EvalSuite::Human,
+            EvalSuiteArg::New => EvalSuite::New,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Run background monitoring loop, QQ bot gateway, and Web Admin Console
@@ -123,9 +145,42 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Run isolated model evaluation suite (Q&A, Memory, Human-likeness, New features)
+    Eval {
+        #[arg(long, value_enum, default_value = "all")]
+        suite: EvalSuiteArg,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Run deterministic zero-network offline engine checks only
+        #[arg(long)]
+        offline: bool,
+        /// Emit report as formatted JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub async fn run_cli(cli: Cli) -> i32 {
+    if let Commands::Eval {
+        offline: true,
+        json,
+        ..
+    } = &cli.command
+    {
+        let rep = run_offline_checks();
+        if *json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            print_eval_report(&rep);
+        }
+        return if rep.passed == rep.total { 0 } else { 1 };
+    }
+
     let cfg = match load_config(&cli.config) {
         Ok(c) => c,
         Err(err) => {
@@ -348,6 +403,46 @@ pub async fn run_cli(cli: Cli) -> i32 {
                 0
             } else {
                 1
+            }
+        }
+        Commands::Eval {
+            suite,
+            provider,
+            model,
+            offline,
+            json,
+        } => {
+            let report_res = if offline {
+                Ok(run_offline_checks())
+            } else {
+                run_live_eval(
+                    &service,
+                    suite.into(),
+                    provider.as_deref(),
+                    model.as_deref(),
+                )
+                .await
+            };
+            match report_res {
+                Ok(rep) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        print_eval_report(&rep);
+                    }
+                    if offline && rep.passed < rep.total {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                Err(err) => {
+                    eprintln!("评测失败：{err}");
+                    1
+                }
             }
         }
         Commands::Run {

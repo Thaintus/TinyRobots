@@ -225,6 +225,7 @@ cargo build --release
 | `tinyrobots latest [--product all\|codex\|antigravity] [--limit 8] [--urls]` | 查看数据库中最近的额度重置记录 |
 | `tinyrobots status` | 查看配置摘要、SQLite/FTS5 状态、推送目标与各源健康度 |
 | `tinyrobots test-push [--target-type c2c\|group\|channel] [--target-id <id>] [-m <text>] [--dry-run]` | 向指定或全部已订阅目标发送测试消息 |
+| `tinyrobots eval [--suite all\|qa\|memory\|human\|new] [--provider <name>] [--model <id>] [--offline] [--json]` | 在完全隔离的临时库中运行标准评测（问答、记忆、活人感、网页/联网/惦记），不污染真实数据 |
 
 ---
 
@@ -255,6 +256,8 @@ cargo build --release
 | `/draw <描述>` | `/img`、`画图`、`生图` | 调用图像模型生成图片 |
 | `/edit <修改说明>` | `改图`、`修图` | 基于当前附带图片或 3 分钟内发过的图片进行二次编辑 |
 | `/weather <地址> [每天\|仅雨雪] [HH:MM]` | `/天气`、`天气提醒` | 查询区级实时天气，并开启/修改/关闭定时天气提醒 |
+| `/checkin [on\|off\|状态]` | `/惦记`、`主动关心`、`惦记开关` | 开启/关闭基于待跟进日记的克制主动惦记（白天静默外触发、冷却 ≥ 36h） |
+| `/nick <昵称\|清除>` | `/昵称`、`改昵称` | 在群聊中设置自己的专属称呼，辅助群聊认人与分人记忆 |
 | `/clear` | `/new`、`清空对话`、`新对话` | 清空当前上下文记忆，开启新对话（保留已沉淀的长期记忆） |
 | `/id` | `openid` | 查看当前会话的 QQ OpenID |
 | `/help` | `/start`、`帮助`、`菜单` | 显示指令帮助清单 |

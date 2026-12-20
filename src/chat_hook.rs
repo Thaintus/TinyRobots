@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::media::ImageInput;
-use crate::models::ChatMessage;
+use crate::models::{ChatMessage, UserMemory};
 use crate::weather::WeatherReport;
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +66,14 @@ pub trait ChatBackend: Send + Sync {
         enabled: bool,
         fallback: &str,
     ) -> String;
+
+    async fn compose_proactive_checkin(
+        &self,
+        _session_key: &str,
+        _episode: &UserMemory,
+    ) -> Option<String> {
+        None
+    }
 
     fn get_recent_images(&self, session_key: &str) -> Vec<ImageInput>;
     fn clear_recent_images(&self, session_key: Option<&str>);

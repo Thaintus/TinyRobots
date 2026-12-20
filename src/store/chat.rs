@@ -264,6 +264,22 @@ impl Store {
         Ok(labels)
     }
 
+    pub fn get_session_label(&self, session_key: &str) -> StoreResult<Option<String>> {
+        let skey = session_key.trim();
+        if skey.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn();
+        let lbl: Option<String> = conn
+            .query_row(
+                "SELECT label FROM session_labels WHERE session_key = ?",
+                params![skey],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(lbl.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+    }
+
     pub fn set_session_label(&self, session_key: &str, label: &str) -> StoreResult<String> {
         let skey = session_key.trim();
         let clean = truncate_chars(&collapse_whitespace(label), 60);
@@ -1569,5 +1585,142 @@ impl Store {
             episodes: ep_candidates,
             messages: msgs_out,
         })
+    }
+
+    // -------------------- Opt-In Proactive Follow-Up Check-Ins --------------------
+
+    pub fn get_checkin_status(&self, session_key: &str) -> StoreResult<(bool, String, usize)> {
+        let skey = session_key.trim();
+        if skey.is_empty() {
+            return Ok((false, String::new(), 0));
+        }
+        let conn = self.lock_conn();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT checkin_enabled, last_checkin_at FROM memory_cursor WHERE session_key = ?",
+                params![skey],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (enabled, last_at) = row
+            .map(|(en, ts)| (en != 0, ts))
+            .unwrap_or((false, String::new()));
+        let pending_followups: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM user_memories WHERE session_key = ? AND kind = 'episode' AND archived = 0 AND follow_up = 1",
+            params![skey],
+            |r| r.get(0),
+        )?;
+        Ok((enabled, last_at, pending_followups.max(0) as usize))
+    }
+
+    pub fn set_checkin_enabled(&self, session_key: &str, enabled: bool) -> StoreResult<bool> {
+        let skey = session_key.trim();
+        if skey.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock_conn();
+        let val = if enabled { 1 } else { 0 };
+        conn.execute(
+            "
+            INSERT INTO memory_cursor (session_key, checkin_enabled)
+            VALUES (?, ?)
+            ON CONFLICT(session_key) DO UPDATE SET checkin_enabled = excluded.checkin_enabled
+            ",
+            params![skey, val],
+        )?;
+        Ok(enabled)
+    }
+
+    pub fn list_due_proactive_checkins(
+        &self,
+        tz_name: &str,
+        min_idle_hours: i64,
+        min_cooldown_hours: i64,
+        now: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> StoreResult<Vec<(String, UserMemory)>> {
+        let now_utc = now.unwrap_or_else(Utc::now);
+        let local_today = now_utc.with_timezone(&get_zone(tz_name)).date_naive();
+        let today_str = local_today.format("%Y-%m-%d").to_string();
+        let earliest_ep_date = (local_today - Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        let idle_cutoff = iso_utc(now_utc - Duration::hours(min_idle_hours.max(1)));
+        let cd_cutoff = iso_utc(now_utc - Duration::hours(min_cooldown_hours.max(1)));
+
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "
+            SELECT c.session_key
+            FROM memory_cursor c
+            WHERE c.checkin_enabled = 1
+              AND (c.last_checkin_at = '' OR c.last_checkin_at <= ?)
+              AND COALESCE((SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_key = c.session_key), '') <= ?
+            ORDER BY c.last_checkin_at ASC
+            LIMIT ?
+            ",
+        )?;
+        let skeys: Vec<String> = stmt
+            .query_map(
+                params![cd_cutoff, idle_cutoff, (limit.clamp(1, 10) * 2) as i64],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_, _>>()?;
+
+        let mut out = Vec::new();
+        for skey in skeys {
+            let ep: Option<UserMemory> = conn
+                .query_row(
+                    "
+                    SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at
+                    FROM user_memories
+                    WHERE session_key = ?
+                      AND kind = 'episode'
+                      AND archived = 0
+                      AND follow_up = 1
+                      AND event_date != ''
+                      AND event_date <= ?
+                      AND event_date >= ?
+                    ORDER BY event_date DESC, id DESC
+                    LIMIT 1
+                    ",
+                    params![skey, today_str, earliest_ep_date],
+                    row_to_memory,
+                )
+                .optional()?;
+            if let Some(item) = ep {
+                out.push((skey, item));
+                if out.len() >= limit.max(1) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_checkin_sent(
+        &self,
+        session_key: &str,
+        episode_id: i64,
+        now: Option<DateTime<Utc>>,
+    ) -> StoreResult<()> {
+        let skey = session_key.trim();
+        let ts = iso_utc(now.unwrap_or_else(Utc::now));
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "
+            INSERT INTO memory_cursor (session_key, checkin_enabled, last_checkin_at)
+            VALUES (?, 1, ?)
+            ON CONFLICT(session_key) DO UPDATE SET last_checkin_at = excluded.last_checkin_at
+            ",
+            params![skey, ts],
+        )?;
+        tx.execute(
+            "UPDATE user_memories SET follow_up = 0, updated_at = ? WHERE id = ? AND session_key = ?",
+            params![ts, episode_id, skey],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 }

@@ -178,3 +178,83 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
     }
     truncate_qq(&lines.join("\n"), MAX_QQ_TEXT_LEN)
 }
+
+/// Convert Markdown-flavored LLM output into clean, phone-readable plain text for QQ `msg_type=0`.
+/// Preserves technical commands/code clearly without raw `###`, `**`, `` ` ``, or triple-backtick fences.
+pub fn render_qq_plain_text(text: &str) -> String {
+    static HEADING_RE: OnceLock<Regex> = OnceLock::new();
+    static BOLD_STAR_RE: OnceLock<Regex> = OnceLock::new();
+    static BOLD_UNDER_RE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_CODE_RE: OnceLock<Regex> = OnceLock::new();
+    static MD_LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static LIST_RE: OnceLock<Regex> = OnceLock::new();
+    static HR_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let heading_re =
+        HEADING_RE.get_or_init(|| Regex::new(r"^\s*#{1,6}\s+(.+?)\s*#*$").expect("regex"));
+    let bold_star_re =
+        BOLD_STAR_RE.get_or_init(|| Regex::new(r"\*\*([^*\n]+?)\*\*").expect("regex"));
+    let bold_under_re = BOLD_UNDER_RE.get_or_init(|| {
+        Regex::new(r"(^|[\s，。！？；：(\[（【])__((?:[^_\n]|_[^_\n])+?)__").expect("regex")
+    });
+    let inline_code_re = INLINE_CODE_RE.get_or_init(|| Regex::new(r"`([^`\n]+?)`").expect("regex"));
+    let md_link_re = MD_LINK_RE
+        .get_or_init(|| Regex::new(r"\[([^\]\n]+?)\]\((https?://[^)\s]+)\)").expect("regex"));
+    let list_re = LIST_RE.get_or_init(|| Regex::new(r"^(\s*)[-*]\s+").expect("regex"));
+    let hr_re = HR_RE.get_or_init(|| Regex::new(r"^\s*[-*_]{3,}\s*$").expect("regex"));
+    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("regex"));
+
+    let normalized = text.replace("\r\n", "\n");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_fence {
+                in_fence = true;
+                let lang = rest.trim();
+                if !lang.is_empty() && lang.len() <= 20 {
+                    out_lines.push(format!("〔{lang}〕"));
+                }
+            } else {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            if raw_line.trim().is_empty() {
+                out_lines.push(String::new());
+            } else {
+                out_lines.push(format!("  {raw_line}"));
+            }
+            continue;
+        }
+
+        if hr_re.is_match(raw_line) {
+            out_lines.push("────────".to_string());
+            continue;
+        }
+
+        let mut line = if let Some(caps) = heading_re.captures(raw_line) {
+            format!("【{}】", caps[1].trim())
+        } else {
+            list_re.replace(raw_line, "$1• ").into_owned()
+        };
+
+        // Strip markdown links first so bare URLs don't trigger QQ url rejection
+        line = md_link_re.replace_all(&line, "$1").into_owned();
+        // Strip bold markers cleanly without harming snake_case identifiers
+        line = bold_star_re.replace_all(&line, "$1").into_owned();
+        line = bold_under_re.replace_all(&line, "$1$2").into_owned();
+        // Unwrap inline backticks
+        line = inline_code_re.replace_all(&line, "$1").into_owned();
+        out_lines.push(line.trim_end().to_string());
+    }
+
+    multi_nl_re
+        .replace_all(&out_lines.join("\n"), "\n\n")
+        .trim()
+        .to_string()
+}

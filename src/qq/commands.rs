@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::formatter::{format_latest_digest, format_local_time, get_zone};
+use crate::formatter::{format_latest_digest, format_local_time, get_zone, render_qq_plain_text};
 use crate::media::{
     download_image_as_input, looks_like_image_attachment, normalize_attachment_url,
     should_recall_recent_image, ImageInput, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
@@ -37,6 +37,8 @@ const DRAW_CMDS: &[&str] = &[
     "/draw", "/img", "/paint", "/画图", "画图", "生图", "/edit", "改图", "修图",
 ];
 const WEATHER_CMDS: &[&str] = &["/weather", "/天气", "天气提醒"];
+const CHECKIN_CMDS: &[&str] = &["/checkin", "/惦记", "主动关心", "惦记开关"];
+const NICK_CMDS: &[&str] = &["/nick", "/昵称", "改昵称"];
 const CLEAR_CMDS: &[&str] = &["/clear", "/new", "/reset", "清空对话", "新对话", "重置对话"];
 const TEXT_ONLY_CMDS: &[&str] = &[
     "/help",
@@ -72,6 +74,13 @@ const TEXT_ONLY_CMDS: &[&str] = &[
     "/weather",
     "/天气",
     "天气提醒",
+    "/checkin",
+    "/惦记",
+    "主动关心",
+    "惦记开关",
+    "/nick",
+    "/昵称",
+    "改昵称",
     "/clear",
     "/new",
     "/reset",
@@ -92,6 +101,8 @@ pub const HELP_TEXT: &str = concat!(
     "• /save [标签] — 收藏表情包到斗图库（带图或发图后 3 分钟内发）\n",
     "• /draw <描述> — AI 画图（带图或发图后 3 分钟内发 /edit 可改图）\n",
     "• /weather <地址> [每天|仅雨雪] [HH:MM] — 开启/查询天气提醒\n",
+    "• /checkin [on|off|状态] — 开启/关闭基于日记的克制主动惦记\n",
+    "• /nick <昵称> — 群聊中设置自己的专属称呼（群聊认人）\n",
     "• /clear — 清空当前对话记忆（开启新对话）\n",
     "• /id — 查看当前会话 OpenID\n",
     "• /help — 查看帮助"
@@ -112,6 +123,8 @@ pub struct IncomingMessage {
     pub msg_id: String,
     pub attachments: Vec<AttachmentInfo>,
     pub message_type: i64,
+    pub sender_id: String,
+    pub sender_name: String,
 }
 
 #[derive(Debug, Default)]
@@ -365,12 +378,54 @@ pub fn parse_incoming_message(payload: &Value) -> Option<IncomingMessage> {
         }
     }
 
+    let author = d.get("author");
+    let sender_id = match ev_type {
+        "C2C_MESSAGE_CREATE" => author
+            .and_then(|a| a.get("user_openid").or_else(|| a.get("id")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "GROUP_AT_MESSAGE_CREATE" | "GROUP_MESSAGE_CREATE" => author
+            .and_then(|a| {
+                a.get("member_openid")
+                    .or_else(|| a.get("id"))
+                    .or_else(|| a.get("user_openid"))
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        _ => author
+            .and_then(|a| {
+                a.get("id")
+                    .or_else(|| a.get("member_openid"))
+                    .or_else(|| a.get("user_openid"))
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    };
+    let sender_name = d
+        .get("member")
+        .and_then(|m| m.get("nick"))
+        .or_else(|| author.and_then(|a| a.get("nick")))
+        .or_else(|| author.and_then(|a| a.get("username")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 24))
+        .unwrap_or_default();
+
     Some(IncomingMessage {
         target,
         text: decoded,
         msg_id,
         attachments,
         message_type,
+        sender_id,
+        sender_name,
     })
 }
 
@@ -474,12 +529,42 @@ impl CommandHandler {
                     }
                 }
             }
-            self.process_and_reply(msg.target, &msg.text, &msg.attachments, &msg.msg_id)
-                .await;
+            self.process_and_reply(
+                msg.target,
+                &msg.text,
+                &msg.attachments,
+                &msg.msg_id,
+                &msg.sender_id,
+                &msg.sender_name,
+                false,
+            )
+            .await;
             return;
         }
 
         // Merge into per-session debounce batch
+        let speaker_line = if !msg.text.trim().is_empty() {
+            self.format_group_speaker_line(
+                &msg.target,
+                &msg.sender_id,
+                &msg.sender_name,
+                msg.text.trim(),
+            )
+        } else if !msg.attachments.is_empty()
+            && matches!(
+                msg.target.target_type,
+                TargetType::Group | TargetType::Channel
+            )
+        {
+            self.format_group_speaker_line(
+                &msg.target,
+                &msg.sender_id,
+                &msg.sender_name,
+                "（发了一张图片）",
+            )
+        } else {
+            String::new()
+        };
         let (should_flush_now, wait_gen) = {
             let mut batches = self.debounce_batches.lock().await;
             let batch = batches
@@ -496,8 +581,8 @@ impl CommandHandler {
             if let Some(h) = batch.waiter.take() {
                 h.abort();
             }
-            if !msg.text.trim().is_empty() {
-                batch.texts.push(msg.text.trim().to_string());
+            if !speaker_line.is_empty() {
+                batch.texts.push(speaker_line);
             }
             for att in msg.attachments {
                 if batch.attachments.len() < MAX_IMAGES_PER_MESSAGE * 2 {
@@ -542,30 +627,104 @@ impl CommandHandler {
             return;
         };
         let merged_text = batch.texts.join("\n");
+        let already_prefixed = matches!(
+            batch.target.target_type,
+            TargetType::Group | TargetType::Channel
+        );
         self.process_and_reply(
             batch.target,
             &merged_text,
             &batch.attachments,
             &batch.latest_msg_id,
+            "",
+            "",
+            already_prefixed,
         )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_and_reply(
         &self,
         target: PushTarget,
         text: &str,
         attachments: &[AttachmentInfo],
         msg_id: &str,
+        sender_id: &str,
+        sender_name: &str,
+        already_prefixed: bool,
     ) {
         let mut meta = ReplyMeta::default();
         let reply = self
-            .handle_command(&target, text, attachments, &mut meta)
+            .handle_command_with_sender(
+                &target,
+                text,
+                attachments,
+                sender_id,
+                sender_name,
+                already_prefixed,
+                &mut meta,
+            )
             .await;
         if reply.is_empty() && meta.meme_id.is_none() && meta.meme_bytes.is_none() {
             return;
         }
         self.send_reply_safe(&target, &reply, msg_id, meta).await;
+    }
+
+    fn member_label_key(target: &PushTarget, sender_id: &str) -> String {
+        format!("member:{}:{}", target.target_id.trim(), sender_id.trim())
+    }
+
+    pub fn resolve_group_speaker_label(
+        &self,
+        target: &PushTarget,
+        sender_id: &str,
+        sender_name: &str,
+    ) -> Option<String> {
+        if !matches!(target.target_type, TargetType::Group | TargetType::Channel) {
+            return None;
+        }
+        let sid = sender_id.trim();
+        if !sid.is_empty() {
+            let key = Self::member_label_key(target, sid);
+            if let Ok(Some(nick)) = self.service.store.get_session_label(&key) {
+                return Some(nick);
+            }
+        }
+        let sname = sender_name.trim();
+        if !sname.is_empty() {
+            return Some(truncate_chars(sname, 20));
+        }
+        if !sid.is_empty() {
+            let chars: Vec<char> = sid.chars().collect();
+            let suffix: String = if chars.len() > 4 {
+                chars[chars.len() - 4..].iter().collect()
+            } else {
+                sid.to_string()
+            };
+            return Some(format!("成员-{suffix}"));
+        }
+        None
+    }
+
+    fn format_group_speaker_line(
+        &self,
+        target: &PushTarget,
+        sender_id: &str,
+        sender_name: &str,
+        text: &str,
+    ) -> String {
+        let clean = text.trim();
+        if let Some(label) = self.resolve_group_speaker_label(target, sender_id, sender_name) {
+            if clean.is_empty() {
+                format!("[发言人: {label}]")
+            } else {
+                format!("[发言人: {label}] {clean}")
+            }
+        } else {
+            clean.to_string()
+        }
     }
 
     async fn download_image_attachments(
@@ -616,6 +775,21 @@ impl CommandHandler {
         target: &PushTarget,
         text: &str,
         attachments: &[AttachmentInfo],
+        out_meta: &mut ReplyMeta,
+    ) -> String {
+        self.handle_command_with_sender(target, text, attachments, "", "", false, out_meta)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_command_with_sender(
+        &self,
+        target: &PushTarget,
+        text: &str,
+        attachments: &[AttachmentInfo],
+        sender_id: &str,
+        sender_name: &str,
+        already_prefixed: bool,
         out_meta: &mut ReplyMeta,
     ) -> String {
         let raw = text.trim();
@@ -835,6 +1009,16 @@ impl CommandHandler {
                 return reply;
             }
 
+            // 13b. /checkin (Item 4: opt-in proactive follow-up check-in)
+            if CHECKIN_CMDS.contains(&first_low.as_str()) {
+                return self.handle_checkin_cmd(&session_key, rest_arg);
+            }
+
+            // 13c. /nick (Item 6: group member display nickname)
+            if NICK_CMDS.contains(&first_low.as_str()) {
+                return self.handle_nick_cmd(target, sender_id, sender_name, rest_arg);
+            }
+
             // 14. Unknown slash command
             if raw.starts_with('/') {
                 return "未识别的指令。发送 /help 查看可用命令，或直接发送文字/图片与我聊天。"
@@ -842,9 +1026,118 @@ impl CommandHandler {
             }
         }
 
-        // Natural multimodal chat
-        self.handle_natural_chat(&session_key, raw, attachments, out_meta)
+        // Natural multimodal chat (with group speaker attribution when applicable)
+        let chat_input = if already_prefixed {
+            raw.to_string()
+        } else if !raw.is_empty() {
+            self.format_group_speaker_line(target, sender_id, sender_name, raw)
+        } else if !attachments.is_empty()
+            && matches!(target.target_type, TargetType::Group | TargetType::Channel)
+        {
+            self.format_group_speaker_line(target, sender_id, sender_name, "（发了一张图片）")
+        } else {
+            String::new()
+        };
+        self.handle_natural_chat(&session_key, &chat_input, attachments, out_meta)
             .await
+    }
+
+    fn handle_checkin_cmd(&self, session_key: &str, rest_arg: &str) -> String {
+        let low = rest_arg.trim().to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "on" | "开启" | "开" | "1" | "true" | "启用" | "打开"
+        ) {
+            return match self.service.store.set_checkin_enabled(session_key, true) {
+                Ok(_) => {
+                    let mem_on = self
+                        .service
+                        .store
+                        .get_chat_settings()
+                        .map(|s| s.memory_enabled)
+                        .unwrap_or(true);
+                    let suffix = if mem_on {
+                        ""
+                    } else {
+                        "\n（提示：当前长期记忆开关为关闭状态，建议在控制台开启以便自动提取待跟进事项）"
+                    };
+                    format!(
+                        "已开启【克制主动惦记】。你之后聊到需要跟进的事（面试、看病、考试等），我会在合适时间主动轻问一句（白天 10:00–21:30、静默时段不打扰、间隔至少 36 小时）。发 /checkin off 可随时关闭。{suffix}"
+                    )
+                }
+                Err(e) => format!("开启主动惦记失败：{e}"),
+            };
+        }
+        if matches!(
+            low.as_str(),
+            "off" | "关闭" | "关" | "0" | "false" | "停止" | "禁用" | "取消"
+        ) {
+            return match self.service.store.set_checkin_enabled(session_key, false) {
+                Ok(_) => "已关闭【克制主动惦记】，之后不会再主动发惦记消息（发 /checkin on 可随时重开）。"
+                    .to_string(),
+                Err(e) => format!("关闭主动惦记失败：{e}"),
+            };
+        }
+
+        let (enabled, last_at, pending_followups) = self
+            .service
+            .store
+            .get_checkin_status(session_key)
+            .unwrap_or((false, String::new(), 0));
+        let state = if enabled { "已开启" } else { "未开启" };
+        let last_part = if last_at.is_empty() {
+            "暂无主动惦记记录".to_string()
+        } else if let Some(dt) = crate::models::parse_iso_utc(Some(&last_at)) {
+            format!(
+                "上次惦记：{}",
+                format_local_time(dt, &self.service.config.app.timezone)
+            )
+        } else {
+            format!("上次惦记：{last_at}")
+        };
+        format!(
+            "当前【克制主动惦记】状态：{state}（待跟进日记 {pending_followups} 条，{last_part}）。\n发送 /checkin on 开启，或 /checkin off 关闭。"
+        )
+    }
+
+    fn handle_nick_cmd(
+        &self,
+        target: &PushTarget,
+        sender_id: &str,
+        sender_name: &str,
+        rest_arg: &str,
+    ) -> String {
+        if !matches!(target.target_type, TargetType::Group | TargetType::Channel) {
+            return "私聊无需认人，你平时直接告诉我怎么称呼你就行；在群聊里发送 /nick <昵称> 可设置你的群内专属称呼。".to_string();
+        }
+        let sid = sender_id.trim();
+        if sid.is_empty() {
+            return "未能识别当前发言人的成员 ID，暂时无法设置群内称呼。".to_string();
+        }
+        let clean = rest_arg.trim();
+        let key = Self::member_label_key(target, sid);
+        if clean.is_empty() {
+            let cur = self
+                .resolve_group_speaker_label(target, sid, sender_name)
+                .unwrap_or_else(|| "未设置".to_string());
+            return format!(
+                "你在本群当前的识别称呼是：{cur}\n发送 /nick <新昵称> 可修改，发 /nick 清除 可恢复默认。"
+            );
+        }
+        if matches!(
+            clean.to_ascii_lowercase().as_str(),
+            "清除" | "清空" | "重置" | "clear" | "reset"
+        ) {
+            return match self.service.store.set_session_label(&key, "") {
+                Ok(_) => "已清除你的自定义群内称呼，将恢复默认识别。".to_string(),
+                Err(e) => format!("清除称呼失败：{e}"),
+            };
+        }
+        let nick = truncate_chars(clean, 20);
+        match self.service.store.set_session_label(&key, &nick) {
+            Ok(saved) => format!("记住啦！以后在这个群里我都认得你是「{saved}」。"),
+            Err(e) => format!("保存称呼失败：{e}"),
+        }
     }
 
     async fn handle_save_meme(
@@ -1480,7 +1773,8 @@ impl CommandHandler {
         let parts: Vec<String> = if meta.bubbles.len() > 1 {
             let mut out = Vec::new();
             for b in &meta.bubbles {
-                for p in split_qq_chunks(b, CHUNK_MAX_LEN, text_slot_cap) {
+                let plain = render_qq_plain_text(b);
+                for p in split_qq_chunks(&plain, CHUNK_MAX_LEN, text_slot_cap) {
                     if out.len() < text_slot_cap {
                         out.push(p);
                     }
@@ -1488,7 +1782,8 @@ impl CommandHandler {
             }
             out
         } else {
-            split_qq_chunks(reply, CHUNK_MAX_LEN, text_slot_cap)
+            let plain = render_qq_plain_text(reply);
+            split_qq_chunks(&plain, CHUNK_MAX_LEN, text_slot_cap)
         };
 
         let mut sent_any_text = false;

@@ -39,6 +39,7 @@ pub struct MonitorService {
     pub chat: Arc<dyn ChatBackend>,
     poll_lock: AsyncMutex<()>,
     last_weather_tick: StdMutex<Option<Instant>>,
+    last_checkin_tick: StdMutex<Option<Instant>>,
     weather_fail_until: StdMutex<HashMap<String, Instant>>,
 }
 
@@ -72,12 +73,14 @@ impl MonitorService {
             config.app.timezone.clone(),
         ));
         let weather = Arc::new(WeatherClient::new(fetch_client.clone()));
-        let remote_memes = Arc::new(RemoteMemeClient::new(no_redir_client));
+        let remote_memes = Arc::new(RemoteMemeClient::new(no_redir_client.clone()));
         let llm = Arc::new(LLMClient::new(&config.app.proxy));
-        let chat_service = Arc::new(ChatService::new(
+        let chat_service = Arc::new(ChatService::with_http_clients(
             store.clone(),
             Arc::clone(&llm),
             Some(Arc::clone(&remote_memes)),
+            fetch_client.clone(),
+            no_redir_client,
             config.app.timezone.clone(),
         ));
         let chat: Arc<dyn ChatBackend> = chat_service.clone();
@@ -93,6 +96,7 @@ impl MonitorService {
             chat,
             poll_lock: AsyncMutex::new(()),
             last_weather_tick: StdMutex::new(None),
+            last_checkin_tick: StdMutex::new(None),
             weather_fail_until: StdMutex::new(HashMap::new()),
         })
     }
@@ -125,6 +129,7 @@ impl MonitorService {
             chat,
             poll_lock: AsyncMutex::new(()),
             last_weather_tick: StdMutex::new(None),
+            last_checkin_tick: StdMutex::new(None),
             weather_fail_until: StdMutex::new(HashMap::new()),
         }
     }
@@ -737,6 +742,97 @@ impl MonitorService {
         stats
     }
 
+    // -------------------- Opt-In Proactive Follow-Up Check-Ins --------------------
+
+    pub async fn check_proactive_checkins(
+        &self,
+        now: Option<DateTime<Utc>>,
+        dry_run: bool,
+        force: bool,
+    ) -> usize {
+        let now_inst = Instant::now();
+        {
+            let mut last = self
+                .last_checkin_tick
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !force {
+                if let Some(prev) = *last {
+                    if now_inst.duration_since(prev) < Duration::from_secs(900) {
+                        return 0;
+                    }
+                }
+            }
+            *last = Some(now_inst);
+        }
+
+        let now_utc = now.unwrap_or_else(Utc::now);
+        let tz_name = &self.config.app.timezone;
+        if !force {
+            if self.is_in_quiet_hours(Some(now_utc)) {
+                return 0;
+            }
+            let local_hhmm = now_utc
+                .with_timezone(&get_zone(tz_name))
+                .format("%H:%M")
+                .to_string();
+            // Only send gentle daytime check-ins (10:00..=21:30)
+            if local_hhmm.as_str() < "10:00" || local_hhmm.as_str() > "21:30" {
+                return 0;
+            }
+        }
+
+        let due = self
+            .store
+            .list_due_proactive_checkins(tz_name, 6, 36, Some(now_utc), 2)
+            .unwrap_or_default();
+        let mut sent = 0usize;
+        for (skey, ep) in due {
+            let Some((tt_raw, tid)) = skey.split_once(':') else {
+                continue;
+            };
+            let Some(ttype) = TargetType::from_str_strict(tt_raw) else {
+                continue;
+            };
+            let Some(msg) = self.chat.compose_proactive_checkin(&skey, &ep).await else {
+                continue;
+            };
+            let target = PushTarget::new(ttype, tid.to_string(), "subscriber");
+            match self
+                .qq_client
+                .send_text(
+                    &target,
+                    &msg,
+                    None,
+                    None,
+                    if dry_run { Some(true) } else { None },
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = self.store.mark_checkin_sent(&skey, ep.id, Some(now_utc));
+                    let _ = self.store.append_chat_message(
+                        &skey,
+                        "assistant",
+                        &msg,
+                        "主动惦记",
+                        "checkin",
+                        2000,
+                    );
+                    sent += 1;
+                    info!(
+                        "Sent proactive follow-up check-in for {skey} (ep #{})",
+                        ep.id
+                    );
+                }
+                Err(err) => {
+                    warn!("Proactive check-in push failed for {skey}: {err}");
+                }
+            }
+        }
+        sent
+    }
+
     // -------------------- Background Poll Loop --------------------
 
     pub async fn run_poll_loop(&self, mut stop_rx: watch::Receiver<bool>, dry_run: bool) {
@@ -753,6 +849,7 @@ impl MonitorService {
             let _ = self.chat.schedule_idle_curation();
             let _ = self.poll_once(false, false, dry_run, None).await;
             let _ = self.check_weather_reminders(None, dry_run, false).await;
+            let _ = self.check_proactive_checkins(None, dry_run, false).await;
 
             tokio::select! {
                 _ = tokio::time::sleep(tick) => {}
