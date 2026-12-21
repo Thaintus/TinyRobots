@@ -18,6 +18,7 @@
   import { formatCompactTokens } from './lib/format';
   import { toast } from './lib/toast.svelte';
   import type {
+    ChatSettingsBundle,
     ChatSettingsPublic,
     DailyState,
     MonitorOverview,
@@ -41,7 +42,21 @@
   let tls = $state(false);
 
   let activeTab = $state<TabId>('providers');
+  let visitedTabs = $state<Record<TabId, boolean>>({
+    providers: true,
+    chat: false,
+    history: false,
+    memes: false,
+    monitor: false,
+  });
   let refreshing = $state(false);
+
+  function selectTab(id: TabId) {
+    activeTab = id;
+    if (!visitedTabs[id]) {
+      visitedTabs = { ...visitedTabs, [id]: true };
+    }
+  }
 
   let presets = $state<ProviderPreset[]>([]);
   let providers = $state<ProviderPublic[]>([]);
@@ -56,6 +71,8 @@
     active_sessions: 0,
   });
   let overview = $state<MonitorOverview | null>(null);
+  let playgroundVersion = $state(0);
+  let historyVersion = $state(0);
 
   const activeProvider = $derived(providers.find((p) => p.is_active) ?? null);
   const enabledSourcesCount = $derived(
@@ -66,17 +83,94 @@
   );
   let loadError = $state('');
 
+  async function refreshProviders() {
+    if (!authenticated) return;
+    try {
+      const res = await fetchProviders();
+      if (!authenticated) return;
+      providers = res.providers;
+      proxyConfigured = res.proxy_configured;
+      // If a provider referenced by `memory_provider_id` was deleted, sync local chatSettings immediately
+      if (
+        chatSettings?.memory_provider_id != null &&
+        !res.providers.some((p) => p.id === chatSettings?.memory_provider_id)
+      ) {
+        chatSettings = { ...chatSettings, memory_provider_id: null };
+      }
+    } catch (err) {
+      if (!authenticated) return;
+      toast.error(err instanceof Error ? err.message : '供应商加载失败');
+    }
+  }
+
+  async function refreshChatSettings() {
+    if (!authenticated) return;
+    try {
+      const res = await fetchChatSettings();
+      if (!authenticated) return;
+      chatSettings = res.settings;
+      dailyState = res.daily_state;
+      todayUsage = res.today_usage;
+    } catch (err) {
+      if (!authenticated) return;
+      toast.error(err instanceof Error ? err.message : '聊天设置加载失败');
+    }
+  }
+
+  async function refreshMonitor() {
+    if (!authenticated) return;
+    try {
+      const res = await fetchMonitorOverview();
+      if (!authenticated) return;
+      overview = res;
+    } catch (err) {
+      if (!authenticated) return;
+      toast.error(err instanceof Error ? err.message : '监控概览加载失败');
+    }
+  }
+
+  function applyProviderPatch(updated: Partial<ProviderPublic> & { id: number }) {
+    providers = providers.map((p) =>
+      p.id === updated.id
+        ? {
+            ...p,
+            ...updated,
+            usage: updated.usage ?? p.usage,
+            last_quota: updated.last_quota ?? p.last_quota,
+          }
+        : p
+    );
+  }
+
+  function applySettingsBundle(bundle: ChatSettingsBundle) {
+    chatSettings = bundle.settings;
+    dailyState = bundle.daily_state;
+    todayUsage = bundle.today_usage;
+  }
+
+  function applySettingsOnly(next: ChatSettingsPublic) {
+    chatSettings = next;
+  }
+
+  function applyDailyStateOnly(next: DailyState) {
+    dailyState = next;
+  }
+
   async function refreshAll() {
     if (!authenticated) return;
     refreshing = true;
     loadError = '';
     try {
+      // Static presets only need to be fetched once per session
+      const presetsPromise =
+        presets.length > 0 ? Promise.resolve({ presets }) : fetchPresets();
       const results = await Promise.allSettled([
-        fetchPresets(),
+        presetsPromise,
         fetchProviders(),
         fetchChatSettings(),
         fetchMonitorOverview(),
       ]);
+      if (!authenticated) return;
       const errors: string[] = [];
       if (results[0].status === 'fulfilled') {
         presets = results[0].value.presets;
@@ -127,11 +221,27 @@
     }
   }
 
+  function resetVisitedTabs() {
+    activeTab = 'providers';
+    playgroundVersion = 0;
+    historyVersion = 0;
+    visitedTabs = {
+      providers: true,
+      chat: false,
+      history: false,
+      memes: false,
+      monitor: false,
+    };
+  }
+
   async function handleLogout() {
     try {
       await logout();
+    } catch {
+      // ignore logout transport errors; still clear local session state
     } finally {
       authenticated = false;
+      resetVisitedTabs();
       toast.info('已退出登录');
     }
   }
@@ -140,6 +250,7 @@
     setUnauthorizedHandler(() => {
       if (!authenticated) return;
       authenticated = false;
+      resetVisitedTabs();
       toast.error('登录状态已失效，请重新登录');
     });
     void checkAuth();
@@ -226,7 +337,7 @@
                 type="button"
                 role="tab"
                 aria-selected={activeTab === tab.id}
-                onclick={() => (activeTab = tab.id)}
+                onclick={() => selectTab(tab.id)}
                 class="rounded-xl px-3.5 py-1.5 text-xs font-medium transition {activeTab === tab.id
                   ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
                   : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'}"
@@ -286,68 +397,103 @@
         </div>
       </section>
 
-      <!-- Active Tab Panel -->
-      {#if activeTab === 'providers'}
-        <ProvidersTab {presets} {providers} {proxyConfigured} onrefresh={refreshAll} />
-      {:else if activeTab === 'chat'}
-        {#if chatSettings}
-          <ChatSettingsTab
-            settings={chatSettings}
-            {dailyState}
-            {todayUsage}
-            {providers}
-            onupdated={refreshAll}
-          />
-        {:else}
-          <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
-            <p>{refreshing ? '正在加载聊天设置…' : loadError || '未能加载聊天设置'}</p>
-            {#if !refreshing}
-              <button
-                type="button"
-                onclick={refreshAll}
-                class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-              >
-                重新加载
-              </button>
-            {/if}
-          </div>
-        {/if}
-      {:else if activeTab === 'history'}
-        <HistoryTab />
-      {:else if activeTab === 'memes'}
-        {#if chatSettings}
-          <MemesTab settings={chatSettings} onsettingsChanged={refreshAll} />
-        {:else}
-          <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
-            <p>{refreshing ? '正在加载表情包配置…' : loadError || '未能加载表情包配置'}</p>
-            {#if !refreshing}
-              <button
-                type="button"
-                onclick={refreshAll}
-                class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-              >
-                重新加载
-              </button>
-            {/if}
-          </div>
-        {/if}
-      {:else if activeTab === 'monitor'}
-        {#if overview}
-          <MonitorTab {overview} onrefresh={refreshAll} />
-        {:else}
-          <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
-            <p>{refreshing ? '正在加载监控概览…' : loadError || '未能加载监控概览'}</p>
-            {#if !refreshing}
-              <button
-                type="button"
-                onclick={refreshAll}
-                class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-              >
-                重新加载
-              </button>
-            {/if}
-          </div>
-        {/if}
+      <!-- Lazy-mounted, retained Tab Panels (avoids unmounting DOM & re-fetching on switch) -->
+      <div class:hidden={activeTab !== 'providers'}>
+        <ProvidersTab
+          {presets}
+          {providers}
+          {proxyConfigured}
+          onproviderPatched={applyProviderPatch}
+          onusageChanged={refreshChatSettings}
+          onrefresh={refreshProviders}
+        />
+      </div>
+
+      {#if visitedTabs.chat}
+        <div class:hidden={activeTab !== 'chat'}>
+          {#if chatSettings}
+            <ChatSettingsTab
+              settings={chatSettings}
+              {dailyState}
+              {todayUsage}
+              {providers}
+              {playgroundVersion}
+              onbundleUpdated={applySettingsBundle}
+              ondailyStateUpdated={applyDailyStateOnly}
+              onplaygroundChanged={(kind) => {
+                historyVersion += 1;
+                if (kind === 'sent') void refreshProviders();
+              }}
+              onupdated={refreshChatSettings}
+            />
+          {:else}
+            <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
+              <p>{refreshing ? '正在加载聊天设置…' : loadError || '未能加载聊天设置'}</p>
+              {#if !refreshing}
+                <button
+                  type="button"
+                  onclick={refreshChatSettings}
+                  class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  重新加载
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if visitedTabs.history}
+        <div class:hidden={activeTab !== 'history'}>
+          <HistoryTab {historyVersion} onplaygroundCleared={() => (playgroundVersion += 1)} />
+        </div>
+      {/if}
+
+      {#if visitedTabs.memes}
+        <div class:hidden={activeTab !== 'memes'}>
+          {#if chatSettings}
+            <MemesTab
+              settings={chatSettings}
+              active={activeTab === 'memes'}
+              onsettingsUpdated={applySettingsOnly}
+              onsettingsChanged={refreshChatSettings}
+            />
+          {:else}
+            <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
+              <p>{refreshing ? '正在加载表情包配置…' : loadError || '未能加载表情包配置'}</p>
+              {#if !refreshing}
+                <button
+                  type="button"
+                  onclick={refreshChatSettings}
+                  class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  重新加载
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if visitedTabs.monitor}
+        <div class:hidden={activeTab !== 'monitor'}>
+          {#if overview}
+            <MonitorTab {overview} onrefresh={refreshMonitor} />
+          {:else}
+            <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
+              <p>{refreshing ? '正在加载监控概览…' : loadError || '未能加载监控概览'}</p>
+              {#if !refreshing}
+                <button
+                  type="button"
+                  onclick={refreshMonitor}
+                  class="mt-3 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  重新加载
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
       {/if}
     </main>
   </div>

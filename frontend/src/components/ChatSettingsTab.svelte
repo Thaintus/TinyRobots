@@ -5,6 +5,7 @@
   import {
     clearPlayground,
     fetchPlayground,
+    isAbortError,
     saveChatSettings,
     sendPlayground,
     updateDailyState,
@@ -12,6 +13,7 @@
   import { extractMemeIds, fileToDataUrl, formatCompactTokens } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type {
+    ChatSettingsBundle,
     ChatSettingsPublic,
     DailyState,
     PlaygroundMessage,
@@ -24,24 +26,58 @@
     dailyState,
     todayUsage,
     providers = [],
+    playgroundVersion = 0,
+    onbundleUpdated,
+    ondailyStateUpdated,
+    onplaygroundChanged,
     onupdated,
   }: {
     settings: ChatSettingsPublic;
     dailyState: DailyState;
     todayUsage: TodayUsageStats;
     providers: ProviderPublic[];
+    playgroundVersion?: number;
+    onbundleUpdated?: (bundle: ChatSettingsBundle) => void;
+    ondailyStateUpdated?: (ds: DailyState) => void;
+    onplaygroundChanged?: (kind: 'sent' | 'cleared') => void;
     onupdated: () => Promise<void> | void;
   } = $props();
 
-  // Form state synced from settings prop without clobbering unsaved edits
-  function settingsSnapshot(s: ChatSettingsPublic): string {
-    const { updated_at: _ignore, ...rest } = s;
-    return JSON.stringify(rest);
-  }
+  // O(1) shallow property comparison avoids JSON.stringify of 30 fields + 4KB prompt per keystroke.
+  // Excludes meme_online_search / meme_auto_save_online because those are owned by MemesTab.
+  const SETTINGS_COMPARE_KEYS: (keyof ChatSettingsPublic)[] = [
+    'enabled',
+    'system_prompt',
+    'temperature',
+    'max_tokens',
+    'history_turns',
+    'timeout_seconds',
+    'inject_reset_context',
+    'human_mode',
+    'split_bubbles',
+    'memory_enabled',
+    'meme_enabled',
+    'meme_cooldown_turns',
+    'memory_provider_id',
+    'memory_model',
+    'memory_batch_messages',
+    'memory_idle_minutes',
+    'memory_recall_enabled',
+    'memory_familiarity_enabled',
+    'debounce_seconds',
+    'daily_state_enabled',
+    'daily_user_limit',
+    'daily_token_limit',
+    'image_gen_enabled',
+    'image_model',
+    'daily_image_limit',
+  ];
   let form = $state<ChatSettingsPublic>(untrack(() => ({ ...settings })));
   let lastSettingsStamp = untrack(() => settings.updated_at);
-  let baseSettingsJson = $state(untrack(() => settingsSnapshot(settings)));
-  const formDirty = $derived(settingsSnapshot(form) !== baseSettingsJson);
+  let baseSettings = $state<ChatSettingsPublic>(untrack(() => ({ ...settings })));
+  const formDirty = $derived(
+    SETTINGS_COMPARE_KEYS.some((k) => form[k] !== baseSettings[k])
+  );
 
   let customDailyText = $state(untrack(() => dailyState.text));
   let lastDailyStamp = untrack(() => `${dailyState.date}|${dailyState.text}`);
@@ -57,8 +93,17 @@
   let pgInput = $state('');
   let pgImages = $state<{ data_url: string; filename: string }[]>([]);
   let pgSending = $state(false);
-  let pgLoaded = $state(false);
+  let pgClearing = $state(false);
+  let pgLoading = $state(false);
+  let pgReqSeq = 0;
+  let pgCtrl: AbortController | null = null;
+  let pgReloadPending = false;
+  let destroyed = false;
   let pgScrollEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => () => {
+    destroyed = true;
+  });
 
   function nextClientKey(id?: number): string {
     return id ? `db-${id}` : `tmp-${++pgSeq}`;
@@ -68,9 +113,28 @@
     const stamp = settings.updated_at;
     if (!formDirty && stamp !== lastSettingsStamp) {
       form = { ...settings };
-      baseSettingsJson = settingsSnapshot(settings);
+      baseSettings = { ...settings };
       lastSettingsStamp = stamp;
     }
+  });
+
+  // Clear dangling memory_provider_id if that provider was deleted in ProvidersTab while form is dirty
+  $effect(() => {
+    const serverMemPid = settings.memory_provider_id;
+    const validIds = new Set(providers.map((p) => p.id));
+    const canValidate = serverMemPid === null || providers.length > 0;
+    if (!canValidate) return;
+    untrack(() => {
+      if (
+        baseSettings.memory_provider_id != null &&
+        !validIds.has(baseSettings.memory_provider_id)
+      ) {
+        baseSettings = { ...baseSettings, memory_provider_id: null };
+      }
+      if (form.memory_provider_id != null && !validIds.has(form.memory_provider_id)) {
+        form = { ...form, memory_provider_id: null };
+      }
+    });
   });
 
   $effect(() => {
@@ -83,10 +147,17 @@
   });
 
   $effect(() => {
-    if (!pgLoaded) {
-      pgLoaded = true;
+    void playgroundVersion;
+    untrack(() => {
+      if (pgSending || pgClearing) {
+        pgReloadPending = true;
+        return;
+      }
       void loadPlayground();
-    }
+    });
+    return () => {
+      pgCtrl?.abort();
+    };
   });
 
   $effect(() => {
@@ -104,23 +175,36 @@
   ]);
 
   async function loadPlayground() {
+    if (destroyed || pgSending || pgClearing) return;
+    pgReloadPending = false;
+    pgCtrl?.abort();
+    const ctrl = new AbortController();
+    pgCtrl = ctrl;
+    const seq = ++pgReqSeq;
+    pgLoading = true;
     try {
-      const res = await fetchPlayground();
+      const res = await fetchPlayground(ctrl.signal);
+      if (destroyed || seq !== pgReqSeq || ctrl.signal.aborted) return;
       pgMessages = res.messages.map((m) => ({
         ...m,
         clientKey: nextClientKey(m.id),
       }));
-    } catch {
-      // ignore initial failure
+    } catch (err) {
+      if (destroyed || seq !== pgReqSeq || isAbortError(err)) return;
+      // ignore transient failure on background load
+    } finally {
+      if (seq === pgReqSeq && pgCtrl === ctrl) pgLoading = false;
     }
   }
 
   function toInt(val: unknown, fallback: number): number {
+    if (val === null || val === undefined || val === '') return fallback;
     const n = Number(val);
     return Number.isFinite(n) ? Math.round(n) : fallback;
   }
 
   function toFloat(val: unknown, fallback: number): number {
+    if (val === null || val === undefined || val === '') return fallback;
     const n = Number(val);
     return Number.isFinite(n) ? n : fallback;
   }
@@ -141,8 +225,8 @@
         memory_enabled: form.memory_enabled,
         meme_enabled: form.meme_enabled,
         meme_cooldown_turns: toInt(form.meme_cooldown_turns, settings.meme_cooldown_turns),
-        meme_online_search: form.meme_online_search,
-        meme_auto_save_online: form.meme_auto_save_online,
+        meme_online_search: settings.meme_online_search,
+        meme_auto_save_online: settings.meme_auto_save_online,
         memory_provider_id: form.memory_provider_id,
         memory_model: form.memory_model,
         memory_batch_messages: toInt(form.memory_batch_messages, settings.memory_batch_messages),
@@ -157,12 +241,18 @@
         image_model: form.image_model,
         daily_image_limit: toInt(form.daily_image_limit, settings.daily_image_limit),
       });
+      if (destroyed) return;
       form = { ...res.settings };
-      baseSettingsJson = settingsSnapshot(res.settings);
+      baseSettings = { ...res.settings };
       lastSettingsStamp = res.settings.updated_at;
       toast.success('聊天设置已保存');
-      await onupdated();
+      if (onbundleUpdated) {
+        onbundleUpdated(res);
+      } else {
+        await onupdated();
+      }
     } catch (err) {
+      if (destroyed) return;
       toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
       saving = false;
@@ -173,12 +263,18 @@
     dailySaving = true;
     try {
       const res = await updateDailyState(reroll ? { reroll: true } : { text: customDailyText });
+      if (destroyed) return;
       customDailyText = res.daily_state.text;
       baseDailyText = res.daily_state.text;
       lastDailyStamp = `${res.daily_state.date}|${res.daily_state.text}`;
       toast.success(reroll ? '已重新随机今日状态' : '今日状态已更新');
-      await onupdated();
+      if (ondailyStateUpdated) {
+        ondailyStateUpdated(res.daily_state);
+      } else {
+        await onupdated();
+      }
     } catch (err) {
+      if (destroyed) return;
       toast.error(err instanceof Error ? err.message : '更新今日状态失败');
     } finally {
       dailySaving = false;
@@ -201,7 +297,10 @@
 
   async function handleSendPlayground(ev?: Event) {
     ev?.preventDefault();
-    if (pgSending || (!pgInput.trim() && pgImages.length === 0)) return;
+    if (pgSending || pgClearing || (!pgInput.trim() && pgImages.length === 0)) return;
+    pgCtrl?.abort();
+    ++pgReqSeq;
+    pgLoading = false;
     const text = pgInput.trim();
     const imgs = [...pgImages];
     const userKey = nextClientKey();
@@ -218,6 +317,7 @@
     ];
     try {
       const res = await sendPlayground(text, imgs);
+      if (destroyed) return;
       const bubbles = res.bubbles.length ? res.bubbles : [res.reply];
       const nextMsgs: PlaygroundMessage[] = [];
       for (let i = 0; i < bubbles.length; i++) {
@@ -232,9 +332,12 @@
           image_data_url: isLast ? res.image_data_url : null,
         });
       }
-      pgMessages = [...pgMessages, ...nextMsgs];
+      // Keep at most 60 recent bubbles in reactive state so base64 generated images don't accumulate
+      pgMessages = [...pgMessages, ...nextMsgs].slice(-60);
+      onplaygroundChanged?.('sent');
       await onupdated();
     } catch (err) {
+      if (destroyed) return;
       // Roll back optimistic bubble and restore user draft so nothing is lost
       pgMessages = pgMessages.filter((m) => m.clientKey !== userKey);
       pgInput = text;
@@ -242,16 +345,34 @@
       toast.error(err instanceof Error ? err.message : '发送失败');
     } finally {
       pgSending = false;
+      if (pgReloadPending && !destroyed) {
+        pgReloadPending = false;
+        void loadPlayground();
+      }
     }
   }
 
   async function handleClearPlayground() {
+    if (pgSending || pgClearing) return;
+    pgClearing = true;
     try {
+      pgCtrl?.abort();
+      ++pgReqSeq;
+      pgLoading = false;
       await clearPlayground();
+      if (destroyed) return;
       pgMessages = [];
+      onplaygroundChanged?.('cleared');
       toast.success('演练场对话已清空');
     } catch (err) {
+      if (destroyed) return;
       toast.error(err instanceof Error ? err.message : '清空失败');
+    } finally {
+      pgClearing = false;
+      if (pgReloadPending && !destroyed) {
+        pgReloadPending = false;
+        void loadPlayground();
+      }
     }
   }
 </script>
@@ -550,13 +671,24 @@
         <h2 class="text-sm font-semibold text-slate-100">实时对话演练场</h2>
         <p class="text-[11px] text-slate-400">独立会话 web:playground，支持发图、多气泡与表情包测试</p>
       </div>
-      <button
-        type="button"
-        onclick={handleClearPlayground}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:text-rose-300"
-      >
-        清空
-      </button>
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          disabled={pgLoading || pgSending || pgClearing}
+          onclick={() => loadPlayground()}
+          class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700 disabled:opacity-50"
+        >
+          {pgLoading ? '加载中…' : '刷新'}
+        </button>
+        <button
+          type="button"
+          disabled={pgSending || pgClearing}
+          onclick={handleClearPlayground}
+          class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:text-rose-300 disabled:opacity-50"
+        >
+          {pgClearing ? '清空中…' : '清空'}
+        </button>
+      </div>
     </div>
 
     <div bind:this={pgScrollEl} class="flex-1 space-y-3 overflow-y-auto p-4">
@@ -579,6 +711,8 @@
                 <img
                   src={`/api/memes/${mid}/file`}
                   alt={`表情包 #${mid}`}
+                  loading="lazy"
+                  decoding="async"
                   class="mt-2 max-h-36 rounded-lg border border-slate-700/60"
                 />
               {/each}
@@ -586,6 +720,8 @@
                 <img
                   src={m.image_data_url}
                   alt="生成的图片或在线表情包"
+                  loading="lazy"
+                  decoding="async"
                   class="mt-2 max-h-48 rounded-lg border border-slate-700/60"
                 />
               {/if}
@@ -603,7 +739,7 @@
         <div class="mb-2 flex flex-wrap gap-2">
           {#each pgImages as img, i (i)}
             <div class="relative">
-              <img src={img.data_url} alt={img.filename} class="h-12 w-12 rounded-lg object-cover ring-1 ring-slate-700" />
+              <img src={img.data_url} alt={img.filename} decoding="async" class="h-12 w-12 rounded-lg object-cover ring-1 ring-slate-700" />
               <button
                 type="button"
                 onclick={() => (pgImages = pgImages.filter((_, j) => j !== i))}
@@ -631,7 +767,7 @@
         />
         <button
           type="submit"
-          disabled={pgSending || (!pgInput.trim() && pgImages.length === 0)}
+          disabled={pgSending || pgClearing || (!pgInput.trim() && pgImages.length === 0)}
           class="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
         >
           {pgSending ? '思考中…' : '发送'}

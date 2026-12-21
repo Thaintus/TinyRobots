@@ -195,7 +195,7 @@ impl WeatherClient {
                     resp.status().as_u16()
                 )));
             }
-            let data: Value = crate::net::json_capped(resp, crate::net::TEXT_CAP)
+            let data: Value = crate::net::json_capped(resp, 256 * 1024)
                 .await
                 .ok_or_else(|| WeatherError::Message("城市查询返回了无效数据".to_string()))?;
             if let Some(arr) = data.get("results").and_then(|v| v.as_array()) {
@@ -341,7 +341,7 @@ impl WeatherClient {
             if resp.status().as_u16() != 200 {
                 return cn_non_admin_fallback;
             }
-            let items: Value = crate::net::json_capped(resp, crate::net::TEXT_CAP).await?;
+            let items: Value = crate::net::json_capped(resp, 256 * 1024).await?;
             let arr = items.as_array()?;
             let dicts: Vec<&Value> = arr
                 .iter()
@@ -415,7 +415,7 @@ impl WeatherClient {
                 resp.status().as_u16()
             )));
         }
-        let data: Value = crate::net::json_capped(resp, crate::net::TEXT_CAP)
+        let data: Value = crate::net::json_capped(resp, 256 * 1024)
             .await
             .ok_or_else(|| WeatherError::Message("天气接口返回了无效 JSON".to_string()))?;
 

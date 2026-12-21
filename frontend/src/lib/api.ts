@@ -30,6 +30,12 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === 'AbortError'
+    : typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError';
+}
+
 let unauthorizedHook: (() => void) | null = null;
 
 export function setUnauthorizedHandler(fn: (() => void) | null) {
@@ -58,7 +64,8 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
           detail = rawText.length > 220 ? `${rawText.slice(0, 220)}…` : rawText;
         }
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) throw err;
       // keep status fallback
     }
     if (resp.status === 401 && !path.startsWith('/api/auth/')) {
@@ -116,16 +123,18 @@ export const activateProvider = (id: number, model?: string) =>
 export const deleteProvider = (id: number) =>
   apiRequest<{ ok: boolean }>(`/api/providers/${id}`, { method: 'DELETE' });
 
-export const probeProviderModels = (payload: Record<string, unknown>) =>
+export const probeProviderModels = (payload: Record<string, unknown>, signal?: AbortSignal) =>
   apiRequest<{ models: string[]; count: number }>('/api/providers/models', {
     method: 'POST',
     body: JSON.stringify(payload),
+    signal,
   });
 
-export const testProvider = (payload: Record<string, unknown>) =>
+export const testProvider = (payload: Record<string, unknown>, signal?: AbortSignal) =>
   apiRequest<ProviderTestResult>('/api/providers/test', {
     method: 'POST',
     body: JSON.stringify(payload),
+    signal,
   });
 
 export const fetchProviderQuota = (id: number) =>
@@ -155,8 +164,8 @@ export const updateDailyState = (payload: { text?: string; reroll?: boolean }) =
     body: JSON.stringify(payload),
   });
 
-export const fetchPlayground = () =>
-  apiRequest<{ messages: PlaygroundMessage[] }>('/api/chat/playground');
+export const fetchPlayground = (signal?: AbortSignal) =>
+  apiRequest<{ messages: PlaygroundMessage[] }>('/api/chat/playground', { signal });
 
 export const sendPlayground = (
   message: string,
@@ -198,13 +207,16 @@ export const clearChatSession = (session_key?: string) => {
   });
 };
 
-export const fetchChatMessages = (params: {
-  session_key?: string;
-  q?: string;
-  role?: string;
-  before_id?: number;
-  limit?: number;
-}) => {
+export const fetchChatMessages = (
+  params: {
+    session_key?: string;
+    q?: string;
+    role?: string;
+    before_id?: number;
+    limit?: number;
+  },
+  signal?: AbortSignal
+) => {
   const sp = new URLSearchParams();
   if (params.session_key) sp.set('session_key', params.session_key);
   if (params.q) sp.set('q', params.q);
@@ -217,16 +229,21 @@ export const fetchChatMessages = (params: {
     has_more: boolean;
     next_before_id: number | null;
     timezone: string;
-  }>(`/api/chat/messages?${sp.toString()}`);
+  }>(`/api/chat/messages?${sp.toString()}`, { signal });
 };
 
-export const fetchMemories = (session_key: string, include_archived = false) =>
+export const fetchMemories = (
+  session_key: string,
+  include_archived = false,
+  signal?: AbortSignal
+) =>
   apiRequest<{
     session_key: string;
     memories: UserMemoryItem[];
     familiarity: SessionFamiliarity;
   }>(
-    `/api/chat/memories?session_key=${encodeURIComponent(session_key)}&include_archived=${include_archived}`
+    `/api/chat/memories?session_key=${encodeURIComponent(session_key)}&include_archived=${include_archived}`,
+    { signal }
   );
 
 export const createMemory = (payload: {
@@ -322,29 +339,34 @@ export const updateMemeRemoteConfig = (payload: {
     { method: 'PUT', body: JSON.stringify(payload) }
   );
 
-export const searchMemeCub = (q: string, limit = 18, kind = '') =>
+export const searchMemeCub = (q: string, limit = 18, kind = '', signal?: AbortSignal) =>
   apiRequest<{
     items: RemoteMemeItem[];
     total: number;
     has_api_key: boolean;
     cooldown_seconds: number;
   }>(
-    `/api/memes/remote/memecub/search?q=${encodeURIComponent(q)}&limit=${limit}&kind=${encodeURIComponent(kind)}`
+    `/api/memes/remote/memecub/search?q=${encodeURIComponent(q)}&limit=${limit}&kind=${encodeURIComponent(kind)}`,
+    { signal }
   );
 
-export const fetchBqbCategories = (refresh = false) =>
+export const fetchBqbCategories = (refresh = false, signal?: AbortSignal) =>
   apiRequest<{ categories: BqbCategory[]; count: number }>(
-    `/api/memes/remote/bqb/categories?refresh=${refresh}`
+    `/api/memes/remote/bqb/categories?refresh=${refresh}`,
+    { signal }
   );
 
-export const fetchBqbItems = (params: {
-  category: string;
-  q?: string;
-  limit?: number;
-  offset?: number;
-  shuffle?: boolean;
-  refresh?: boolean;
-}) => {
+export const fetchBqbItems = (
+  params: {
+    category: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+    shuffle?: boolean;
+    refresh?: boolean;
+  },
+  signal?: AbortSignal
+) => {
   const sp = new URLSearchParams({ category: params.category });
   if (params.q) sp.set('q', params.q);
   if (params.limit) sp.set('limit', String(params.limit));
@@ -357,7 +379,7 @@ export const fetchBqbItems = (params: {
     total: number;
     offset: number;
     limit: number;
-  }>(`/api/memes/remote/bqb/items?${sp.toString()}`);
+  }>(`/api/memes/remote/bqb/items?${sp.toString()}`, { signal });
 };
 
 export const importRemoteMemes = (

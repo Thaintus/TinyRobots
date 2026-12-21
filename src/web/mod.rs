@@ -21,19 +21,19 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Semaphore};
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tracing::{error, info, warn};
 
-use crate::assets::get_asset;
+use crate::assets::{get_asset, get_asset_etag};
 use crate::formatter::get_zone;
 use crate::models::parse_iso_utc;
 use crate::qq::webhook_bot::webhook_router;
 use crate::service::MonitorService;
 use crate::web::auth::{
-    check_password, create_session_token, extract_cookie, verify_session_token, LoginRateLimiter,
-    SESSION_COOKIE_NAME,
+    check_password, create_session_token_with_key, derive_signing_key, extract_cookie,
+    verify_session_token_with_key, LoginRateLimiter, SESSION_COOKIE_NAME,
 };
 
 pub const PLAYGROUND_SESSION_KEY: &str = "web:playground";
@@ -41,7 +41,8 @@ pub const PLAYGROUND_SESSION_KEY: &str = "web:playground";
 #[derive(Clone)]
 pub struct WebState {
     pub service: Arc<MonitorService>,
-    pub install_secret: String,
+    pub signing_key: [u8; 32],
+    pub tz: chrono_tz::Tz,
     pub limiter: Arc<StdMutex<LoginRateLimiter>>,
     pub preview_sem: Arc<Semaphore>,
     pub index_etag: String,
@@ -90,44 +91,9 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-pub fn is_authenticated(state: &WebState, headers: &HeaderMap) -> bool {
+fn check_auth_inner(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
     let expected = state.service.config.web.admin_password.as_str();
     if expected.is_empty() {
-        return false;
-    }
-    if let Some(auth_val) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if auth_val.len() >= 7 && auth_val[..7].eq_ignore_ascii_case("bearer ") {
-            let bearer = auth_val[7..].trim();
-            if verify_session_token(Some(bearer), expected, &state.install_secret, None) {
-                return true;
-            }
-            let ip = extract_client_ip(headers, None);
-            let blocked = {
-                let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
-                lim.retry_after_seconds(&ip) > 0
-            };
-            if blocked {
-                return false;
-            }
-            if check_password(expected, bearer) {
-                let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
-                lim.reset(&ip);
-                return true;
-            }
-            {
-                let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
-                lim.record_failure(&ip);
-            }
-            warn!("Failed web Bearer auth attempt from {ip}");
-            return false;
-        }
-    }
-    let cookie_val = extract_cookie(headers, SESSION_COOKIE_NAME);
-    verify_session_token(cookie_val.as_deref(), expected, &state.install_secret, None)
-}
-
-pub fn require_auth(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
-    if !state.service.config.web.has_password() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "管理控制台未设置 ADMIN_PASSWORD，已在服务端安全锁定。请在 .env 配置 ADMIN_PASSWORD 后重启。",
@@ -136,29 +102,47 @@ pub fn require_auth(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
     if let Some(auth_val) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if auth_val.len() >= 7 && auth_val[..7].eq_ignore_ascii_case("bearer ") {
             let bearer = auth_val[7..].trim();
-            let expected = state.service.config.web.admin_password.as_str();
-            if !verify_session_token(Some(bearer), expected, &state.install_secret, None) {
-                let ip = extract_client_ip(headers, None);
-                let wait = {
-                    let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
-                    lim.retry_after_seconds(&ip)
-                };
-                if wait > 0 {
-                    return Err(ApiError::new(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        format!("认证失败次数过多，请 {wait} 秒后再试"),
-                    ));
-                }
+            if verify_session_token_with_key(Some(bearer), &state.signing_key, None) {
+                return Ok(());
             }
+            let ip = extract_client_ip(headers, None);
+            let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
+            let wait = lim.retry_after_seconds(&ip);
+            if wait > 0 {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("认证失败次数过多，请 {wait} 秒后再试"),
+                ));
+            }
+            if check_password(expected, bearer) {
+                lim.reset(&ip);
+                return Ok(());
+            }
+            lim.record_failure(&ip);
+            drop(lim);
+            warn!("Failed web Bearer auth attempt from {ip}");
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "请先登录管理控制台",
+            ));
         }
     }
-    if !is_authenticated(state, headers) {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "请先登录管理控制台",
-        ));
+    let cookie_val = extract_cookie(headers, SESSION_COOKIE_NAME);
+    if verify_session_token_with_key(cookie_val.as_deref(), &state.signing_key, None) {
+        return Ok(());
     }
-    Ok(())
+    Err(ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "请先登录管理控制台",
+    ))
+}
+
+pub fn is_authenticated(state: &WebState, headers: &HeaderMap) -> bool {
+    check_auth_inner(state, headers).is_ok()
+}
+
+pub fn require_auth(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
+    check_auth_inner(state, headers)
 }
 
 pub fn is_https(state: &WebState, headers: &HeaderMap) -> bool {
@@ -203,23 +187,32 @@ pub fn split_session_key(session_key: &str) -> (&'static str, String) {
     ("other", raw.to_string())
 }
 
-pub fn format_iso_local_parts(iso_raw: &str, tz_name: &str) -> (String, String, String) {
+pub fn format_iso_local_tz(iso_raw: &str, tz: chrono_tz::Tz) -> String {
     let text = iso_raw.trim();
     if text.is_empty() {
-        return (String::new(), String::new(), String::new());
+        return String::new();
     }
     if let Some(dt) = parse_iso_utc(Some(text)) {
-        let local = dt.with_timezone(&get_zone(tz_name));
-        return (
-            local.format("%Y-%m-%d %H:%M:%S").to_string(),
-            local.format("%Y-%m-%d").to_string(),
-            local.format("%H:%M:%S").to_string(),
-        );
+        return dt
+            .with_timezone(&tz)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
     }
-    let cleaned: String = text.chars().take(19).collect::<String>().replace('T', " ");
-    let date_part: String = cleaned.chars().take(10).collect();
-    let time_part: String = cleaned.chars().skip(11).take(8).collect();
-    (cleaned, date_part, time_part)
+    text.chars().take(19).collect::<String>().replace('T', " ")
+}
+
+pub fn format_iso_local_parts_tz(iso_raw: &str, tz: chrono_tz::Tz) -> (String, String, String) {
+    let full = format_iso_local_tz(iso_raw, tz);
+    if full.is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let date_part = full.get(..10).unwrap_or(&full).to_string();
+    let time_part = full.get(11..19).unwrap_or("").to_string();
+    (full, date_part, time_part)
+}
+
+pub fn format_iso_local_parts(iso_raw: &str, tz_name: &str) -> (String, String, String) {
+    format_iso_local_parts_tz(iso_raw, get_zone(tz_name))
 }
 
 async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
@@ -248,23 +241,41 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
+/// RFC 9110 §13.1.2 / §8.8.3.2 weak ETag comparison for `If-None-Match`
+/// (tolerates reverse proxies weakening strong ETags with a `W/` prefix).
+pub(crate) fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
+    let inm = header_val.trim();
+    if inm == "*" {
+        return true;
+    }
+    let trimmed_etag = etag.trim();
+    let target = trimmed_etag.strip_prefix("W/").unwrap_or(trimmed_etag);
+    if target.is_empty() {
+        return false;
+    }
+    inm.split(',').any(|t| {
+        let cand = t.trim();
+        cand.strip_prefix("W/").unwrap_or(cand) == target
+    })
+}
+
 async fn serve_index(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let etag = &state.index_etag;
+    if etag != "W/\"0\"" {
+        if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+            if if_none_match_matches(inm, etag.as_str()) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(ETAG, etag.as_str())
+                    .header(CACHE_CONTROL, "no-cache")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+            }
+        }
+    }
     let Some((bytes, _mime)) = get_asset("index.html") else {
         return (StatusCode::NOT_FOUND, "Frontend assets not found").into_response();
     };
-    let etag = &state.index_etag;
-    if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        let inm_trim = inm.trim();
-        let matched = inm_trim == "*" || inm_trim.split(',').any(|t| t.trim() == etag.as_str());
-        if matched {
-            return Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(ETAG, etag.as_str())
-                .header(CACHE_CONTROL, "no-cache")
-                .body(Body::empty())
-                .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
-        }
-    }
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
@@ -279,14 +290,21 @@ async fn serve_static_asset(Path(path): Path<String>) -> Response {
     let Some((bytes, mime)) = get_asset(&key) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let ct = if mime.starts_with("text/") || mime.contains("javascript") {
-        format!("{mime}; charset=utf-8")
-    } else {
-        mime
+    let ct: std::borrow::Cow<'static, str> = match mime {
+        "text/javascript" | "application/javascript" => {
+            std::borrow::Cow::Borrowed("text/javascript; charset=utf-8")
+        }
+        "text/css" => std::borrow::Cow::Borrowed("text/css; charset=utf-8"),
+        "text/html" => std::borrow::Cow::Borrowed("text/html; charset=utf-8"),
+        "image/svg+xml" => std::borrow::Cow::Borrowed("image/svg+xml"),
+        other if other.starts_with("text/") => {
+            std::borrow::Cow::Owned(format!("{other}; charset=utf-8"))
+        }
+        other => std::borrow::Cow::Borrowed(other),
     };
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, ct)
+        .header(CONTENT_TYPE, ct.as_ref())
         .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -347,12 +365,7 @@ async fn auth_login(
         lim.reset(&ip);
     }
     let ttl_seconds = state.service.config.web.session_ttl_hours * 3600;
-    let token = create_session_token(
-        &state.service.config.web.admin_password,
-        &state.install_secret,
-        ttl_seconds,
-        None,
-    );
+    let token = create_session_token_with_key(&state.signing_key, ttl_seconds, None);
     let secure_flag = if is_https(&state, &headers) {
         "; Secure"
     } else {
@@ -389,17 +402,14 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             .get_or_create_meta("web_session_secret", None)
             .unwrap_or_else(|_| "tinyrobots-fallback-secret".to_string())
     };
-    let index_etag = match get_asset("index.html") {
-        Some((bytes, _)) => {
-            let h = hex::encode(Sha256::digest(&bytes));
-            format!("W/\"{:x}-{}\"", bytes.len(), &h[..12])
-        }
-        None => "W/\"0\"".to_string(),
-    };
+    let index_etag = get_asset_etag("index.html").unwrap_or_else(|| "W/\"0\"".to_string());
+    let signing_key = derive_signing_key(&service.config.web.admin_password, &install_secret);
+    let tz = get_zone(&service.config.app.timezone);
 
     let state = WebState {
         service: Arc::clone(&service),
-        install_secret,
+        signing_key,
+        tz,
         limiter: Arc::new(StdMutex::new(LoginRateLimiter::new(8, 300, 2048))),
         preview_sem: Arc::new(Semaphore::new(3)),
         index_etag,
@@ -411,7 +421,10 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
         .route("/assets/{*path}", get(serve_static_asset))
         // Auth
         .route("/api/auth/me", get(auth_me))
-        .route("/api/auth/login", post(auth_login))
+        .route(
+            "/api/auth/login",
+            post(auth_login).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/auth/logout", post(auth_logout))
         // Presets & Providers
         .route("/api/presets", get(providers::get_presets))
@@ -483,12 +496,15 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             "/api/chat/playground",
             get(chat::get_playground_history)
                 .post(chat::send_playground_message)
-                .delete(chat::clear_playground_history),
+                .delete(chat::clear_playground_history)
+                .layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
         )
         // Meme Library & Remote Sources
         .route(
             "/api/memes",
-            get(memes::list_memes).post(memes::upload_memes),
+            get(memes::list_memes)
+                .post(memes::upload_memes)
+                .layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
         )
         .route(
             "/api/memes/remote/config",
@@ -542,11 +558,15 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
         router = router.merge(webhook_router(service));
     }
 
+    let compression = CompressionLayer::new()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(DefaultPredicate::new().and(SizeAbove::new(1024)));
+
     router
         .layer(middleware::from_fn(csrf_origin_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
-        .layer(CompressionLayer::new())
-        .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
+        .layer(compression)
+        .layer(DefaultBodyLimit::max(1024 * 1024))
 }
 
 async fn csrf_origin_middleware(req: Request<Body>, next: Next) -> Response {

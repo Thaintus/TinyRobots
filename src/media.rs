@@ -428,6 +428,8 @@ pub async fn download_image_as_input(
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     let mut exceeded = false;
+    let mut extracted = false;
+    let mut next_gif_scan_at: usize = 64;
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| {
             if e.is_timeout() {
@@ -455,16 +457,19 @@ pub async fn download_image_as_input(
             )));
         }
         buf.extend_from_slice(&chunk);
-        if gif_only_first_frame && buf.len() >= 64 {
+        if gif_only_first_frame && buf.len() >= next_gif_scan_at {
             if let Some(frame1) = extract_gif_first_frame(&buf) {
                 buf = frame1;
                 exceeded = false;
+                extracted = true;
                 break;
             }
+            // Throttle rescanning to 64 KiB intervals to prevent O(N^2) work over small network chunks
+            next_gif_scan_at = buf.len() + 64 * 1024;
         }
     }
 
-    if gif_only_first_frame || exceeded {
+    if !extracted && (gif_only_first_frame || exceeded) {
         if let Some(frame1) = extract_gif_first_frame(&buf) {
             buf = frame1;
         } else {
@@ -496,11 +501,10 @@ pub async fn download_image_as_input(
     Ok(ImageInput::from_bytes(&buf, mime, final_name))
 }
 
-pub fn parse_data_url_image(
-    data_url: &str,
-    filename: &str,
+fn decode_data_url_inner<'a>(
+    data_url: &'a str,
     max_bytes: usize,
-) -> Result<ImageInput, MediaError> {
+) -> Result<(Vec<u8>, &'static str, std::borrow::Cow<'a, str>), MediaError> {
     let raw_str = data_url.trim();
     let Some((header, b64_part)) = raw_str.split_once(',') else {
         return Err(MediaError::Invalid(
@@ -517,15 +521,34 @@ pub fn parse_data_url_image(
             "仅支持 base64 编码的图片数据".to_string(),
         ));
     }
-    let _declared = header[5..].split(';').next().unwrap_or("").trim();
-    let clean_b64: String = b64_part.split_whitespace().collect();
     let max_b64_len = (max_bytes / 3 + 2) * 4;
-    if clean_b64.len() > max_b64_len {
-        return Err(MediaError::Invalid(format!(
-            "单张图片不能超过 {}MB",
-            max_bytes / (1024 * 1024)
-        )));
-    }
+    let has_ws = b64_part.bytes().any(|b| b.is_ascii_whitespace());
+    let clean_b64: std::borrow::Cow<'a, str> = if !has_ws {
+        if b64_part.len() > max_b64_len {
+            return Err(MediaError::Invalid(format!(
+                "单张图片不能超过 {}MB",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        std::borrow::Cow::Borrowed(b64_part)
+    } else {
+        // Count non-whitespace length first so oversized inputs reject without allocating
+        let non_ws_len = b64_part
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .count();
+        if non_ws_len > max_b64_len {
+            return Err(MediaError::Invalid(format!(
+                "单张图片不能超过 {}MB",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        let mut s = String::with_capacity(non_ws_len);
+        for part in b64_part.split_whitespace() {
+            s.push_str(part);
+        }
+        std::borrow::Cow::Owned(s)
+    };
     let raw = BASE64
         .decode(clean_b64.as_bytes())
         .map_err(|_| MediaError::Invalid("图片 base64 解码失败".to_string()))?;
@@ -541,9 +564,28 @@ pub fn parse_data_url_image(
     let mime = detect_image_mime_magic(&raw).ok_or_else(|| {
         MediaError::Invalid("不支持的图片格式（支持 PNG / JPG / GIF / WEBP）".to_string())
     })?;
+    Ok((raw, mime, clean_b64))
+}
+
+/// Single-pass decode for callers that need raw image bytes (e.g. `upload_memes`) without
+/// allocating an unused base64 copy or decoding twice.
+pub fn parse_data_url_bytes(
+    data_url: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, &'static str), MediaError> {
+    let (raw, mime, _) = decode_data_url_inner(data_url, max_bytes)?;
+    Ok((raw, mime))
+}
+
+pub fn parse_data_url_image(
+    data_url: &str,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<ImageInput, MediaError> {
+    let (raw, mime, clean_b64) = decode_data_url_inner(data_url, max_bytes)?;
     Ok(ImageInput {
         mime_type: mime.to_string(),
-        data_b64: clean_b64,
+        data_b64: clean_b64.into_owned(),
         filename: filename.to_string(),
         size_bytes: raw.len(),
     })

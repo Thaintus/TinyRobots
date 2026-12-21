@@ -122,13 +122,10 @@ impl Store {
 
     pub fn get_active_provider(&self) -> StoreResult<Option<LLMProvider>> {
         let conn = self.lock_conn();
-        Ok(conn
-            .query_row(
-                "SELECT * FROM llm_providers WHERE is_active = 1 ORDER BY id ASC LIMIT 1",
-                [],
-                row_to_provider,
-            )
-            .optional()?)
+        let mut stmt = conn.prepare_cached(
+            "SELECT * FROM llm_providers WHERE is_active = 1 ORDER BY id ASC LIMIT 1",
+        )?;
+        Ok(stmt.query_row([], row_to_provider).optional()?)
     }
 
     pub fn create_provider(&self, input: &ProviderInput) -> StoreResult<LLMProvider> {
@@ -455,7 +452,7 @@ impl Store {
             p + c
         };
         let conn = self.lock_conn();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "
             INSERT INTO llm_usage_logs (
                 provider_id, provider_name, model, source, thinking_effort,
@@ -463,20 +460,20 @@ impl Store {
                 latency_ms, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ",
-            params![
-                rec.provider_id,
-                truncate_chars(&rec.provider_name, 80),
-                truncate_chars(&rec.model, 180),
-                truncate_chars(&rec.source, 32),
-                truncate_chars(&rec.thinking_effort, 20),
-                p,
-                c,
-                r,
-                t,
-                rec.latency_ms.max(0),
-                now_iso_utc(),
-            ],
         )?;
+        stmt.execute(params![
+            rec.provider_id,
+            truncate_chars(&rec.provider_name, 80),
+            truncate_chars(&rec.model, 180),
+            truncate_chars(&rec.source, 32),
+            truncate_chars(&rec.thinking_effort, 20),
+            p,
+            c,
+            r,
+            t,
+            rec.latency_ms.max(0),
+            now_iso_utc(),
+        ])?;
         Ok(())
     }
 
@@ -654,11 +651,10 @@ impl Store {
     ) -> StoreResult<i64> {
         let (start_utc, _, _) = Self::local_day_bounds(tz_name, now);
         let conn = self.lock_conn();
-        let toks: i64 = conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT COALESCE(SUM(total_tokens), 0) FROM llm_usage_logs WHERE created_at >= ?",
-            params![start_utc],
-            |r| r.get(0),
         )?;
+        let toks: i64 = stmt.query_row(params![start_utc], |r| r.get(0))?;
         Ok(toks)
     }
 

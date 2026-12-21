@@ -861,8 +861,26 @@ impl ChatService {
         Some(p)
     }
 
-    fn resolve_image_provider(&self, settings: &ChatSettings) -> Option<(LLMProvider, String)> {
-        let active = self.inner.store.get_active_provider().ok().flatten();
+    fn resolve_image_provider(
+        &self,
+        settings: &ChatSettings,
+        active_hint: Option<&LLMProvider>,
+    ) -> Option<(LLMProvider, String)> {
+        let model = if settings.image_model.trim().is_empty() {
+            DEFAULT_IMAGE_MODEL.to_string()
+        } else {
+            settings.image_model.trim().to_string()
+        };
+        if let Some(p) = active_hint {
+            if p.protocol == "openai" || p.protocol == "openai_responses" {
+                return Some((p.clone(), model));
+            }
+        }
+        let active = if active_hint.is_some() {
+            None
+        } else {
+            self.inner.store.get_active_provider().ok().flatten()
+        };
         let prov = active
             .filter(|p| p.protocol == "openai" || p.protocol == "openai_responses")
             .or_else(|| {
@@ -873,11 +891,6 @@ impl ChatService {
                     .into_iter()
                     .find(|p| p.protocol == "openai" || p.protocol == "openai_responses")
             })?;
-        let model = if settings.image_model.trim().is_empty() {
-            DEFAULT_IMAGE_MODEL.to_string()
-        } else {
-            settings.image_model.trim().to_string()
-        };
         Some((prov, model))
     }
 
@@ -1357,7 +1370,7 @@ impl ChatService {
         if !settings.image_gen_enabled {
             return Err(LLMError::new("IMAGE_GEN_DISABLED"));
         }
-        let Some((prov, model)) = self.resolve_image_provider(&settings) else {
+        let Some((prov, model)) = self.resolve_image_provider(&settings, None) else {
             return Err(LLMError::new("NO_IMAGE_PROVIDER"));
         };
         if settings.daily_image_limit > 0
@@ -1418,15 +1431,26 @@ impl ChatService {
             "image/webp" => ".webp",
             _ => ".jpg",
         };
-        self.remember_images(
-            session_key,
-            vec![ImageInput {
-                mime_type: gen.mime_type.clone(),
-                data_b64: BASE64.encode(&gen.bytes),
-                filename: format!("generated{ext}"),
-                size_bytes: gen.bytes.len(),
-            }],
-        );
+        // Skip allocating up to ~10.7 MiB base64 when the image exceeds the recent-image cache cap
+        let est_b64_len = gen.bytes.len().div_ceil(3) * 4;
+        if est_b64_len <= crate::llm::image::RECENT_IMAGE_MAX_TOTAL_BYTES {
+            self.remember_images(
+                session_key,
+                vec![ImageInput {
+                    mime_type: gen.mime_type.clone(),
+                    data_b64: BASE64.encode(&gen.bytes),
+                    filename: format!("generated{ext}"),
+                    size_bytes: gen.bytes.len(),
+                }],
+            );
+        } else {
+            // Only drop cached reference images; keep split/meme cooldowns & last_meme_id intact
+            self.inner
+                .recent_images
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear(Some(session_key));
+        }
         Ok((
             gen.bytes,
             gen.mime_type,
@@ -1767,20 +1791,25 @@ impl ChatService {
         {
             return Err(LLMError::new("DAILY_USER_LIMIT"));
         }
-        if settings.daily_token_limit > 0
-            && self
+        let today_tokens = if settings.daily_token_limit > 0 {
+            let toks = self
                 .inner
                 .store
                 .get_today_total_tokens(&self.inner.tz_name, None)
-                .unwrap_or(0)
-                >= settings.daily_token_limit
-        {
-            return Err(LLMError::new("DAILY_TOKEN_LIMIT"));
-        }
+                .unwrap_or(0);
+            if toks >= settings.daily_token_limit {
+                return Err(LLMError::new("DAILY_TOKEN_LIMIT"));
+            }
+            toks
+        } else {
+            0
+        };
 
         let mut recalled = false;
-        let effective_images = if !new_images.is_empty() {
-            new_images.clone()
+        let has_new_images = !new_images.is_empty();
+        // Move `new_images` into `effective_images` instead of deep-cloning up to 42.7 MiB of base64
+        let effective_images = if has_new_images {
+            new_images
         } else if !raw_text.is_empty() {
             let cached = self.recall_images(session_key, raw_text);
             if !cached.is_empty() {
@@ -1972,8 +2001,8 @@ impl ChatService {
             m.get(session_key).copied().unwrap_or(meme_cd)
         };
         let allow_meme_this_turn = settings.meme_enabled
-            && (!is_qa_turn || !new_images.is_empty())
-            && (!new_images.is_empty() || turns_since_meme >= meme_cd);
+            && (!is_qa_turn || has_new_images)
+            && (has_new_images || turns_since_meme >= meme_cd);
         let allow_online_this_turn = allow_meme_this_turn
             && settings.meme_online_search
             && self
@@ -2009,7 +2038,9 @@ impl ChatService {
         };
 
         let allow_draw_this_turn = settings.image_gen_enabled
-            && self.resolve_image_provider(&settings).is_some()
+            && self
+                .resolve_image_provider(&settings, Some(&provider))
+                .is_some()
             && (settings.daily_image_limit <= 0
                 || self
                     .inner
@@ -2087,10 +2118,10 @@ impl ChatService {
             search_missed_query.as_deref(),
             &meme_catalog,
             allow_meme_search && !has_web_grounding,
-            !new_images.is_empty(),
+            has_new_images,
             allow_meme_this_turn
                 && !has_web_grounding
-                && new_images.is_empty()
+                && !has_new_images
                 && turns_since_meme >= meme_cd + 2,
             allow_draw_this_turn,
         );
@@ -2165,17 +2196,19 @@ impl ChatService {
         let mut draw_log_tag = String::new();
 
         if !draw_prompt.is_empty() && allow_draw_this_turn {
-            let edit_srcs = if draw_is_edit {
+            let recalled_edit: Vec<ImageInput>;
+            let edit_srcs: &[ImageInput] = if draw_is_edit {
                 if !effective_images.is_empty() {
-                    effective_images.clone()
+                    &effective_images
                 } else {
-                    self.get_recent_images(session_key)
+                    recalled_edit = self.get_recent_images(session_key);
+                    &recalled_edit
                 }
             } else {
-                Vec::new()
+                &[]
             };
             match self
-                .run_image_gen(session_key, &draw_prompt, &edit_srcs)
+                .run_image_gen(session_key, &draw_prompt, edit_srcs)
                 .await
             {
                 Ok((g_bytes, g_mime, _, _, _, did_edit)) => {
@@ -2223,29 +2256,52 @@ impl ChatService {
                         .await
                     {
                         let mut saved_item: Option<MemeItem> = None;
+                        let mut fallback_bytes: Option<Vec<u8>> = Some(f_bytes);
                         if settings.meme_auto_save_online {
-                            match self.inner.store.add_meme(
-                                &f_bytes,
-                                &f_mime,
-                                &f_name,
-                                &f_tags,
-                                true,
-                                "remote:memecub",
-                            ) {
-                                Ok((item, _)) => saved_item = Some(item),
-                                Err(exc) => {
+                            let store_bg = self.inner.store.clone();
+                            let bytes_bg = fallback_bytes.take().unwrap_or_default();
+                            let mime_bg = f_mime.clone();
+                            let name_bg = f_name.clone();
+                            let tags_bg = f_tags.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                let res = store_bg.add_meme(
+                                    &bytes_bg,
+                                    &mime_bg,
+                                    &name_bg,
+                                    &tags_bg,
+                                    true,
+                                    "remote:memecub",
+                                );
+                                (res, bytes_bg)
+                            })
+                            .await
+                            {
+                                Ok((Ok((item, _)), returned_bytes)) => {
+                                    if item.enabled {
+                                        saved_item = Some(item);
+                                    } else {
+                                        fallback_bytes = Some(returned_bytes);
+                                    }
+                                }
+                                Ok((Err(exc), returned_bytes)) => {
+                                    fallback_bytes = Some(returned_bytes);
                                     info!(
                                         "Auto-saving online meme skipped ({exc}); sending ephemerally"
                                     );
                                 }
+                                Err(exc) => {
+                                    info!(
+                                        "Auto-saving online meme join failed ({exc}); sending ephemerally"
+                                    );
+                                }
                             }
                         }
-                        if let Some(item) = saved_item.filter(|i| i.enabled) {
+                        if let Some(item) = saved_item {
                             chosen_meme_id = Some(item.id);
                             picked_meme = Some(item);
-                        } else {
-                            ephemeral_sha = hex::encode(Sha256::digest(&f_bytes));
-                            ephemeral_bytes = Some(f_bytes);
+                        } else if let Some(raw_ephem) = fallback_bytes {
+                            ephemeral_sha = hex::encode(Sha256::digest(&raw_ephem));
+                            ephemeral_bytes = Some(raw_ephem);
                             ephemeral_mime = f_mime;
                             ephemeral_tags = f_tags;
                         }
@@ -2368,8 +2424,8 @@ impl ChatService {
         reply.meme_sha256 = ephemeral_sha;
         reply.meme_tags = ephemeral_tags.clone();
 
-        if !new_images.is_empty() && draw_log_tag.is_empty() {
-            self.remember_images(session_key, new_images);
+        if has_new_images && draw_log_tag.is_empty() {
+            self.remember_images(session_key, effective_images);
         }
 
         let meme_log_tag = if !draw_log_tag.is_empty() {
@@ -2425,12 +2481,7 @@ impl ChatService {
             .record_session_turn(session_key, &today_str);
 
         let within_budget = settings.daily_token_limit <= 0
-            || self
-                .inner
-                .store
-                .get_today_total_tokens(&self.inner.tz_name, None)
-                .unwrap_or(0)
-                < settings.daily_token_limit;
+            || today_tokens + reply.total_tokens.unwrap_or(0) < settings.daily_token_limit;
         if within_budget && settings.memory_enabled {
             if !raw_text.is_empty() && should_curate_immediately(raw_text) {
                 self.schedule_session_curation_full(session_key, None, true, 2, false);

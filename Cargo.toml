@@ -16,7 +16,7 @@ futures-util = "0.3"
 async-trait = "0.1"
 
 # HTTP server / client / WebSocket (100% pure rustls, zero OpenSSL)
-axum = { version = "0.8", features = ["json", "query", "multipart"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tower-http = { version = "0.6", features = ["compression-gzip"] }
@@ -24,7 +24,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 # CLI
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 
 # Serialization & config
 serde = { version = "1", features = ["derive"] }
@@ -36,10 +36,10 @@ rusqlite = { version = "0.34", features = ["bundled"] }
 
 # Embedded Svelte 5 frontend assets
 rust-embed = "8"
-mime_guess = "2"
+mime_guess = { version = "2", default-features = false }
 
 # Date/time & embedded IANA timezone database
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
 chrono-tz = "0.10"
 
 # Crypto / Ed25519 / hashing / encoding
@@ -53,7 +53,7 @@ rand = "0.9"
 crc32fast = "1"
 
 # Parsing, caching, utilities & logging
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 url = "2"
 percent-encoding = "2"
 quick-xml = "0.37"

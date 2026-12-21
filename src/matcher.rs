@@ -1,21 +1,35 @@
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use url::Url;
 
-use crate::models::{truncate_chars, Confidence, Product, Tier};
+use crate::models::{Confidence, Product, Tier};
 
 const TRACKING_QUERY_PREFIXES: &[&str] = &["utm_", "fbclid", "gclid", "ref", "s", "t", "si"];
 
+const STRONG_PHRASE_NAMES: &[&str] = &[
+    "en_reset_everyone",
+    "en_quota_reset",
+    "en_banked_reset",
+    "en_reset_again",
+    "en_reset_landing",
+    "en_we_reset",
+    "zh_global_reset",
+    "zh_quota_reset",
+    "zh_reset_quota",
+    "zh_reset_card",
+    "zh_reset_done",
+];
+
+const OFFICIAL_STRONG_NAMES: &[&str] = &["en_official_back_100", "en_official_reset_live"];
+
 struct MatcherRegexes {
     tag: Regex,
-    ws: Regex,
-    ctrl: Regex,
     tweet_id: Regex,
     codex: Regex,
     antigravity: Regex,
-    strong_phrases: Vec<(&'static str, Regex)>,
-    official_strong_phrases: Vec<(&'static str, Regex)>,
+    strong_phrases: RegexSet,
+    official_strong_phrases: RegexSet,
     generic_action: Regex,
     quota_context: Regex,
     global_signal: Regex,
@@ -30,80 +44,28 @@ fn rx() -> &'static MatcherRegexes {
     static RX: OnceLock<MatcherRegexes> = OnceLock::new();
     RX.get_or_init(|| {
         let clause = r"[^，。！？；,.\n]";
-        let strong_phrases = vec![
-            (
-                "en_reset_everyone",
-                Regex::new(r"(?i)\breset(?:ting|s)?\b[^.!?\n]{0,45}\b(?:everyone|all\s+users|all\s+paid|global(?:ly)?|weekly\s+limit|usage\s+limit|rate\s+limit|quota|credit|gemini\s+quota|codex)\b").unwrap(),
-            ),
-            (
-                "en_quota_reset",
-                Regex::new(r"(?i)\b(?:quota|usage\s+limit(?:s)?|rate\s+limit(?:s)?|weekly\s+limit(?:s)?|cap(?:s)?)\b[^.!?\n]{0,30}\b(?:has\s+been\s+|is\s+|was\s+|were\s+|will\s+be\s+)?(?:reset(?:ting)?|refreshed|cleared|wiped|restored|lifted)\b").unwrap(),
-            ),
-            (
-                "en_banked_reset",
-                Regex::new(r"(?i)\b(?:banked\s+(?:quota\s+)?reset(?:s)?|reset\s+credit(?:s)?|bonus\s+(?:quota|credit(?:s)?)|extra\s+reset)\b").unwrap(),
-            ),
-            (
-                "en_reset_again",
-                Regex::new(r"(?i)\b(?:reset(?:ting)?\s+again|reset\s+is\s+(?:done|complete|live|rolling\s+out))\b").unwrap(),
-            ),
-            (
-                "en_reset_landing",
-                Regex::new(r"(?i)\breset\s+land(?:s|ed|ing)\b").unwrap(),
-            ),
-            (
-                "en_we_reset",
-                Regex::new(r"(?i)\bwe\s+reset(?:\s+again)?\b").unwrap(),
-            ),
-            (
-                "zh_global_reset",
-                Regex::new(&format!(
-                    r"(?i)(?:全员|全体|所有人|所有用户|全部用户|全局|统一|官方){clause}{{0,16}}(?:重置|回满|清零|刷新|补偿){clause}{{0,10}}(?:额度|配额|限额|用量|次数|gemini|codex)?"
-                ))
-                .unwrap(),
-            ),
-            (
-                "zh_quota_reset",
-                Regex::new(&format!(
-                    r"(?i)(?:额度|配额|限额|用量|周额度|周限|gemini\s*额度|codex\s*额度){clause}{{0,8}}(?:已|已经|即将|将|再次|又|突然|提前|全面|全额|立即|好像)?(?:重置|回满|清零|恢复|刷新|双倍|翻倍)"
-                ))
-                .unwrap(),
-            ),
-            (
-                "zh_reset_quota",
-                Regex::new(&format!(
-                    r"(?i)(?:重置|清零|回满|刷新|补偿){clause}{{0,10}}(?:gemini\s*|codex\s*)?(?:额度|配额|限额|用量|周额度|周限|重置卡)"
-                ))
-                .unwrap(),
-            ),
-            (
-                "zh_reset_card",
-                Regex::new(r"(?:额度重置卡|重置卡|重置额度)").unwrap(),
-            ),
-            (
-                "zh_reset_done",
-                Regex::new(&format!(
-                    r"(?i)(?:codex|antigravity|反重力){clause}{{0,10}}(?:又|已经|刚|刚刚|突然|提前|全面|全员|再次)重置(?:了|啦|！|!)?"
-                ))
-                .unwrap(),
-            ),
+        let strong_patterns = [
+            r"(?i)\breset(?:ting|s)?\b[^.!?\n]{0,45}\b(?:everyone|all\s+users|all\s+paid|global(?:ly)?|weekly\s+limit|usage\s+limit|rate\s+limit|quota|credit|gemini\s+quota|codex)\b".to_string(),
+            r"(?i)\b(?:quota|usage\s+limit(?:s)?|rate\s+limit(?:s)?|weekly\s+limit(?:s)?|cap(?:s)?)\b[^.!?\n]{0,30}\b(?:has\s+been\s+|is\s+|was\s+|were\s+|will\s+be\s+)?(?:reset(?:ting)?|refreshed|cleared|wiped|restored|lifted)\b".to_string(),
+            r"(?i)\b(?:banked\s+(?:quota\s+)?reset(?:s)?|reset\s+credit(?:s)?|bonus\s+(?:quota|credit(?:s)?)|extra\s+reset)\b".to_string(),
+            r"(?i)\b(?:reset(?:ting)?\s+again|reset\s+is\s+(?:done|complete|live|rolling\s+out))\b".to_string(),
+            r"(?i)\breset\s+land(?:s|ed|ing)\b".to_string(),
+            r"(?i)\bwe\s+reset(?:\s+again)?\b".to_string(),
+            format!(r"(?i)(?:全员|全体|所有人|所有用户|全部用户|全局|统一|官方){clause}{{0,16}}(?:重置|回满|清零|刷新|补偿){clause}{{0,10}}(?:额度|配额|限额|用量|次数|gemini|codex)?"),
+            format!(r"(?i)(?:额度|配额|限额|用量|周额度|周限|gemini\s*额度|codex\s*额度){clause}{{0,8}}(?:已|已经|即将|将|再次|又|突然|提前|全面|全额|立即|好像)?(?:重置|回满|清零|恢复|刷新|双倍|翻倍)"),
+            format!(r"(?i)(?:重置|清零|回满|刷新|补偿){clause}{{0,10}}(?:gemini\s*|codex\s*)?(?:额度|配额|限额|用量|周额度|周限|重置卡)"),
+            r"(?:额度重置卡|重置卡|重置额度)".to_string(),
+            format!(r"(?i)(?:codex|antigravity|反重力){clause}{{0,10}}(?:又|已经|刚|刚刚|突然|提前|全面|全员|再次)重置(?:了|啦|！|!)?"),
         ];
-
-        let official_strong_phrases = vec![
-            (
-                "en_official_back_100",
-                Regex::new(r"(?i)\bback\s+to\s+100%").unwrap(),
-            ),
-            (
-                "en_official_reset_live",
-                Regex::new(r"(?i)\breset\s+(?:is\s+)?(?:live|done|complete|out)\b").unwrap(),
-            ),
-        ];
+        let strong_phrases = RegexSet::new(&strong_patterns).unwrap();
+        let official_strong_phrases = RegexSet::new([
+            r"(?i)\bback\s+to\s+100%",
+            r"(?i)\breset\s+(?:is\s+)?(?:live|done|complete|out)\b",
+        ])
+        .unwrap();
 
         MatcherRegexes {
             tag: Regex::new(r"<[^>]+>").unwrap(),
-            ws: Regex::new(r"\s+").unwrap(),
-            ctrl: Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").unwrap(),
             tweet_id: Regex::new(
                 r"(?i)(?:https?://)?(?:www\.|mobile\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|nitter\.[^/]+)/[^/\s]+/status/(\d+)",
             )
@@ -152,28 +114,80 @@ fn rx() -> &'static MatcherRegexes {
     })
 }
 
+/// Single-pass control-char stripping, whitespace collapsing, and optional character capping.
 pub fn clean_text(raw: &str, max_len: usize) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let no_ctrl = rx().ctrl.replace_all(raw, "");
-    let collapsed = rx().ws.replace_all(&no_ctrl, " ");
-    let trimmed = collapsed.trim();
-    if max_len > 0 && trimmed.chars().count() > max_len {
-        let head = truncate_chars(trimmed, max_len.saturating_sub(1));
-        format!("{}…", head.trim_end())
+    let cap_hint = if max_len > 0 {
+        raw.len().min(max_len.saturating_mul(4))
     } else {
-        trimmed.to_string()
+        raw.len()
+    };
+    let mut out = String::with_capacity(cap_hint);
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if (code <= 0x08)
+            || code == 0x0b
+            || code == 0x0c
+            || (0x0e..=0x1f).contains(&code)
+            || code == 0x7f
+        {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if max_len > 0 && count >= max_len {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if max_len > 0 && count >= max_len {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
     }
+
+    if truncated && max_len > 0 {
+        // Keep exact `max_len - 1` chars + ellipsis semantics matching previous `clean_text`
+        let keep = max_len.saturating_sub(1);
+        let cut = out
+            .char_indices()
+            .nth(keep)
+            .map(|(i, _)| i)
+            .unwrap_or(out.len());
+        let trimmed_len = out[..cut].trim_end().len();
+        out.truncate(trimmed_len);
+        out.push('…');
+    }
+    out
 }
 
-pub fn strip_html(raw: &str) -> String {
+pub fn strip_html_capped(raw: &str, max_len: usize) -> String {
     if raw.is_empty() {
         return String::new();
     }
     let decoded = html_escape::decode_html_entities(raw);
     let stripped = rx().tag.replace_all(&decoded, " ");
-    clean_text(&stripped, 0)
+    clean_text(&stripped, max_len)
+}
+
+pub fn strip_html(raw: &str) -> String {
+    strip_html_capped(raw, 0)
 }
 
 pub fn extract_tweet_id(texts: &[&str]) -> Option<String> {
@@ -313,58 +327,53 @@ pub fn match_reset_announcement(
         return MatchOutcome::rejected(Product::Unknown, None);
     }
 
-    let title_strong: Vec<&str> = r
-        .strong_phrases
-        .iter()
-        .filter(|(_, pat)| pat.is_match(title))
-        .map(|(name, _)| *name)
-        .collect();
-    let mut strong_hits: Vec<&str> = r
-        .strong_phrases
-        .iter()
-        .filter(|(_, pat)| pat.is_match(&combined))
-        .map(|(name, _)| *name)
-        .collect();
-    if tier == Tier::Official {
-        for (name, pat) in &r.official_strong_phrases {
-            if pat.is_match(&combined) {
-                strong_hits.push(*name);
-            }
-        }
-    }
-    let title_has_action = r.generic_action.is_match(title);
-    let title_has_quota = r.quota_context.is_match(title);
-    let has_action = r.generic_action.is_match(&combined);
-    let has_quota = r.quota_context.is_match(&combined);
-    let has_global = r.global_signal.is_match(&combined);
-    let title_has_confirm = r.confirmation.is_match(title);
-    let has_confirm = r.confirmation.is_match(&combined);
-
-    if r.negative_tech.is_match(&combined) && strong_hits.is_empty() {
-        return MatchOutcome::rejected(product, Some("negative_tech"));
-    }
+    let neg_tech = r.negative_tech.is_match(&combined);
+    let mut title_has_strong = false;
 
     if tier == Tier::Community {
-        if title_strong.is_empty() && !(title_has_action && title_has_quota) {
+        if neg_tech && !r.strong_phrases.is_match(&combined) {
+            return MatchOutcome::rejected(product, Some("negative_tech"));
+        }
+        title_has_strong = r.strong_phrases.is_match(title);
+        if !title_has_strong
+            && !(r.generic_action.is_match(title) && r.quota_context.is_match(title))
+        {
             return MatchOutcome::rejected(product, Some("no_reset_in_title"));
         }
-        if r.question.is_match(title) && !has_confirm {
+        if r.question.is_match(title) && !r.confirmation.is_match(&combined) {
             return MatchOutcome::rejected(product, Some("question_post"));
         }
-        if r.negative_rant.is_match(title) && !title_has_confirm {
+        if r.negative_rant.is_match(title) && !r.confirmation.is_match(title) {
             return MatchOutcome::rejected(product, Some("personal_rant"));
+        }
+    }
+
+    let mut strong_hits: Vec<&'static str> = r
+        .strong_phrases
+        .matches(&combined)
+        .into_iter()
+        .map(|idx| STRONG_PHRASE_NAMES[idx])
+        .collect();
+    if tier == Tier::Official {
+        for idx in r.official_strong_phrases.matches(&combined) {
+            strong_hits.push(OFFICIAL_STRONG_NAMES[idx]);
+        }
+        if neg_tech && strong_hits.is_empty() {
+            return MatchOutcome::rejected(product, Some("negative_tech"));
         }
     }
 
     let mut reasons: Vec<String> = Vec::new();
     if !strong_hits.is_empty() {
         reasons.extend(strong_hits.iter().map(|s| (*s).to_string()));
-    } else if has_action && has_quota {
+    } else if r.generic_action.is_match(&combined) && r.quota_context.is_match(&combined) {
         reasons.push("action_and_quota".to_string());
     } else {
         return MatchOutcome::rejected(product, None);
     }
 
+    let has_global = r.global_signal.is_match(&combined);
+    let has_confirm = r.confirmation.is_match(&combined);
     if has_global {
         reasons.push("global_signal".to_string());
     }
@@ -378,9 +387,9 @@ pub fn match_reset_announcement(
         } else {
             Confidence::Medium
         }
-    } else if !title_strong.is_empty() && (has_global || has_confirm) {
+    } else if title_has_strong && (has_global || has_confirm) {
         Confidence::High
-    } else if !title_strong.is_empty() && !r.negative_rant.is_match(&combined) {
+    } else if title_has_strong && !r.negative_rant.is_match(&combined) {
         Confidence::Medium
     } else {
         Confidence::Low

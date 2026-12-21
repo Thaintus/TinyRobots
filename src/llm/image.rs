@@ -202,12 +202,10 @@ pub async fn run_generate_image(
                 form = form.text("output_format", "jpeg");
             }
             for (fname, raw, mime) in &decoded_srcs {
-                let mut part = Part::bytes(raw.clone()).file_name(fname.clone());
-                if let Ok(p_mime) = part.mime_str(mime) {
-                    part = p_mime;
-                } else {
-                    part = Part::bytes(raw.clone()).file_name(fname.clone());
-                }
+                let part = Part::bytes(raw.clone())
+                    .file_name(fname.clone())
+                    .mime_str(mime)
+                    .unwrap_or_else(|_| Part::bytes(raw.clone()).file_name(fname.clone()));
                 form = form.part(field_name.to_string(), part);
             }
             let resp = client
@@ -286,6 +284,18 @@ pub async fn run_generate_image(
     }
     let body: Value = serde_json::from_str(&resp_text)
         .map_err(|_| LLMError::new("生图接口返回了非 JSON 内容"))?;
+    // Release up-to-40 MiB raw HTTP text before decoding the image payload
+    drop(resp_text);
+    let usage = body.get("usage").and_then(|v| v.as_object());
+    let num_i64 = |k: &str| -> Option<i64> {
+        usage
+            .and_then(|u| u.get(k))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+    };
+    let p_tok = num_i64("input_tokens").or_else(|| num_i64("prompt_tokens"));
+    let c_tok = num_i64("output_tokens").or_else(|| num_i64("completion_tokens"));
+    let t_tok = num_i64("total_tokens");
+
     let first = body
         .get("data")
         .and_then(|v| v.as_array())
@@ -302,6 +312,7 @@ pub async fn run_generate_image(
         let decoded = BASE64
             .decode(b64_val.as_bytes())
             .map_err(|_| LLMError::new("生图结果 base64 解码失败"))?;
+        drop(body);
         if decoded.is_empty() {
             return Err(LLMError::new("生图结果为空"));
         }
@@ -315,10 +326,12 @@ pub async fn run_generate_image(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
     {
+        drop(body);
         let img_in = download_image_as_input(
             no_redir_client,
-            url_val,
+            &url_val,
             "",
             "",
             MAX_IMAGE_BYTES,
@@ -340,16 +353,6 @@ pub async fn run_generate_image(
     } else {
         return Err(LLMError::new("生图接口未返回有效的图片内容或链接"));
     };
-
-    let usage = body.get("usage").and_then(|v| v.as_object());
-    let num_i64 = |k: &str| -> Option<i64> {
-        usage
-            .and_then(|u| u.get(k))
-            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-    };
-    let p_tok = num_i64("input_tokens").or_else(|| num_i64("prompt_tokens"));
-    let c_tok = num_i64("output_tokens").or_else(|| num_i64("completion_tokens"));
-    let t_tok = num_i64("total_tokens");
 
     Ok(GeneratedImage {
         bytes: raw_bytes,

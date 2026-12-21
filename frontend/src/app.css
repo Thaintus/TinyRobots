@@ -43,3 +43,13 @@ body {
 input[type="range"] {
   accent-color: #22c55e;
 }
+
+.cv-meme-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 230px;
+}
+
+.cv-msg-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}

@@ -318,9 +318,25 @@ fn resolve_probe_provider(
 pub async fn get_presets(
     State(state): State<WebState>,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<axum::response::Response> {
     require_auth(&state, &headers)?;
-    Ok(Json(json!({ "presets": provider_presets() })))
+    static CACHED_JSON: std::sync::OnceLock<axum::body::Bytes> = std::sync::OnceLock::new();
+    let bytes = CACHED_JSON.get_or_init(|| {
+        axum::body::Bytes::from(
+            serde_json::to_vec(&json!({ "presets": provider_presets() }))
+                .unwrap_or_else(|_| b"{\"presets\":[]}".to_vec()),
+        )
+    });
+    Ok(axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::CACHE_CONTROL, "private, max-age=86400")
+        .body(axum::body::Body::from(bytes.clone()))
+        .unwrap_or_else(|_| {
+            axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        }))
 }
 
 pub async fn list_providers(
@@ -328,17 +344,19 @@ pub async fn list_providers(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
+    let store = state.service.store.clone();
+    let tz_str = state.service.config.app.timezone.clone();
+    let (usage_map, list) = tokio::task::spawn_blocking(move || {
+        let usage = store
+            .get_provider_usage_summary(&tz_str, None, None)
+            .unwrap_or_default();
+        let providers = store.list_providers()?;
+        Ok::<_, crate::store::StoreError>((usage, providers))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let tz = &state.service.config.app.timezone;
-    let usage_map = state
-        .service
-        .store
-        .get_provider_usage_summary(tz, None, None)
-        .unwrap_or_default();
-    let list = state
-        .service
-        .store
-        .list_providers()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
     let items: Vec<Value> = list
         .iter()
         .map(|p| provider_with_usage(p, &usage_map, tz))

@@ -230,11 +230,11 @@ impl QQBotClient {
         dry_run_override.unwrap_or_else(|| self.settings.effective_dry_run())
     }
 
-    async fn request(
+    async fn request_raw_json(
         &self,
         method: Method,
         path: &str,
-        body: Option<&Value>,
+        raw_body: Option<axum::body::Bytes>,
         timeout_secs: f64,
     ) -> Result<Value, QQApiError> {
         let url = format!("{}{}", self.api_base_url, path);
@@ -246,8 +246,8 @@ impl QQBotClient {
                 .header(AUTHORIZATION, format!("QQBot {token}"))
                 .header(CONTENT_TYPE, "application/json")
                 .timeout(Duration::from_secs_f64(timeout_secs.max(5.0)));
-            if let Some(b) = body {
-                req = req.json(b);
+            if let Some(ref b) = raw_body {
+                req = req.body(b.clone());
             }
             let resp = req
                 .send()
@@ -290,6 +290,24 @@ impl QQBotClient {
             return Ok(parsed);
         }
         Err(QQApiError::new("QQ API 认证重试失败", 401, None))
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout_secs: f64,
+    ) -> Result<Value, QQApiError> {
+        let raw_body = body
+            .map(|b| {
+                serde_json::to_vec(b)
+                    .map(axum::body::Bytes::from)
+                    .map_err(|e| QQApiError::new(format!("QQ 请求序列化失败：{e}"), 0, None))
+            })
+            .transpose()?;
+        self.request_raw_json(method, path, raw_body, timeout_secs)
+            .await
     }
 
     pub async fn get_gateway_url(&self) -> Result<String, QQApiError> {
@@ -382,12 +400,16 @@ impl QQBotClient {
                 ));
             }
         };
-        let body = json!({
-            "file_type": 1,
-            "file_data": BASE64.encode(image_bytes),
-            "srv_send_msg": false,
-        });
-        let data = self.request(Method::POST, &path, Some(&body), 30.0).await?;
+        // Build JSON directly without an intermediate `serde_json::Value` DOM copy of the base64 payload
+        let b64_len = image_bytes.len().div_ceil(3) * 4;
+        let mut json_buf = String::with_capacity(64 + b64_len);
+        json_buf.push_str("{\"file_type\":1,\"file_data\":\"");
+        BASE64.encode_string(image_bytes, &mut json_buf);
+        json_buf.push_str("\",\"srv_send_msg\":false}");
+        let raw_json = axum::body::Bytes::from(json_buf.into_bytes());
+        let data = self
+            .request_raw_json(Method::POST, &path, Some(raw_json), 30.0)
+            .await?;
         let file_info = data
             .get("file_info")
             .and_then(|v| v.as_str())
@@ -444,35 +466,38 @@ impl QQBotClient {
                 if let Some(fi) = self.get_cached_media(target, cache_key) {
                     (fi, true)
                 } else {
-                    let raw = if let Some(b) = loaded_bytes.as_ref() {
-                        b.clone()
-                    } else if let Some(ref f) = loader {
-                        let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
-                        loaded_bytes = Some(b.clone());
-                        b
-                    } else {
-                        return Err(QQApiError::new("缺少待发送图片内容", 400, None));
-                    };
+                    if loaded_bytes.is_none() {
+                        if let Some(ref f) = loader {
+                            let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
+                            loaded_bytes = Some(b);
+                        } else {
+                            return Err(QQApiError::new("缺少待发送图片内容", 400, None));
+                        }
+                    }
+                    let raw = loaded_bytes.as_deref().unwrap_or(&[]);
                     if raw.is_empty() {
                         return Err(QQApiError::new("待发送图片内容为空", 400, None));
                     }
-                    let fi = self.upload_image(target, &raw, cache_key, true).await?;
+                    let fi = self.upload_image(target, raw, cache_key, true).await?;
+                    // Once uploaded (used_cache=false), retry is impossible — drop raw bytes before POST /messages
+                    loaded_bytes = None;
                     (fi, false)
                 }
             } else {
-                let raw = if let Some(b) = loaded_bytes.as_ref() {
-                    b.clone()
-                } else if let Some(ref f) = loader {
-                    let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
-                    loaded_bytes = Some(b.clone());
-                    b
-                } else {
-                    return Err(QQApiError::new("缺少待发送图片内容", 400, None));
-                };
+                if loaded_bytes.is_none() {
+                    if let Some(ref f) = loader {
+                        let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
+                        loaded_bytes = Some(b);
+                    } else {
+                        return Err(QQApiError::new("缺少待发送图片内容", 400, None));
+                    }
+                }
+                let raw = loaded_bytes.as_deref().unwrap_or(&[]);
                 if raw.is_empty() {
                     return Err(QQApiError::new("待发送图片内容为空", 400, None));
                 }
-                let fi = self.upload_image(target, &raw, cache_key, true).await?;
+                let fi = self.upload_image(target, raw, cache_key, true).await?;
+                loaded_bytes = None;
                 (fi, false)
             };
 

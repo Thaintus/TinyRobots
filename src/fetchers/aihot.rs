@@ -44,15 +44,15 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
         serde_json::from_slice(raw_bytes).map_err(|e| format!("Invalid JSON: {e}"))?;
     let items = payload
         .get("items")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let default_prod = opt_str(source, "default_product").map(Product::from_str_lossy);
     let skip_filter = opt_bool(source, "skip_keyword_filter", false);
 
     let mut events = Vec::new();
-    for item in &items {
+    for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };

@@ -241,7 +241,7 @@ pub struct LLMClient {
     proxy: String,
     direct: Client,
     proxied: StdMutex<Option<Client>>,
-    no_redir: Client,
+    no_redir: StdMutex<Option<Client>>,
     proxied_no_redir: StdMutex<Option<Client>>,
     skip_ssrf_for_test: bool,
     openai_quirks: StdMutex<HashMap<QuirkKey, OpenAiQuirks>>,
@@ -251,13 +251,31 @@ pub struct LLMClient {
 impl LLMClient {
     pub fn new(proxy: &str) -> Self {
         let direct = Self::build_client(None, true);
-        let no_redir = Self::build_client(None, false);
         Self {
             proxy: proxy.trim().to_string(),
             direct,
             proxied: StdMutex::new(None),
-            no_redir,
+            no_redir: StdMutex::new(None),
             proxied_no_redir: StdMutex::new(None),
+            skip_ssrf_for_test: false,
+            openai_quirks: StdMutex::new(HashMap::new()),
+            no_thinking_models: StdMutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn with_clients(
+        proxy: &str,
+        direct: Client,
+        no_redir: Client,
+        proxied: Option<Client>,
+        proxied_no_redir: Option<Client>,
+    ) -> Self {
+        Self {
+            proxy: proxy.trim().to_string(),
+            direct,
+            proxied: StdMutex::new(proxied),
+            no_redir: StdMutex::new(Some(no_redir)),
+            proxied_no_redir: StdMutex::new(proxied_no_redir),
             skip_ssrf_for_test: false,
             openai_quirks: StdMutex::new(HashMap::new()),
             no_thinking_models: StdMutex::new(HashSet::new()),
@@ -269,7 +287,7 @@ impl LLMClient {
             proxy: String::new(),
             direct,
             proxied: StdMutex::new(None),
-            no_redir,
+            no_redir: StdMutex::new(Some(no_redir)),
             proxied_no_redir: StdMutex::new(None),
             skip_ssrf_for_test: true,
             openai_quirks: StdMutex::new(HashMap::new()),
@@ -321,7 +339,11 @@ impl LLMClient {
                 return c.clone();
             }
         }
-        self.no_redir.clone()
+        let mut guard = self.no_redir.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(Self::build_client(None, false));
+        }
+        guard.as_ref().expect("direct no_redir client").clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -374,20 +396,24 @@ impl LLMClient {
                 for _ in 0..6 {
                     tried_token_params.insert(quirks.token_param.clone());
                     let sent_effort = pick_openai_reasoning_effort(&desired_effort, model, &quirks);
-                    let body = build_openai_body(
-                        model,
-                        messages,
-                        system_prompt,
-                        temperature,
-                        max_tokens,
-                        &quirks,
-                        img_slice,
-                        sent_effort.as_deref(),
-                    );
+                    let payload = {
+                        let body = build_openai_body(
+                            model,
+                            messages,
+                            system_prompt,
+                            temperature,
+                            max_tokens,
+                            &quirks,
+                            img_slice,
+                            sent_effort.as_deref(),
+                        );
+                        serde_json::to_vec(&body)
+                            .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?
+                    };
                     let resp = client
                         .post(&url)
                         .headers(headers.clone())
-                        .json(&body)
+                        .body(payload)
                         .timeout(timeout)
                         .send()
                         .await
@@ -484,20 +510,24 @@ impl LLMClient {
 
                 for _ in 0..6 {
                     let sent_effort = pick_openai_reasoning_effort(&desired_effort, model, &quirks);
-                    let body = build_openai_responses_body(
-                        model,
-                        messages,
-                        system_prompt,
-                        temperature,
-                        max_tokens,
-                        &quirks,
-                        img_slice,
-                        sent_effort.as_deref(),
-                    );
+                    let payload = {
+                        let body = build_openai_responses_body(
+                            model,
+                            messages,
+                            system_prompt,
+                            temperature,
+                            max_tokens,
+                            &quirks,
+                            img_slice,
+                            sent_effort.as_deref(),
+                        );
+                        serde_json::to_vec(&body)
+                            .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?
+                    };
                     let resp = client
                         .post(&url)
                         .headers(headers.clone())
-                        .json(&body)
+                        .body(payload)
                         .timeout(timeout)
                         .send()
                         .await
@@ -579,9 +609,8 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let norm_msgs = normalize_turn_messages(messages);
-                let mut ant_msgs: Vec<Map<String, Value>> = norm_msgs
-                    .iter()
+                let mut ant_msgs: Vec<Map<String, Value>> = normalize_turn_messages(messages)
+                    .into_iter()
                     .map(|m| {
                         let mut obj = Map::new();
                         let role = if m.role == "assistant" {
@@ -590,7 +619,7 @@ impl LLMClient {
                             "user"
                         };
                         obj.insert("role".to_string(), Value::String(role.to_string()));
-                        obj.insert("content".to_string(), Value::String(m.content.clone()));
+                        obj.insert("content".to_string(), Value::String(m.content));
                         obj
                     })
                     .collect();
@@ -676,10 +705,14 @@ impl LLMClient {
                     );
                 }
 
+                let has_thinking = body.contains_key("thinking");
+                let payload = serde_json::to_vec(&body)
+                    .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
+                let mut body_for_retry = if has_thinking { Some(body) } else { None };
                 let mut resp = client
                     .post(&url)
                     .headers(headers.clone())
-                    .json(&body)
+                    .body(payload)
                     .timeout(timeout)
                     .send()
                     .await
@@ -689,46 +722,53 @@ impl LLMClient {
                     .await
                     .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
 
-                if matches!(status, 400 | 422) && body.contains_key("thinking") {
-                    let err_low = extract_error_message(status, &resp_text).to_lowercase();
-                    if err_low.contains("thinking")
-                        && [
-                            "unsupported",
-                            "not support",
-                            "does not support",
-                            "invalid",
-                            "unknown",
-                            "unrecognized",
-                        ]
-                        .iter()
-                        .any(|k| err_low.contains(k))
-                    {
-                        info!("Retrying Anthropic request for {model} without thinking parameter");
-                        body.remove("thinking");
-                        body.insert("max_tokens".to_string(), json!(max_tokens));
-                        body.insert("temperature".to_string(), json!(temperature));
-                        applied_effort = "off".to_string();
-                        resp = client
-                            .post(&url)
-                            .headers(headers)
-                            .json(&body)
-                            .timeout(timeout)
-                            .send()
-                            .await
-                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                        status = resp.status().as_u16();
-                        resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
-                            .await
-                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                        if status < 400 {
-                            let mut set = self
-                                .no_thinking_models
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if set.len() > 256 {
-                                set.clear();
+                if matches!(status, 400 | 422) {
+                    if let Some(mut body) = body_for_retry.take() {
+                        let err_low = extract_error_message(status, &resp_text).to_lowercase();
+                        if err_low.contains("thinking")
+                            && [
+                                "unsupported",
+                                "not support",
+                                "does not support",
+                                "invalid",
+                                "unknown",
+                                "unrecognized",
+                            ]
+                            .iter()
+                            .any(|k| err_low.contains(k))
+                        {
+                            info!(
+                                "Retrying Anthropic request for {model} without thinking parameter"
+                            );
+                            body.remove("thinking");
+                            body.insert("max_tokens".to_string(), json!(max_tokens));
+                            body.insert("temperature".to_string(), json!(temperature));
+                            applied_effort = "off".to_string();
+                            let retry_payload = serde_json::to_vec(&body)
+                                .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
+                            drop(body);
+                            resp = client
+                                .post(&url)
+                                .headers(headers)
+                                .body(retry_payload)
+                                .timeout(timeout)
+                                .send()
+                                .await
+                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                            status = resp.status().as_u16();
+                            resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+                                .await
+                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                            if status < 400 {
+                                let mut set = self
+                                    .no_thinking_models
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if set.len() > 256 {
+                                    set.clear();
+                                }
+                                set.insert(ant_tkey);
                             }
-                            set.insert(ant_tkey);
                         }
                     }
                 }
@@ -774,9 +814,8 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let norm_msgs = normalize_turn_messages(messages);
-                let mut contents: Vec<Map<String, Value>> = norm_msgs
-                    .iter()
+                let mut contents: Vec<Map<String, Value>> = normalize_turn_messages(messages)
+                    .into_iter()
                     .map(|m| {
                         let mut obj = Map::new();
                         let role = if m.role == "assistant" {
@@ -869,10 +908,14 @@ impl LLMClient {
                     );
                 }
 
+                let has_thinking = gen_cfg.contains_key("thinkingConfig");
+                let payload = serde_json::to_vec(&body)
+                    .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
+                let mut body_for_retry = if has_thinking { Some(body) } else { None };
                 let mut resp = client
                     .post(&url)
                     .headers(headers.clone())
-                    .json(&body)
+                    .body(payload)
                     .timeout(timeout)
                     .send()
                     .await
@@ -882,38 +925,45 @@ impl LLMClient {
                     .await
                     .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
 
-                if matches!(status, 400 | 422) && gen_cfg.contains_key("thinkingConfig") {
-                    let err_low = extract_error_message(status, &resp_text).to_lowercase();
-                    if err_low.contains("thinking") {
-                        info!("Retrying Gemini request for {model_clean} without thinkingConfig");
-                        gen_cfg.remove("thinkingConfig");
-                        gen_cfg.insert(
-                            "maxOutputTokens".to_string(),
-                            json!(16384_i64.min(max_tokens.max(1024))),
-                        );
-                        body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
-                        applied_effort = "off".to_string();
-                        resp = client
-                            .post(&url)
-                            .headers(headers)
-                            .json(&body)
-                            .timeout(timeout)
-                            .send()
-                            .await
-                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                        status = resp.status().as_u16();
-                        resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
-                            .await
-                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                        if status < 400 {
-                            let mut set = self
-                                .no_thinking_models
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if set.len() > 256 {
-                                set.clear();
+                if matches!(status, 400 | 422) {
+                    if let Some(mut body) = body_for_retry.take() {
+                        let err_low = extract_error_message(status, &resp_text).to_lowercase();
+                        if err_low.contains("thinking") {
+                            info!(
+                                "Retrying Gemini request for {model_clean} without thinkingConfig"
+                            );
+                            gen_cfg.remove("thinkingConfig");
+                            gen_cfg.insert(
+                                "maxOutputTokens".to_string(),
+                                json!(16384_i64.min(max_tokens.max(1024))),
+                            );
+                            body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
+                            applied_effort = "off".to_string();
+                            let retry_payload = serde_json::to_vec(&body)
+                                .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
+                            drop(body);
+                            resp = client
+                                .post(&url)
+                                .headers(headers)
+                                .body(retry_payload)
+                                .timeout(timeout)
+                                .send()
+                                .await
+                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                            status = resp.status().as_u16();
+                            resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+                                .await
+                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                            if status < 400 {
+                                let mut set = self
+                                    .no_thinking_models
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if set.len() > 256 {
+                                    set.clear();
+                                }
+                                set.insert(gem_tkey);
                             }
-                            set.insert(gem_tkey);
                         }
                     }
                 }

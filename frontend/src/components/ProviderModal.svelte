@@ -2,7 +2,13 @@
   import Modal from './ui/Modal.svelte';
   import CustomSelect from './ui/CustomSelect.svelte';
   import Switch from './ui/Switch.svelte';
-  import { createProvider, probeProviderModels, testProvider, updateProvider } from '../lib/api';
+  import {
+    createProvider,
+    isAbortError,
+    probeProviderModels,
+    testProvider,
+    updateProvider,
+  } from '../lib/api';
   import { MODEL_THINKING_OPTIONS, THINKING_EFFORT_OPTIONS } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type { Protocol, ProviderPreset, ProviderPublic, ThinkingEffort } from '../lib/types';
@@ -83,11 +89,15 @@
 
   $effect(() => {
     modalSession += 1;
+    modelsCtrl?.abort();
+    testCtrl?.abort();
     if (!open) {
+      saving = false;
       fetchingModels = false;
       testing = false;
       return;
     }
+    saving = false;
     testOutput = '';
     fetchedModels = [];
     fetchingModels = false;
@@ -105,11 +115,12 @@
       thinkingEffort = editing.thinking_effort || 'medium';
       modelThinking = { ...editing.model_thinking };
       useProxy = editing.use_proxy;
-      headersJson =
+      const hdrs =
         Object.keys(editing.extra_headers || {}).length > 0
           ? JSON.stringify(editing.extra_headers, null, 2)
           : '';
-      showAdvanced = editing.use_proxy || headersJson.length > 0;
+      headersJson = hdrs;
+      showAdvanced = editing.use_proxy || hdrs.length > 0;
     } else if (preset) {
       name = preset.name;
       protocol = preset.protocol;
@@ -177,45 +188,61 @@
     };
   }
 
+  let modelsCtrl: AbortController | null = null;
+  let testCtrl: AbortController | null = null;
+
+  $effect(() => {
+    return () => {
+      modelsCtrl?.abort();
+      testCtrl?.abort();
+    };
+  });
+
   async function handleFetchModels() {
     const payload = buildProbePayload();
     if (!payload) return;
+    modelsCtrl?.abort();
+    const ctrl = new AbortController();
+    modelsCtrl = ctrl;
     const seq = modalSession;
     fetchingModels = true;
     try {
-      const res = await probeProviderModels(payload);
-      if (seq !== modalSession) return;
+      const res = await probeProviderModels(payload, ctrl.signal);
+      if (seq !== modalSession || ctrl.signal.aborted) return;
       fetchedModels = res.models;
       if (res.models.length > 0 && !model.trim()) {
         model = res.models[0];
       }
       toast.success(`拉取到 ${res.count} 个模型`);
     } catch (err) {
-      if (seq !== modalSession) return;
+      if (seq !== modalSession || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : '拉取模型失败');
     } finally {
-      if (seq === modalSession) fetchingModels = false;
+      if (seq === modalSession && modelsCtrl === ctrl) fetchingModels = false;
     }
   }
 
   async function handleTest() {
     const payload = buildProbePayload();
     if (!payload) return;
+    testCtrl?.abort();
+    const ctrl = new AbortController();
+    testCtrl = ctrl;
     const seq = modalSession;
     testing = true;
     testOutput = '';
     try {
-      const res = await testProvider(payload);
-      if (seq !== modalSession) return;
+      const res = await testProvider(payload, ctrl.signal);
+      if (seq !== modalSession || ctrl.signal.aborted) return;
       testOutput = `成功（${res.latency_ms}ms · ${res.model} · 思考:${res.thinking_effort}）：${res.reply}`;
       toast.success(`连接测试成功 (${res.latency_ms}ms)`);
     } catch (err) {
-      if (seq !== modalSession) return;
+      if (seq !== modalSession || isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : '连接测试失败';
       testOutput = `测试失败：${msg}`;
       toast.error(msg);
     } finally {
-      if (seq === modalSession) testing = false;
+      if (seq === modalSession && testCtrl === ctrl) testing = false;
     }
   }
 
@@ -250,6 +277,7 @@
       model_thinking: cleanMt,
     };
 
+    const seq = modalSession;
     saving = true;
     try {
       if (editing) {
@@ -260,20 +288,30 @@
         toast.success(setActive ? '已添加并设为当前供应商' : '已保存供应商');
       }
       onsaved();
-      onclose();
+      if (seq === modalSession) {
+        onclose();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
-      saving = false;
+      if (seq === modalSession) {
+        saving = false;
+      }
     }
   }
 
   function addModelToList(m: string) {
+    const s = m.trim();
+    if (!s) return;
     if (!model.trim()) {
-      model = m;
+      model = s;
     }
-    if (!parsedModelsList.includes(m)) {
-      modelsText = modelsText.trim() ? `${modelsText.trim()}, ${m}` : m;
+    const existing = modelsText
+      .split(/[\n,，]+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (!existing.includes(s)) {
+      modelsText = modelsText.trim() ? `${modelsText.trim()}, ${s}` : s;
     }
   }
 

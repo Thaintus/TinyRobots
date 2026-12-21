@@ -31,6 +31,8 @@ pub struct MonitorService {
     pub config: Config,
     pub store: Store,
     pub fetch_client: Client,
+    pub no_redir_client: Client,
+    pub direct_no_redir_client: Client,
     pub qq_client: Arc<QQBotClient>,
     pub weather: Arc<WeatherClient>,
     pub remote_memes: Arc<RemoteMemeClient>,
@@ -68,23 +70,45 @@ impl MonitorService {
 
     pub fn new(config: Config) -> Result<Self, crate::store::StoreError> {
         let store = Store::open(&config.app.db_path)?;
-        let fetch_client =
-            Self::build_http_client(config.app.http_timeout_seconds, &config.app.proxy, true);
-        let no_redir_client =
-            Self::build_http_client(config.app.http_timeout_seconds, &config.app.proxy, false);
-        let qq_client = Arc::new(QQBotClient::new(
+        let direct_client = Self::build_http_client(config.app.http_timeout_seconds, "", true);
+        let direct_no_redir_client =
+            Self::build_http_client(config.app.http_timeout_seconds, "", false);
+        let has_proxy = !config.app.proxy.trim().is_empty();
+        let (fetch_client, no_redir_client, proxied_opt, proxied_no_redir_opt) = if has_proxy {
+            let pf =
+                Self::build_http_client(config.app.http_timeout_seconds, &config.app.proxy, true);
+            let pn =
+                Self::build_http_client(config.app.http_timeout_seconds, &config.app.proxy, false);
+            (pf.clone(), pn.clone(), Some(pf), Some(pn))
+        } else {
+            (
+                direct_client.clone(),
+                direct_no_redir_client.clone(),
+                None,
+                None,
+            )
+        };
+        let qq_client = Arc::new(QQBotClient::with_client(
             config.qq.clone(),
             config.app.timezone.clone(),
+            direct_client.clone(),
+            None,
         ));
         let weather = Arc::new(WeatherClient::new(fetch_client.clone()));
         let remote_memes = Arc::new(RemoteMemeClient::new(no_redir_client.clone()));
-        let llm = Arc::new(LLMClient::new(&config.app.proxy));
+        let llm = Arc::new(LLMClient::with_clients(
+            &config.app.proxy,
+            direct_client,
+            direct_no_redir_client.clone(),
+            proxied_opt,
+            proxied_no_redir_opt,
+        ));
         let chat_service = Arc::new(ChatService::with_http_clients(
             store.clone(),
             Arc::clone(&llm),
             Some(Arc::clone(&remote_memes)),
             fetch_client.clone(),
-            no_redir_client,
+            no_redir_client.clone(),
             config.app.timezone.clone(),
         ));
         let chat: Arc<dyn ChatBackend> = chat_service.clone();
@@ -92,6 +116,8 @@ impl MonitorService {
             config,
             store,
             fetch_client,
+            no_redir_client,
+            direct_no_redir_client,
             qq_client,
             weather,
             remote_memes,
@@ -118,17 +144,34 @@ impl MonitorService {
         remote_memes: Arc<RemoteMemeClient>,
         chat: Arc<dyn ChatBackend>,
     ) -> Self {
-        let llm = Arc::new(LLMClient::new(&config.app.proxy));
-        let chat_service = Arc::new(ChatService::new(
+        let direct_no_redir_client =
+            Self::build_http_client(config.app.http_timeout_seconds, "", false);
+        let no_redir_client = if config.app.proxy.trim().is_empty() {
+            direct_no_redir_client.clone()
+        } else {
+            Self::build_http_client(config.app.http_timeout_seconds, &config.app.proxy, false)
+        };
+        let llm = Arc::new(LLMClient::with_clients(
+            &config.app.proxy,
+            fetch_client.clone(),
+            direct_no_redir_client.clone(),
+            None,
+            None,
+        ));
+        let chat_service = Arc::new(ChatService::with_http_clients(
             store.clone(),
             Arc::clone(&llm),
             Some(Arc::clone(&remote_memes)),
+            fetch_client.clone(),
+            no_redir_client.clone(),
             config.app.timezone.clone(),
         ));
         Self {
             config,
             store,
             fetch_client,
+            no_redir_client,
+            direct_no_redir_client,
             qq_client,
             weather,
             remote_memes,
@@ -370,58 +413,61 @@ impl MonitorService {
                         && !prev_state.as_ref().map(|s| s.initialized).unwrap_or(false));
 
                 res.events.sort_by_key(|e| e.published_at);
-                let mut new_for_source = 0usize;
+                let existing_fps = if res.events.is_empty() {
+                    HashSet::new()
+                } else {
+                    self.store
+                        .filter_existing_fingerprints(
+                            res.events.iter().map(|e| e.fingerprint.as_str()),
+                        )
+                        .unwrap_or_default()
+                };
+                let mut seen_in_batch: HashSet<String> = HashSet::new();
+                let unseen: Vec<ResetEvent> = res
+                    .events
+                    .into_iter()
+                    .filter(|ev| {
+                        !existing_fps.contains(&ev.fingerprint)
+                            && seen_in_batch.insert(ev.fingerprint.clone())
+                    })
+                    .collect();
+                let new_for_source = unseen.len();
 
-                for ev in res.events {
-                    if self.store.has_fingerprint(&ev.fingerprint).unwrap_or(false) {
-                        continue;
+                if is_seeding {
+                    if !unseen.is_empty() {
+                        let store_bg = self.store.clone();
+                        let (seeded_n, supp_n) = tokio::task::spawn_blocking(move || {
+                            store_bg.seed_events_batch(&unseen, now)
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or((0, 0));
+                        summary.seeded += seeded_n;
+                        summary.suppressed += supp_n;
                     }
-                    new_for_source += 1;
-
-                    if is_seeding {
-                        // Avoid seeding duplicate tweet_id / canonical_url rows that already exist from another source
-                        let dup_during_seed = ev
-                            .tweet_id
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .and_then(|tid| {
-                                self.store
-                                    .find_duplicate_by_tweet_id(tid, Some(&ev.source_name))
-                                    .ok()
-                                    .flatten()
-                            })
-                            .map(|(_, other)| format!("seed_dup_tweet:{other}"));
-                        if let Some(reason) = dup_during_seed {
+                } else {
+                    for ev in unseen {
+                        if let Some(reason) = self.check_suppression(&ev, now) {
                             let _ =
                                 self.store
                                     .save_event(&ev, "suppressed", Some(&reason), Some(now));
                             summary.suppressed += 1;
-                        } else {
-                            let _ = self.store.save_event(&ev, "seeded", None, Some(now));
-                            summary.seeded += 1;
+                            continue;
                         }
-                        continue;
-                    }
 
-                    if let Some(reason) = self.check_suppression(&ev, now) {
-                        let _ = self
-                            .store
-                            .save_event(&ev, "suppressed", Some(&reason), Some(now));
-                        summary.suppressed += 1;
-                        continue;
-                    }
+                        summary.new_events += 1;
+                        summary.matched_events.push(ev.clone());
 
-                    summary.new_events += 1;
-                    summary.matched_events.push(ev.clone());
-
-                    if !targets.is_empty() {
-                        summary.queued += self
-                            .store
-                            .save_event_and_enqueue(&ev, &targets, Some(now))
-                            .unwrap_or(0);
-                    } else {
-                        let direct_status = if effective_dry { "dry_run" } else { "pushed" };
-                        let _ = self.store.save_event(&ev, direct_status, None, Some(now));
+                        if !targets.is_empty() {
+                            summary.queued += self
+                                .store
+                                .save_event_and_enqueue(&ev, &targets, Some(now))
+                                .unwrap_or(0);
+                        } else {
+                            let direct_status = if effective_dry { "dry_run" } else { "pushed" };
+                            let _ = self.store.save_event(&ev, direct_status, None, Some(now));
+                        }
                     }
                 }
 
@@ -926,7 +972,7 @@ impl MonitorService {
         sent
     }
 
-    fn maybe_prune_old_rows(&self) {
+    async fn maybe_prune_old_rows(&self) {
         let now_inst = Instant::now();
         {
             let mut last = self
@@ -940,7 +986,10 @@ impl MonitorService {
             }
             *last = Some(now_inst);
         }
-        if let Ok((pq, seen, usage)) = self.store.prune_old_operational_rows(None) {
+        let store_bg = self.store.clone();
+        if let Ok(Ok((pq, seen, usage))) =
+            tokio::task::spawn_blocking(move || store_bg.prune_old_operational_rows(None)).await
+        {
             if pq > 0 || seen > 0 || usage > 0 {
                 info!(
                     "Pruned stale operational rows: push_queue={pq}, seen_events={seen}, llm_usage_logs={usage}"
@@ -966,7 +1015,7 @@ impl MonitorService {
             let _ = self.poll_once(false, false, dry_run, None).await;
             let _ = self.check_weather_reminders(None, dry_run, false).await;
             let _ = self.check_proactive_checkins(None, dry_run, false).await;
-            self.maybe_prune_old_rows();
+            self.maybe_prune_old_rows().await;
 
             tokio::select! {
                 _ = tokio::time::sleep(tick) => {}

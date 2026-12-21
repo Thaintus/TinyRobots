@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -14,11 +14,13 @@ use crate::service::MonitorService;
 
 pub const INTENT_GROUP_AND_C2C_EVENT: u64 = 1 << 25;
 pub const INTENT_PUBLIC_GUILD_MESSAGES: u64 = 1 << 30;
+const WS_MAX_CONCURRENT_TASKS: usize = 32;
 
 pub struct QQWebSocketRunner {
     service: Arc<MonitorService>,
     commands: Arc<CommandHandler>,
     include_guild_intent: bool,
+    dispatch_sem: Arc<Semaphore>,
 }
 
 impl QQWebSocketRunner {
@@ -28,6 +30,7 @@ impl QQWebSocketRunner {
             service,
             commands,
             include_guild_intent,
+            dispatch_sem: Arc::new(Semaphore::new(WS_MAX_CONCURRENT_TASKS)),
         }
     }
 
@@ -190,6 +193,7 @@ impl QQWebSocketRunner {
                     }
                 }
                 _ = hb_ticker.tick() => {
+                    while bg_tasks.try_join_next().is_some() {}
                     if missed_hb_acks >= 2 {
                         return Err("QQ WebSocket heartbeat ACK timeout (missed 2 ACKs)".to_string());
                     }
@@ -283,9 +287,14 @@ impl QQWebSocketRunner {
                             } else {
                                 while bg_tasks.try_join_next().is_some() {}
                                 let cmds = self.commands.clone();
-                                bg_tasks.spawn(async move {
-                                    cmds.handle_dispatch(payload).await;
-                                });
+                                if let Ok(permit) = self.dispatch_sem.clone().try_acquire_owned() {
+                                    bg_tasks.spawn(async move {
+                                        let _permit = permit;
+                                        cmds.handle_dispatch(payload).await;
+                                    });
+                                } else {
+                                    warn!("QQ WS dispatch concurrency cap ({WS_MAX_CONCURRENT_TASKS}) reached; dropping burst event");
+                                }
                             }
                         }
                         _ => {

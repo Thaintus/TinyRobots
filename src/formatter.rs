@@ -222,7 +222,11 @@ pub fn render_qq_plain_text(text: &str) -> String {
     let hr_re = HR_RE.get_or_init(|| Regex::new(r"^\s*[-*_]{3,}\s*$").expect("regex"));
     let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("regex"));
 
-    let normalized = text.replace("\r\n", "\n");
+    let normalized: std::borrow::Cow<'_, str> = if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_fence = false;
 
@@ -249,24 +253,47 @@ pub fn render_qq_plain_text(text: &str) -> String {
             continue;
         }
 
-        if hr_re.is_match(raw_line) {
+        if (trimmed.len() >= 3
+            && (trimmed.starts_with('-') || trimmed.starts_with('*') || trimmed.starts_with('_')))
+            && hr_re.is_match(raw_line)
+        {
             out_lines.push("────────".to_string());
             continue;
         }
 
-        let mut line = if let Some(caps) = heading_re.captures(raw_line) {
-            format!("【{}】", caps[1].trim())
+        let mut line: std::borrow::Cow<'_, str> = if trimmed.starts_with('#') {
+            if let Some(caps) = heading_re.captures(raw_line) {
+                std::borrow::Cow::Owned(format!("【{}】", caps[1].trim()))
+            } else {
+                std::borrow::Cow::Borrowed(raw_line)
+            }
+        } else if trimmed.starts_with('-') || trimmed.starts_with('*') {
+            list_re.replace(raw_line, "$1• ")
         } else {
-            list_re.replace(raw_line, "$1• ").into_owned()
+            std::borrow::Cow::Borrowed(raw_line)
         };
 
-        // Strip markdown links first so bare URLs don't trigger QQ url rejection
-        line = md_link_re.replace_all(&line, "$1").into_owned();
-        // Strip bold markers cleanly without harming snake_case identifiers
-        line = bold_star_re.replace_all(&line, "$1").into_owned();
-        line = bold_under_re.replace_all(&line, "$1$2").into_owned();
-        // Unwrap inline backticks
-        line = inline_code_re.replace_all(&line, "$1").into_owned();
+        // Guard each regex with a cheap byte check so plain lines allocate zero times
+        if line.contains("](") {
+            if let std::borrow::Cow::Owned(next) = md_link_re.replace_all(&line, "$1") {
+                line = std::borrow::Cow::Owned(next);
+            }
+        }
+        if line.contains("**") {
+            if let std::borrow::Cow::Owned(next) = bold_star_re.replace_all(&line, "$1") {
+                line = std::borrow::Cow::Owned(next);
+            }
+        }
+        if line.contains("__") {
+            if let std::borrow::Cow::Owned(next) = bold_under_re.replace_all(&line, "$1$2") {
+                line = std::borrow::Cow::Owned(next);
+            }
+        }
+        if line.contains('`') {
+            if let std::borrow::Cow::Owned(next) = inline_code_re.replace_all(&line, "$1") {
+                line = std::borrow::Cow::Owned(next);
+            }
+        }
         out_lines.push(line.trim_end().to_string());
     }
 

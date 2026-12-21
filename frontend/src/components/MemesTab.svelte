@@ -9,6 +9,7 @@
     fetchBqbItems,
     fetchMemes,
     importRemoteMemes,
+    isAbortError,
     patchMeme,
     searchMemeCub,
     updateMemeRemoteConfig,
@@ -26,9 +27,13 @@
 
   let {
     settings,
+    active = true,
+    onsettingsUpdated,
     onsettingsChanged,
   }: {
     settings: ChatSettingsPublic;
+    active?: boolean;
+    onsettingsUpdated?: (next: ChatSettingsPublic) => void;
     onsettingsChanged: () => Promise<void> | void;
   } = $props();
 
@@ -39,15 +44,17 @@
   let memes = $state<MemePublic[]>([]);
   let stats = $state<MemeStats | null>(null);
   let localFilter = $state('');
+  let debouncedLocalFilter = $state('');
   let uploadTags = $state('');
   let uploadAutoTag = $state(true);
   let uploading = $state(false);
   let dragging = $state(false);
-  let loaded = $state(false);
 
   // Remote config state
   let onlineSearch = $state(untrack(() => settings.meme_online_search));
   let autoSaveOnline = $state(untrack(() => settings.meme_auto_save_online));
+  let lastOnlineSearch = untrack(() => settings.meme_online_search);
+  let lastAutoSaveOnline = untrack(() => settings.meme_auto_save_online);
   let memecubKey = $state('');
   let clearKey = $state(false);
   let savingRemoteCfg = $state(false);
@@ -58,6 +65,7 @@
   let mcItems = $state<RemoteMemeItem[]>([]);
   let mcLoading = $state(false);
   let mcCooldown = $state(0);
+  let mcCtrl: AbortController | null = null;
 
   // ChineseBQB state
   let bqbCats = $state<BqbCategory[]>([]);
@@ -68,6 +76,8 @@
   let bqbTotal = $state(0);
   let bqbLoading = $state(false);
   let bqbReqSeq = 0;
+  let bqbCtrl: AbortController | null = null;
+  let bqbCatCtrl: AbortController | null = null;
 
   // Batch import selection
   let selectedUrls = $state<Record<string, RemoteMemeItem>>({});
@@ -89,19 +99,43 @@
   }
 
   $effect(() => {
-    onlineSearch = settings.meme_online_search;
-    autoSaveOnline = settings.meme_auto_save_online;
-  });
-
-  $effect(() => {
-    if (!loaded) {
-      loaded = true;
-      void loadLocal();
+    const nextOnline = settings.meme_online_search;
+    const nextAuto = settings.meme_auto_save_online;
+    if (nextOnline !== lastOnlineSearch) {
+      lastOnlineSearch = nextOnline;
+      onlineSearch = nextOnline;
+    }
+    if (nextAuto !== lastAutoSaveOnline) {
+      lastAutoSaveOnline = nextAuto;
+      autoSaveOnline = nextAuto;
     }
   });
 
+  $effect(() => {
+    untrack(() => {
+      void loadLocal();
+    });
+    return () => {
+      mcCtrl?.abort();
+      bqbCtrl?.abort();
+      bqbCatCtrl?.abort();
+    };
+  });
+
+  $effect(() => {
+    const raw = localFilter;
+    if (!raw.trim()) {
+      debouncedLocalFilter = '';
+      return;
+    }
+    const timer = setTimeout(() => {
+      debouncedLocalFilter = raw;
+    }, 120);
+    return () => clearTimeout(timer);
+  });
+
   const filteredLocal = $derived.by(() => {
-    const q = localFilter.trim().toLowerCase();
+    const q = debouncedLocalFilter.trim().toLowerCase();
     if (!q) return memes;
     return memes.filter(
       (m) =>
@@ -143,21 +177,34 @@
     if (arr.length === 0) return;
 
     uploading = true;
+    // Upload in chunks of 2 so 10×4MB files stay well below the 28 MiB body cap & halve JS heap peak
+    const tagStr = uploadTags.trim();
+    let createdCnt = 0;
+    let dupCnt = 0;
+    let anyAttempted = false;
+    const warnings: string[] = [];
     try {
-      const items = [];
-      for (const f of arr) {
-        const data_url = await fileToDataUrl(f);
-        items.push({
-          data_url,
-          filename: f.name || 'meme.png',
-          tags: uploadTags.trim(),
-          auto_tag: uploadAutoTag,
-        });
+      for (let i = 0; i < arr.length; i += 2) {
+        const chunk = arr.slice(i, i + 2);
+        const items = [];
+        for (const f of chunk) {
+          const data_url = await fileToDataUrl(f);
+          items.push({
+            data_url,
+            filename: f.name || 'meme.png',
+            tags: tagStr,
+            auto_tag: uploadAutoTag,
+          });
+        }
+        anyAttempted = true;
+        const res = await uploadMemes(items);
+        warnings.push(...res.warnings);
+        const chunkCreated = res.memes.filter((m) => m.created !== false).length;
+        createdCnt += chunkCreated;
+        dupCnt += res.memes.length - chunkCreated;
+        stats = res.stats;
       }
-      const res = await uploadMemes(items);
-      for (const w of res.warnings) toast.info(w);
-      const createdCnt = res.memes.filter((m) => m.created !== false).length;
-      const dupCnt = res.memes.length - createdCnt;
+      for (const w of warnings) toast.info(w);
       toast.success(
         dupCnt > 0
           ? `上传完成：新增 ${createdCnt} 张，重复去重 ${dupCnt} 张`
@@ -166,14 +213,23 @@
       uploadTags = '';
       await loadLocal();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '上传失败');
+      for (const w of warnings) toast.info(w);
+      const errMsg = err instanceof Error ? err.message : '上传失败';
+      if (createdCnt + dupCnt > 0) {
+        toast.error(`部分已入库（新增 ${createdCnt}，去重 ${dupCnt}），其余失败：${errMsg}`);
+      } else {
+        toast.error(errMsg);
+      }
+      if (anyAttempted) {
+        await loadLocal();
+      }
     } finally {
       uploading = false;
     }
   }
 
   function handlePaste(ev: ClipboardEvent) {
-    if (subTab !== 'local') return;
+    if (!active || subTab !== 'local') return;
     const files = ev.clipboardData?.files;
     if (files && files.length > 0) {
       ev.preventDefault();
@@ -184,10 +240,11 @@
   async function handleSaveTags(m: MemePublic) {
     setCardBusy(m.id, true);
     try {
-      await patchMeme(m.id, { tags: editingTags });
+      const res = await patchMeme(m.id, { tags: editingTags });
       editingId = null;
+      memes = memes.map((x) => (x.id === m.id ? { ...x, ...res.meme } : x));
+      stats = res.stats;
       toast.success(`#${m.id} 标签已更新`);
-      await loadLocal();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新标签失败');
     } finally {
@@ -198,8 +255,9 @@
   async function handleToggleEnabled(m: MemePublic, enabled: boolean) {
     setCardBusy(m.id, true);
     try {
-      await patchMeme(m.id, { enabled });
-      await loadLocal();
+      const res = await patchMeme(m.id, { enabled });
+      memes = memes.map((x) => (x.id === m.id ? { ...x, ...res.meme } : x));
+      stats = res.stats;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '切换失败');
     } finally {
@@ -211,8 +269,8 @@
     setCardBusy(m.id, true);
     try {
       const res = await autoTagMeme(m.id);
+      memes = memes.map((x) => (x.id === m.id ? { ...x, ...res.meme } : x));
       toast.success(`#${m.id} 自动打标：${res.meme.tags}`);
-      await loadLocal();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'AI 打标失败');
     } finally {
@@ -224,9 +282,10 @@
     if (!confirm(`确定删除表情包 #${m.id} 吗？`)) return;
     setCardBusy(m.id, true);
     try {
-      await deleteMeme(m.id);
+      const res = await deleteMeme(m.id);
+      memes = memes.filter((x) => x.id !== m.id);
+      stats = res.stats;
       toast.success(`已删除 #${m.id}`);
-      await loadLocal();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
     } finally {
@@ -246,8 +305,14 @@
       memecubKey = '';
       clearKey = false;
       mcCooldown = res.cooldown_seconds;
+      lastOnlineSearch = res.settings?.meme_online_search ?? onlineSearch;
+      lastAutoSaveOnline = res.settings?.meme_auto_save_online ?? autoSaveOnline;
       toast.success('在线表情包配置已保存');
-      await onsettingsChanged();
+      if (onsettingsUpdated && res.settings) {
+        onsettingsUpdated(res.settings);
+      } else {
+        await onsettingsChanged();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -258,57 +323,77 @@
   async function handleSearchMemeCub(ev?: Event) {
     ev?.preventDefault();
     if (!mcQuery.trim()) return;
+    mcCtrl?.abort();
+    const ctrl = new AbortController();
+    mcCtrl = ctrl;
     mcLoading = true;
     try {
-      const res = await searchMemeCub(mcQuery.trim(), 18, mcKind);
+      const res = await searchMemeCub(mcQuery.trim(), 18, mcKind, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       mcItems = res.items;
       mcCooldown = res.cooldown_seconds;
       if (res.items.length === 0) toast.info('未找到匹配表情包，换个词试试');
     } catch (err) {
+      if (isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : 'MemeCub 搜索失败');
     } finally {
-      mcLoading = false;
+      if (mcCtrl === ctrl) mcLoading = false;
     }
   }
 
   async function ensureBqbCategories(refresh = false) {
     if (bqbCats.length > 0 && !refresh) return;
+    bqbCatCtrl?.abort();
+    const ctrl = new AbortController();
+    bqbCatCtrl = ctrl;
     bqbLoading = true;
+    let autoLoadCat: string | null = null;
     try {
-      const res = await fetchBqbCategories(refresh);
+      const res = await fetchBqbCategories(refresh, ctrl.signal);
+      if (ctrl.signal.aborted) return;
       bqbCats = res.categories;
       if (!bqbSelectedCat && res.categories.length > 0) {
         bqbSelectedCat = res.categories[0].name;
-        await loadBqbCategory(bqbSelectedCat, false, 0);
+        autoLoadCat = bqbSelectedCat;
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : '加载 ChineseBQB 分类失败');
     } finally {
-      bqbLoading = false;
+      if (bqbCatCtrl === ctrl) bqbLoading = false;
+    }
+    if (autoLoadCat) {
+      void loadBqbCategory(autoLoadCat, false, 0);
     }
   }
 
   async function loadBqbCategory(cat: string, shuffle = false, offset = 0) {
+    bqbCtrl?.abort();
+    const ctrl = new AbortController();
+    bqbCtrl = ctrl;
     const seq = ++bqbReqSeq;
     bqbSelectedCat = cat;
     bqbOffset = shuffle ? 0 : Math.max(0, offset);
     bqbLoading = true;
     try {
-      const res = await fetchBqbItems({
-        category: cat,
-        q: bqbFilter.trim() || undefined,
-        limit: 24,
-        offset: bqbOffset,
-        shuffle,
-      });
-      if (seq !== bqbReqSeq) return;
+      const res = await fetchBqbItems(
+        {
+          category: cat,
+          q: bqbFilter.trim() || undefined,
+          limit: 24,
+          offset: bqbOffset,
+          shuffle,
+        },
+        ctrl.signal
+      );
+      if (seq !== bqbReqSeq || ctrl.signal.aborted) return;
       bqbItems = res.items;
       bqbTotal = res.total;
     } catch (err) {
-      if (seq !== bqbReqSeq) return;
+      if (seq !== bqbReqSeq || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : '加载 ChineseBQB 图片失败');
     } finally {
-      if (seq === bqbReqSeq) bqbLoading = false;
+      if (seq === bqbReqSeq && bqbCtrl === ctrl) bqbLoading = false;
     }
   }
 
@@ -515,7 +600,7 @@
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
       {#each filteredLocal as m (m.id)}
         <article
-          class="flex flex-col overflow-hidden rounded-xl border bg-[#0d1629] transition {m.enabled
+          class="cv-meme-card flex flex-col overflow-hidden rounded-xl border bg-[#0d1629] transition {m.enabled
             ? 'border-slate-800'
             : 'border-slate-800/60 opacity-60'}"
         >
@@ -524,6 +609,7 @@
               src={m.url}
               alt={m.tags || m.filename}
               loading="lazy"
+              decoding="async"
               class="max-h-full max-w-full rounded object-contain"
             />
             <span class="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
@@ -657,7 +743,7 @@
             : 'border-slate-800 bg-[#0d1629] hover:border-slate-600'}"
         >
           <div class="flex h-32 items-center justify-center bg-[#070c18] p-2">
-            <img src={it.preview_url} alt={it.title} loading="lazy" class="max-h-full max-w-full object-contain" />
+            <img src={it.preview_url} alt={it.title} loading="lazy" decoding="async" class="max-h-full max-w-full object-contain" />
           </div>
           <div class="p-2 text-[11px] text-slate-300">
             <div class="truncate font-medium">{it.title || it.filename}</div>
@@ -765,7 +851,7 @@
               : 'border-slate-800 bg-[#0d1629] hover:border-slate-600'}"
           >
             <div class="flex h-32 items-center justify-center bg-[#070c18] p-2">
-              <img src={it.preview_url} alt={it.title} loading="lazy" class="max-h-full max-w-full object-contain" />
+              <img src={it.preview_url} alt={it.title} loading="lazy" decoding="async" class="max-h-full max-w-full object-contain" />
             </div>
             <div class="p-2 text-[11px] text-slate-300">
               <div class="truncate">{it.title || it.filename}</div>

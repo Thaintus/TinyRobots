@@ -15,9 +15,12 @@ pub const SESSION_COOKIE_NAME: &str = "rm_session";
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn derive_signing_key(admin_password: &str, install_secret: &str) -> [u8; 32] {
-    let raw = format!("{install_secret}:{admin_password}");
-    let digest = Sha256::digest(raw.as_bytes());
+pub fn derive_signing_key(admin_password: &str, install_secret: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(install_secret.as_bytes());
+    hasher.update(b":");
+    hasher.update(admin_password.as_bytes());
+    let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
@@ -30,21 +33,68 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn create_session_token(
-    admin_password: &str,
-    install_secret: &str,
+pub fn create_session_token_with_key(
+    signing_key: &[u8; 32],
     ttl_seconds: u64,
     now_secs: Option<i64>,
 ) -> String {
     let ts = now_secs.unwrap_or_else(unix_now_secs);
     let exp = ts + ttl_seconds.max(60) as i64;
     let payload = format!("v1.{exp}");
-    let key = derive_signing_key(admin_password, install_secret);
-    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts any key size");
+    let mut mac = HmacSha256::new_from_slice(signing_key).expect("HMAC accepts any key size");
     mac.update(payload.as_bytes());
     let sig = mac.finalize().into_bytes();
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
     format!("v1.{exp}.{sig_b64}")
+}
+
+pub fn create_session_token(
+    admin_password: &str,
+    install_secret: &str,
+    ttl_seconds: u64,
+    now_secs: Option<i64>,
+) -> String {
+    let key = derive_signing_key(admin_password, install_secret);
+    create_session_token_with_key(&key, ttl_seconds, now_secs)
+}
+
+pub fn verify_session_token_with_key(
+    token: Option<&str>,
+    signing_key: &[u8; 32],
+    now_secs: Option<i64>,
+) -> bool {
+    let Some(tok) = token else {
+        return false;
+    };
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((ver, rest)) = trimmed.split_once('.') else {
+        return false;
+    };
+    if ver != "v1" {
+        return false;
+    }
+    let Some((exp_str, sig_part)) = rest.split_once('.') else {
+        return false;
+    };
+    if sig_part.contains('.') || sig_part.is_empty() {
+        return false;
+    }
+    let Ok(exp) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    let ts = now_secs.unwrap_or_else(unix_now_secs);
+    if exp < ts {
+        return false;
+    }
+    let payload_slice = &trimmed[..ver.len() + 1 + exp_str.len()];
+    let mut mac = HmacSha256::new_from_slice(signing_key).expect("HMAC accepts any key size");
+    mac.update(payload_slice.as_bytes());
+    let expected_sig = mac.finalize().into_bytes();
+    let expected_b64 = URL_SAFE_NO_PAD.encode(expected_sig);
+    constant_time_str_eq(&expected_b64, sig_part)
 }
 
 pub fn verify_session_token(
@@ -53,30 +103,11 @@ pub fn verify_session_token(
     install_secret: &str,
     now_secs: Option<i64>,
 ) -> bool {
-    let Some(tok) = token else {
-        return false;
-    };
-    if tok.trim().is_empty() || admin_password.is_empty() {
+    if admin_password.is_empty() {
         return false;
     }
-    let parts: Vec<&str> = tok.trim().split('.').collect();
-    if parts.len() != 3 || parts[0] != "v1" {
-        return false;
-    }
-    let Ok(exp) = parts[1].parse::<i64>() else {
-        return false;
-    };
-    let ts = now_secs.unwrap_or_else(unix_now_secs);
-    if exp < ts {
-        return false;
-    }
-    let payload = format!("v1.{exp}");
     let key = derive_signing_key(admin_password, install_secret);
-    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts any key size");
-    mac.update(payload.as_bytes());
-    let expected_sig = mac.finalize().into_bytes();
-    let expected_b64 = URL_SAFE_NO_PAD.encode(expected_sig);
-    constant_time_str_eq(&expected_b64, parts[2])
+    verify_session_token_with_key(token, &key, now_secs)
 }
 
 pub fn check_password(expected: &str, provided: &str) -> bool {

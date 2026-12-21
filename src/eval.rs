@@ -405,17 +405,12 @@ pub async fn run_live_eval(
         })
         .map_err(|e| format!("写入隔离供应商失败：{e}"))?;
 
-    let no_redir_client = MonitorService::build_http_client(
-        service.config.app.http_timeout_seconds,
-        &service.config.app.proxy,
-        false,
-    );
     let chat = ChatService::with_http_clients(
         eval_store.clone(),
         Arc::clone(&service.llm),
         None,
         service.fetch_client.clone(),
-        no_redir_client,
+        service.no_redir_client.clone(),
         service.config.app.timezone.clone(),
     );
 

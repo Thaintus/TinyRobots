@@ -10,13 +10,13 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
         serde_json::from_slice(raw_bytes).map_err(|e| format!("Invalid JSON: {e}"))?;
     let resets = payload
         .get("resets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let only_verified = opt_bool(source, "only_verified", false);
 
     let mut events = Vec::new();
-    for item in &resets {
+    for item in resets {
         let Some(obj) = item.as_object() else {
             continue;
         };

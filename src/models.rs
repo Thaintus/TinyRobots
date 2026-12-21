@@ -794,7 +794,16 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 pub fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len().min(512));
+    let mut first = true;
+    for word in s.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
+    out
 }
 
 pub fn iso_utc(dt: DateTime<Utc>) -> String {

@@ -138,6 +138,7 @@ impl Store {
 
         let conn = Connection::open(&db_path)?;
         conn.busy_timeout(Duration::from_secs(15))?;
+        conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "
             PRAGMA journal_mode=WAL;
@@ -304,9 +305,11 @@ impl Store {
                 created_at TEXT NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_key, id);
+            DROP INDEX IF EXISTS idx_chat_messages_session;
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id_created ON chat_messages(session_key, id, created_at);
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session_role_time ON chat_messages(session_key, role, created_at);
             CREATE INDEX IF NOT EXISTS idx_chat_messages_role_created ON chat_messages(role, created_at, session_key);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_weather ON chat_messages(session_key, id DESC) WHERE role = 'assistant' AND model = 'weather';
 
             CREATE TABLE IF NOT EXISTS session_labels (
                 session_key TEXT PRIMARY KEY,
@@ -331,6 +334,7 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_time ON llm_usage_logs(provider_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_logs(created_at);
+            CREATE INDEX IF NOT EXISTS idx_llm_usage_created_tokens ON llm_usage_logs(created_at, total_tokens);
 
             CREATE TABLE IF NOT EXISTS user_memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -438,6 +442,9 @@ impl Store {
             ),
         ];
         Self::apply_additive_migrations(conn, "user_memories", mem_migrations)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_user_memories_lookup ON user_memories(session_key, archived, kind, follow_up, event_date);",
+        )?;
 
         let aff_sql = format!(
             "ALTER TABLE memory_cursor ADD COLUMN affinity INTEGER NOT NULL DEFAULT {DEFAULT_AFFINITY}"
@@ -747,7 +754,7 @@ impl Store {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let pq = tx.execute(
-            "DELETE FROM push_queue WHERE status IN ('sent', 'dry_run', 'failed') AND created_at < ?",
+            "DELETE FROM push_queue WHERE status IN ('sent', 'dry_run', 'failed', 'expired') AND created_at < ?",
             params![cut_push],
         )?;
         let seen = tx.execute(
@@ -763,6 +770,7 @@ impl Store {
             params![cut_usage],
         )?;
         tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA optimize;");
         Ok((pq, seen, usage))
     }
 }

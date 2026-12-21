@@ -10,8 +10,8 @@ use crate::media::{parse_data_url_image, ImageInput, MAX_IMAGES_PER_MESSAGE};
 use crate::models::{truncate_chars, ChatSettings, UserMemory, DEFAULT_IMAGE_MODEL};
 use crate::store::StoreError;
 use crate::web::{
-    format_iso_local_parts, require_auth, split_session_key, ApiError, ApiResult, WebState,
-    PLAYGROUND_SESSION_KEY,
+    format_iso_local_parts_tz, format_iso_local_tz, require_auth, split_session_key, ApiError,
+    ApiResult, WebState, PLAYGROUND_SESSION_KEY,
 };
 
 #[derive(Debug, Deserialize)]
@@ -258,7 +258,7 @@ fn validate_session_key(raw: &str) -> ApiResult<String> {
 }
 
 fn memory_to_json(m: &UserMemory, tz: &str) -> Value {
-    let (upd_local, _, _) = format_iso_local_parts(&m.updated_at, tz);
+    let upd_local = format_iso_local_tz(&m.updated_at, get_zone(tz));
     let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
         obj.insert("updated_local".to_string(), Value::String(upd_local));
@@ -398,42 +398,42 @@ pub async fn list_chat_sessions(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
-    let tz = &state.service.config.app.timezone;
-    let raw_sessions = state
-        .service
-        .store
-        .list_chat_sessions()
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let mem_counts = state
-        .service
-        .store
-        .count_user_memories_by_session()
-        .unwrap_or_default();
-    let mut sessions_out = Vec::with_capacity(raw_sessions.len());
-    let mut total_messages: i64 = 0;
-    for row in raw_sessions {
-        let (stype, target_id) = split_session_key(&row.session_key);
-        let (first_local, _, _) = format_iso_local_parts(&row.first_message_at, tz);
-        let (last_local, _, _) = format_iso_local_parts(&row.last_message_at, tz);
-        total_messages += row.message_count;
-        let mem_cnt = mem_counts.get(&row.session_key).copied().unwrap_or(0);
-        let mut obj = serde_json::to_value(&row).unwrap_or_else(|_| json!({}));
-        if let Some(map) = obj.as_object_mut() {
-            map.insert("session_type".to_string(), Value::String(stype.to_string()));
-            map.insert("target_id".to_string(), Value::String(target_id));
-            map.insert("memory_count".to_string(), json!(mem_cnt));
-            map.insert(
-                "first_message_local".to_string(),
-                Value::String(first_local),
-            );
-            map.insert("last_message_local".to_string(), Value::String(last_local));
+    let store = state.service.store.clone();
+    let tz = state.tz;
+    let tz_name = state.service.config.app.timezone.clone();
+    let (sessions_out, total_messages) = tokio::task::spawn_blocking(move || {
+        let raw_sessions = store.list_chat_sessions()?;
+        let mem_counts = store.count_user_memories_by_session().unwrap_or_default();
+        let mut sessions_out = Vec::with_capacity(raw_sessions.len());
+        let mut total_messages: i64 = 0;
+        for row in raw_sessions {
+            let (stype, target_id) = split_session_key(&row.session_key);
+            let first_local = format_iso_local_tz(&row.first_message_at, tz);
+            let last_local = format_iso_local_tz(&row.last_message_at, tz);
+            total_messages += row.message_count;
+            let mem_cnt = mem_counts.get(&row.session_key).copied().unwrap_or(0);
+            let mut obj = serde_json::to_value(&row).unwrap_or_else(|_| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("session_type".to_string(), Value::String(stype.to_string()));
+                map.insert("target_id".to_string(), Value::String(target_id));
+                map.insert("memory_count".to_string(), json!(mem_cnt));
+                map.insert(
+                    "first_message_local".to_string(),
+                    Value::String(first_local),
+                );
+                map.insert("last_message_local".to_string(), Value::String(last_local));
+            }
+            sessions_out.push(obj);
         }
-        sessions_out.push(obj);
-    }
+        Ok::<_, StoreError>((sessions_out, total_messages))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({
         "sessions": sessions_out,
         "total_messages": total_messages,
-        "timezone": tz,
+        "timezone": tz_name,
     })))
 }
 
@@ -476,54 +476,89 @@ pub async fn list_chat_messages(
         .session_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let (msgs, has_more, total) = state
-        .service
-        .store
-        .query_chat_messages(
-            clean_session,
-            q.q.as_deref(),
-            clean_role.as_deref(),
-            q.before_id,
-            q.limit.clamp(1, 500),
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let q_text = q.q.clone();
+    let before_id = q.before_id;
+    let limit = q.limit.clamp(1, 500);
+    let store = state.service.store.clone();
+    let tz = state.tz;
 
-    let tz = &state.service.config.app.timezone;
-    let labels = state.service.store.get_session_labels().unwrap_or_default();
-    let items: Vec<Value> = msgs
-        .iter()
-        .map(|m| {
-            let (stype, target_id) = split_session_key(&m.session_key);
-            let (full_local, date_local, time_local) = format_iso_local_parts(&m.created_at, tz);
-            json!({
-                "id": m.id,
-                "session_key": m.session_key,
-                "session_type": stype,
-                "target_id": target_id,
-                "label": labels.get(&m.session_key).cloned().unwrap_or_default(),
-                "role": m.role,
-                "content": m.content,
-                "provider_name": m.provider_name,
-                "model": m.model,
-                "created_at": m.created_at,
-                "created_local": full_local,
-                "date_local": date_local,
-                "time_local": time_local,
+    let (items, total, has_more, next_before_id) = tokio::task::spawn_blocking(move || {
+        let (msgs, has_more, total) = store.query_chat_messages(
+            clean_session.as_deref(),
+            q_text.as_deref(),
+            clean_role.as_deref(),
+            before_id,
+            limit,
+        )?;
+        let single_label = if let Some(ref sk) = clean_session {
+            if msgs.is_empty() {
+                None
+            } else {
+                Some(
+                    store
+                        .get_session_label(sk)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                )
+            }
+        } else {
+            None
+        };
+        let all_labels = if clean_session.is_none() && !msgs.is_empty() {
+            Some(store.get_session_labels().unwrap_or_default())
+        } else {
+            None
+        };
+        let next_before_id = if has_more {
+            msgs.first().map(|m| m.id)
+        } else {
+            None
+        };
+        let items: Vec<Value> = msgs
+            .iter()
+            .map(|m| {
+                let (stype, target_id) = split_session_key(&m.session_key);
+                let (full_local, date_local, time_local) =
+                    format_iso_local_parts_tz(&m.created_at, tz);
+                let lbl = if let Some(ref sl) = single_label {
+                    sl.clone()
+                } else if let Some(ref map) = all_labels {
+                    map.get(&m.session_key).cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                json!({
+                    "id": m.id,
+                    "session_key": m.session_key,
+                    "session_type": stype,
+                    "target_id": target_id,
+                    "label": lbl,
+                    "role": m.role,
+                    "content": m.content,
+                    "provider_name": m.provider_name,
+                    "model": m.model,
+                    "created_at": m.created_at,
+                    "created_local": full_local,
+                    "date_local": date_local,
+                    "time_local": time_local,
+                })
             })
-        })
-        .collect();
-    let next_before_id = if has_more {
-        msgs.first().map(|m| m.id)
-    } else {
-        None
-    };
+            .collect();
+        Ok::<_, StoreError>((items, total, has_more, next_before_id))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
     Ok(Json(json!({
         "messages": items,
         "total": total,
         "has_more": has_more,
         "next_before_id": next_before_id,
-        "timezone": tz,
+        "timezone": state.service.config.app.timezone,
     })))
 }
 
@@ -576,13 +611,16 @@ pub async fn get_chat_memories(
         .store
         .get_session_familiarity(&skey, tz, Some(win_msgs))
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let (last_cur_local, _, _) = format_iso_local_parts(&fam.last_curated_at, tz);
-    let (checkin_enabled, last_checkin_at, _) = state
-        .service
-        .store
-        .get_checkin_status(&skey)
-        .unwrap_or((false, String::new(), 0));
-    let (last_checkin_local, _, _) = format_iso_local_parts(&last_checkin_at, tz);
+    let (last_cur_local, checkin_enabled, last_checkin_at, last_checkin_local) = {
+        let last_cur = format_iso_local_tz(&fam.last_curated_at, state.tz);
+        let (ci_en, ci_at) = state
+            .service
+            .store
+            .get_checkin_flags(&skey)
+            .unwrap_or((false, String::new()));
+        let ci_local = format_iso_local_tz(&ci_at, state.tz);
+        (last_cur, ci_en, ci_at, ci_local)
+    };
     let mut fam_val = serde_json::to_value(&fam).unwrap_or_else(|_| json!({}));
     if let Some(obj) = fam_val.as_object_mut() {
         obj.insert(
@@ -613,12 +651,17 @@ pub async fn export_chat_memories(
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
     let skey = validate_session_key(&q.session_key)?;
-    let labels = state.service.store.get_session_labels().unwrap_or_default();
-    let lbl = labels.get(&skey).map(String::as_str).unwrap_or("");
+    let lbl = state
+        .service
+        .store
+        .get_session_label(&skey)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let md = state
         .service
         .store
-        .export_user_memories_markdown(&skey, lbl, &state.service.config.app.timezone)
+        .export_user_memories_markdown(&skey, &lbl, &state.service.config.app.timezone)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({ "session_key": skey, "markdown": md })))
 }

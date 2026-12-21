@@ -1,15 +1,25 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import CustomSelect from './ui/CustomSelect.svelte';
   import MemoryDrawer from './MemoryDrawer.svelte';
   import {
     clearChatSession,
     fetchChatMessages,
     fetchChatSessions,
+    isAbortError,
     updateSessionLabel,
   } from '../lib/api';
   import { copyText, extractMemeIds, sessionTypeBadge, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type { ChatMessageItem, ChatSessionItem } from '../lib/types';
+
+  let {
+    historyVersion = 0,
+    onplaygroundCleared,
+  }: {
+    historyVersion?: number;
+    onplaygroundCleared?: () => void;
+  } = $props();
 
   let sessions = $state<ChatSessionItem[]>([]);
   let totalMessages = $state(0);
@@ -23,8 +33,10 @@
   let searchQuery = $state('');
   let roleFilter = $state('');
   let loadingMsgs = $state(false);
-  let loadedInit = $state(false);
   let msgReqSeq = 0;
+  let msgCtrl: AbortController | null = null;
+  let sessionReqSeq = 0;
+  let pendingMsgReload = false;
 
   let editingLabel = $state(false);
   let labelDraft = $state('');
@@ -44,28 +56,70 @@
     sessions.find((s) => s.session_key === selectedSessionKey) ?? null
   );
 
-  async function loadSessions() {
+  let destroyed = false;
+  $effect(() => () => {
+    destroyed = true;
+  });
+
+  function resetMessages() {
+    messages = [];
+    msgTotal = 0;
+    hasMore = false;
+    nextBeforeId = null;
+  }
+
+  async function loadSessions(forceReloadMsgs = false): Promise<boolean> {
+    if (destroyed) return false;
+    if (forceReloadMsgs) pendingMsgReload = true;
+    const seq = ++sessionReqSeq;
     try {
       const res = await fetchChatSessions();
+      if (destroyed || seq !== sessionReqSeq) return false;
       sessions = res.sessions;
       totalMessages = res.total_messages;
+      let deselected = false;
+      if (selectedSessionKey && !sessions.some((s) => s.session_key === selectedSessionKey)) {
+        selectedSessionKey = '';
+        editingLabel = false;
+        resetMessages();
+        deselected = true;
+      }
+      if (pendingMsgReload || deselected) {
+        pendingMsgReload = false;
+        void loadMessages(false);
+      }
+      return true;
     } catch (err) {
+      if (destroyed || seq !== sessionReqSeq) return false;
+      pendingMsgReload = false;
       toast.error(err instanceof Error ? err.message : '加载会话列表失败');
+      return false;
     }
   }
 
+  function handleMemoryChanged() {
+    void loadSessions(false);
+  }
+
   async function loadMessages(appendOlder = false) {
+    if (destroyed) return;
+    msgCtrl?.abort();
+    const ctrl = new AbortController();
+    msgCtrl = ctrl;
     const seq = ++msgReqSeq;
     loadingMsgs = true;
     try {
-      const res = await fetchChatMessages({
-        session_key: selectedSessionKey || undefined,
-        q: searchQuery.trim() || undefined,
-        role: roleFilter || undefined,
-        before_id: appendOlder && nextBeforeId ? nextBeforeId : undefined,
-        limit: 100,
-      });
-      if (seq !== msgReqSeq) return;
+      const res = await fetchChatMessages(
+        {
+          session_key: selectedSessionKey || undefined,
+          q: searchQuery.trim() || undefined,
+          role: roleFilter || undefined,
+          before_id: appendOlder && nextBeforeId ? nextBeforeId : undefined,
+          limit: 100,
+        },
+        ctrl.signal
+      );
+      if (destroyed || seq !== msgReqSeq || ctrl.signal.aborted) return;
       if (appendOlder) {
         messages = [...res.messages, ...messages];
       } else {
@@ -75,35 +129,65 @@
       hasMore = res.has_more;
       nextBeforeId = res.next_before_id;
     } catch (err) {
-      if (seq !== msgReqSeq) return;
+      if (destroyed || seq !== msgReqSeq || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : '加载聊天记录失败');
     } finally {
-      if (seq === msgReqSeq) loadingMsgs = false;
+      if (seq === msgReqSeq && msgCtrl === ctrl) loadingMsgs = false;
     }
   }
 
-  $effect(() => {
-    if (!loadedInit) {
-      loadedInit = true;
-      void loadSessions();
+  function refreshHistory() {
+    if (!selectedSessionKey) {
+      void loadSessions(false);
       void loadMessages(false);
+      return;
     }
+    void loadSessions(true);
+  }
+
+  $effect(() => {
+    void historyVersion;
+    untrack(() => {
+      void refreshHistory();
+    });
+    return () => {
+      msgCtrl?.abort();
+    };
   });
 
   function selectSession(skey: string) {
+    if (skey !== selectedSessionKey) {
+      resetMessages();
+    }
     selectedSessionKey = skey;
     editingLabel = false;
     void loadMessages(false);
   }
 
+  function applySessionMemoryDelta(skey: string, delta: number) {
+    sessions = sessions.map((s) =>
+      s.session_key === skey ? { ...s, memory_count: Math.max(0, s.memory_count + delta) } : s
+    );
+  }
+
   async function handleSaveLabel() {
     if (!activeSession) return;
+    const skey = activeSession.session_key;
     try {
-      await updateSessionLabel(activeSession.session_key, labelDraft);
-      editingLabel = false;
+      const res = await updateSessionLabel(skey, labelDraft);
+      if (destroyed) return;
+      if (selectedSessionKey === skey) {
+        editingLabel = false;
+      }
+      sessions = sessions.map((s) =>
+        s.session_key === skey ? { ...s, label: res.label } : s
+      );
+      messages = messages.map((m) =>
+        m.session_key === skey ? { ...m, label: res.label } : m
+      );
       toast.success('会话备注已更新');
-      await loadSessions();
     } catch (err) {
+      if (destroyed) return;
       toast.error(err instanceof Error ? err.message : '保存备注失败');
     }
   }
@@ -118,19 +202,21 @@
   }
 
   async function handleClearSession() {
+    const clearedKey = activeSession?.session_key ?? '';
     const label = activeSession
       ? activeSession.label || shortId(activeSession.target_id)
       : '全部会话';
     if (!confirm(`确定清空「${label}」的对话记录吗？（L1/L2 长期记忆与好感度将保留）`)) return;
     try {
-      const res = await clearChatSession(selectedSessionKey || undefined);
+      const res = await clearChatSession(clearedKey || undefined);
+      if (destroyed) return;
       toast.success(`已清空 ${res.deleted} 条记录`);
-      await loadSessions();
-      if (selectedSessionKey && !sessions.some((s) => s.session_key === selectedSessionKey)) {
-        selectedSessionKey = '';
+      if (!clearedKey || clearedKey === 'web:playground') {
+        onplaygroundCleared?.();
       }
-      await loadMessages(false);
+      await loadSessions(true);
     } catch (err) {
+      if (destroyed) return;
       toast.error(err instanceof Error ? err.message : '清空失败');
     }
   }
@@ -172,10 +258,7 @@
       </div>
       <button
         type="button"
-        onclick={() => {
-          void loadSessions();
-          void loadMessages(false);
-        }}
+        onclick={() => void refreshHistory()}
         class="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
       >
         刷新记录
@@ -318,9 +401,14 @@
 
       <!-- Memory Drawer (single session) -->
       {#if activeSession}
+        {@const skey = activeSession?.session_key ?? ''}
         <div class="border-b border-slate-800/80 p-3">
-          {#key activeSession.session_key}
-            <MemoryDrawer sessionKey={activeSession.session_key} onchanged={loadSessions} />
+          {#key skey}
+            <MemoryDrawer
+              sessionKey={skey}
+              onmemoryDelta={applySessionMemoryDelta}
+              onchanged={handleMemoryChanged}
+            />
           {/key}
         </div>
       {/if}
@@ -347,7 +435,7 @@
         {:else}
           {#each messages as m (m.id)}
             {@const memeIds = m.role === 'assistant' ? extractMemeIds(m.content) : []}
-            <div class="flex flex-col {m.role === 'user' ? 'items-end' : 'items-start'}">
+            <div class="cv-msg-row flex flex-col {m.role === 'user' ? 'items-end' : 'items-start'}">
               {#if !activeSession}
                 <span class="mb-1 text-[10px] text-slate-500">
                   {m.label || shortId(m.target_id)} · {m.created_local}
@@ -364,6 +452,7 @@
                     src={`/api/memes/${mid}/file`}
                     alt={`表情包 #${mid}`}
                     loading="lazy"
+                    decoding="async"
                     class="mt-2 max-h-40 rounded-lg border border-slate-700/70"
                   />
                 {/each}

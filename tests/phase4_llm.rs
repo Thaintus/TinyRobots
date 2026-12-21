@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::Multipart;
+use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -603,16 +603,16 @@ async fn test_quota_probes_and_image_gen_edit() {
         )
         .route(
             "/v1/images/edits",
-            post(move |mut mp: Multipart| {
+            post(move |raw: Bytes| {
                 let ef = ef.clone();
                 let b64 = b64_c2.clone();
                 async move {
+                    let body_s = String::from_utf8_lossy(&raw);
                     let mut names = Vec::new();
-                    while let Ok(Some(field)) = mp.next_field().await {
-                        if let Some(n) = field.name() {
+                    for part in body_s.split("name=\"").skip(1) {
+                        if let Some((n, _)) = part.split_once('"') {
                             names.push(n.to_string());
                         }
-                        let _ = field.bytes().await;
                     }
                     ef.lock().unwrap().extend(names.clone());
                     if names.iter().any(|n| n == "output_format") {

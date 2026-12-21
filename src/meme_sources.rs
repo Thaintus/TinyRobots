@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -117,16 +117,30 @@ impl Default for MemeSourceEndpoints {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct GhContentEntry {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    size: Option<i64>,
+    #[serde(default)]
+    download_url: Option<String>,
+}
+
 type MemeCubCacheKey = (String, String, usize, String);
-type MemeCubCacheVal = (Instant, Vec<RemoteMemeItem>);
+type MemeCubCacheVal = (Instant, Arc<Vec<RemoteMemeItem>>);
+type BqbCatsCacheVal = (Instant, Arc<Vec<BqbCategory>>);
+type BqbItemsCacheVal = (Instant, Arc<Vec<RemoteMemeItem>>);
 
 pub struct RemoteMemeClient {
     http: Client,
     endpoints: MemeSourceEndpoints,
     memecub_cache: Mutex<LruCache<MemeCubCacheKey, MemeCubCacheVal>>,
     memecub_cooldown: Mutex<HashMap<String, Instant>>,
-    bqb_cats_cache: Mutex<Option<(Instant, Vec<BqbCategory>)>>,
-    bqb_items_cache: Mutex<LruCache<String, (Instant, Vec<RemoteMemeItem>)>>,
+    bqb_cats_cache: Mutex<Option<BqbCatsCacheVal>>,
+    bqb_items_cache: Mutex<LruCache<String, BqbItemsCacheVal>>,
     approved_urls: Mutex<LruCache<String, Instant>>,
 }
 
@@ -173,9 +187,12 @@ impl RemoteMemeClient {
         0
     }
 
-    fn approve_url(&self, url: &str) {
+    fn approve_urls<'a>(&self, urls: impl IntoIterator<Item = &'a str>) {
         let mut cache = self.approved_urls.lock().unwrap_or_else(|e| e.into_inner());
-        cache.put(url.to_string(), Instant::now() + APPROVED_URL_TTL);
+        let exp = Instant::now() + APPROVED_URL_TTL;
+        for url in urls {
+            cache.put(url.to_string(), exp);
+        }
     }
 
     fn is_approved_url(&self, raw_url: &str) -> bool {
@@ -233,12 +250,10 @@ impl RemoteMemeClient {
             let mut cache = self.memecub_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((exp, items)) = cache.get(&ckey) {
                 if *exp > Instant::now() {
-                    let cloned = items.clone();
+                    let shared = Arc::clone(items);
                     drop(cache);
-                    for it in &cloned {
-                        self.approve_url(&it.url);
-                    }
-                    return Ok(cloned);
+                    self.approve_urls(shared.iter().map(|it| it.url.as_str()));
+                    return Ok((*shared).clone());
                 }
                 cache.pop(&ckey);
             }
@@ -303,17 +318,17 @@ impl RemoteMemeClient {
             ));
         }
 
-        let payload: Value = crate::net::json_capped(resp, crate::net::TEXT_CAP)
+        let payload: Value = crate::net::json_capped(resp, 512 * 1024)
             .await
             .ok_or_else(|| RemoteMemeError::new("MemeCub 返回了无效 JSON", 502))?;
         let arr = payload
             .get("data")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         let mut seen = HashSet::new();
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(arr.len().min(lim));
         for raw in arr {
             let Some(obj) = raw.as_object() else {
                 continue;
@@ -343,7 +358,6 @@ impl RemoteMemeClient {
                 .to_ascii_lowercase();
             let tags = extract_memecub_tags(&title, &clean_q);
             let filename = safe_filename_from_url(&url, "image/png");
-            self.approve_url(&url);
             items.push(RemoteMemeItem {
                 url,
                 title,
@@ -354,10 +368,17 @@ impl RemoteMemeClient {
                 size_bytes: obj.get("size").and_then(|v| v.as_i64()).unwrap_or(0),
             });
         }
+        self.approve_urls(items.iter().map(|it| it.url.as_str()));
 
-        let mut cache = self.memecub_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.put(ckey, (Instant::now() + MEMECUB_CACHE_TTL, items.clone()));
-        Ok(items)
+        let shared = Arc::new(items);
+        {
+            let mut cache = self.memecub_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.put(
+                ckey,
+                (Instant::now() + MEMECUB_CACHE_TTL, Arc::clone(&shared)),
+            );
+        }
+        Ok(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))
     }
 
     pub async fn fetch_online_meme_for_chat(
@@ -415,9 +436,9 @@ impl RemoteMemeClient {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((exp, cats)) = guard.as_ref() {
                 if !refresh && *exp > Instant::now() {
-                    return Ok(cats.clone());
+                    return Ok((**cats).clone());
                 }
-                Some(cats.clone())
+                Some(Arc::clone(cats))
             } else {
                 None
             }
@@ -441,7 +462,7 @@ impl RemoteMemeClient {
 
         let status = resp.status().as_u16();
         if status == 403 || status == 429 {
-            let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+            let txt = crate::net::text_capped(resp, 4 * 1024)
                 .await
                 .unwrap_or_default()
                 .to_ascii_lowercase();
@@ -451,8 +472,11 @@ impl RemoteMemeClient {
                         .bqb_cats_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    *guard = Some((Instant::now() + Duration::from_secs(600), stale.clone()));
-                    return Ok(stale);
+                    *guard = Some((
+                        Instant::now() + Duration::from_secs(600),
+                        Arc::clone(&stale),
+                    ));
+                    return Ok((*stale).clone());
                 }
                 return Err(RemoteMemeError::new(
                     "GitHub API 触发频率限制，请稍后重试",
@@ -468,7 +492,7 @@ impl RemoteMemeClient {
             ));
         }
 
-        let arr: Vec<Value> = crate::net::json_capped(resp, crate::net::TEXT_CAP)
+        let arr: Vec<GhContentEntry> = crate::net::json_capped(resp, 2 * 1024 * 1024)
             .await
             .ok_or_else(|| RemoteMemeError::new("ChineseBQB 返回无效 JSON", 502))?;
 
@@ -479,14 +503,10 @@ impl RemoteMemeClient {
         let mut others: Vec<BqbCategory> = Vec::new();
 
         for entry in arr {
-            if entry.get("type").and_then(|v| v.as_str()) != Some("dir") {
+            if entry.kind.as_deref() != Some("dir") {
                 continue;
             }
-            let name = entry
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let name = entry.name.as_deref().unwrap_or("").trim();
             if name.is_empty()
                 || name.starts_with('.')
                 || name.contains('/')
@@ -532,12 +552,15 @@ impl RemoteMemeClient {
         let mut cats: Vec<BqbCategory> = numbered.into_iter().map(|(_, c)| c).collect();
         cats.extend(others);
 
-        let mut guard = self
-            .bqb_cats_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some((Instant::now() + BQB_CATS_TTL, cats.clone()));
-        Ok(cats)
+        let shared = Arc::new(cats);
+        {
+            let mut guard = self
+                .bqb_cats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((Instant::now() + BQB_CATS_TTL, Arc::clone(&shared)));
+        }
+        Ok(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))
     }
 
     pub async fn list_bqb_items(
@@ -566,16 +589,16 @@ impl RemoteMemeClient {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((exp, items)) = cache.get(cat) {
                 if !refresh && *exp > Instant::now() {
-                    Some((true, items.clone()))
+                    Some((true, Arc::clone(items)))
                 } else {
-                    Some((false, items.clone()))
+                    Some((false, Arc::clone(items)))
                 }
             } else {
                 None
             }
         };
 
-        let all_items = if let Some((true, fresh)) = stale_items {
+        let all_items: Arc<Vec<RemoteMemeItem>> = if let Some((true, fresh)) = stale_items {
             fresh
         } else {
             let enc_cat = utf8_percent_encode(cat, NON_ALPHANUMERIC).to_string();
@@ -604,7 +627,7 @@ impl RemoteMemeClient {
                 return Err(RemoteMemeError::new("该表情包分类不存在", 404));
             }
             if status == 403 || status == 429 {
-                let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+                let txt = crate::net::text_capped(resp, 4 * 1024)
                     .await
                     .unwrap_or_default()
                     .to_ascii_lowercase();
@@ -616,7 +639,10 @@ impl RemoteMemeClient {
                             .unwrap_or_else(|e| e.into_inner());
                         cache.put(
                             cat.to_string(),
-                            (Instant::now() + Duration::from_secs(600), stale.clone()),
+                            (
+                                Instant::now() + Duration::from_secs(600),
+                                Arc::clone(&stale),
+                            ),
                         );
                         stale
                     } else {
@@ -634,31 +660,29 @@ impl RemoteMemeClient {
                     502,
                 ));
             } else {
-                let arr: Vec<Value> = crate::net::json_capped(resp, crate::net::TEXT_CAP)
+                // Large 1,000-file CJK categories repeat percent-encoded paths 5× in GitHub API JSON (~2.6 MiB);
+                // keep the full 8 MiB cap and deserialize directly into a 4-field struct to avoid ~12 MiB Value DOM.
+                let arr: Vec<GhContentEntry> = crate::net::json_capped(resp, crate::net::TEXT_CAP)
                     .await
                     .ok_or_else(|| RemoteMemeError::new("ChineseBQB 返回无效 JSON", 502))?;
                 let cat_tag = clean_bqb_label(cat);
-                let mut parsed = Vec::new();
+                let mut parsed = Vec::with_capacity(arr.len());
                 for entry in arr {
-                    if entry.get("type").and_then(|v| v.as_str()) != Some("file") {
+                    if entry.kind.as_deref() != Some("file") {
                         continue;
                     }
-                    let fname = entry
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
+                    let fname = entry.name.as_deref().unwrap_or("").trim();
                     let low = fname.to_ascii_lowercase();
                     if !SUPPORTED_IMG_EXTS.iter().any(|ext| low.ends_with(ext)) {
                         continue;
                     }
-                    let size = entry.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let size = entry.size.unwrap_or(0);
                     if size > MEME_MAX_FILE_BYTES as i64 {
                         continue;
                     }
                     let dl_url = entry
-                        .get("download_url")
-                        .and_then(|v| v.as_str())
+                        .download_url
+                        .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
@@ -680,42 +704,53 @@ impl RemoteMemeClient {
                         size_bytes: size,
                     });
                 }
+                let shared = Arc::new(parsed);
                 let mut cache = self
                     .bqb_items_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 cache.put(
                     cat.to_string(),
-                    (Instant::now() + BQB_ITEMS_TTL, parsed.clone()),
+                    (Instant::now() + BQB_ITEMS_TTL, Arc::clone(&shared)),
                 );
-                parsed
+                shared
             }
         };
 
+        // Filter & paginate by index so only the final <= 48 items are cloned instead of all ~1,000
         let q_low = query.trim().to_lowercase();
-        let mut filtered: Vec<RemoteMemeItem> = if q_low.is_empty() {
-            all_items
+        let mut indices: Vec<usize> = if q_low.is_empty() {
+            (0..all_items.len()).collect()
         } else {
             all_items
-                .into_iter()
-                .filter(|it| {
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| {
                     it.tags.to_lowercase().contains(&q_low)
                         || it.filename.to_lowercase().contains(&q_low)
                         || it.title.to_lowercase().contains(&q_low)
                 })
+                .map(|(i, _)| i)
                 .collect()
         };
-        let total = filtered.len();
+        let total = indices.len();
         let lim = limit.clamp(1, 48);
         let page: Vec<RemoteMemeItem> = if shuffle {
-            filtered.shuffle(&mut rand::rng());
-            filtered.into_iter().take(lim).collect()
+            indices.shuffle(&mut rand::rng());
+            indices
+                .into_iter()
+                .take(lim)
+                .map(|i| all_items[i].clone())
+                .collect()
         } else {
-            filtered.into_iter().skip(offset).take(lim).collect()
+            indices
+                .into_iter()
+                .skip(offset)
+                .take(lim)
+                .map(|i| all_items[i].clone())
+                .collect()
         };
-        for it in &page {
-            self.approve_url(&it.url);
-        }
+        self.approve_urls(page.iter().map(|it| it.url.as_str()));
         Ok((page, total))
     }
 
@@ -796,14 +831,12 @@ impl RemoteMemeClient {
                 ));
             }
         }
-        let _resp_mime = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        let mut buf = Vec::new();
+        let hint = resp
+            .content_length()
+            .unwrap_or(0)
+            .min(max_bytes as u64)
+            .min(256 * 1024) as usize;
+        let mut buf = Vec::with_capacity(hint);
         let mut stream = resp.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| RemoteMemeError::new(e.to_string(), 502))?;

@@ -9,6 +9,7 @@
     deleteMemory,
     exportMemoriesMarkdown,
     fetchMemories,
+    isAbortError,
     patchMemory,
     saveSessionNotes,
   } from '../lib/api';
@@ -18,9 +19,11 @@
 
   let {
     sessionKey,
+    onmemoryDelta,
     onchanged,
   }: {
     sessionKey: string;
+    onmemoryDelta?: (sessionKey: string, delta: number) => void;
     onchanged?: () => void;
   } = $props();
 
@@ -45,9 +48,26 @@
   let editingMemDate = $state('');
   let checkinSaving = $state(false);
   let loadSeq = 0;
+  let loadCtrl: AbortController | null = null;
 
   let curating = $state(false);
   let compacting = $state(false);
+  let busyIds = $state<Record<number, boolean>>({});
+  let destroyed = false;
+
+  $effect(() => () => {
+    destroyed = true;
+  });
+
+  function setRowBusy(id: number, busy: boolean) {
+    if (busy) {
+      busyIds = { ...busyIds, [id]: true };
+    } else {
+      const next = { ...busyIds };
+      delete next[id];
+      busyIds = next;
+    }
+  }
 
   const facts = $derived(memories.filter((m) => m.kind === 'fact'));
   const episodes = $derived(memories.filter((m) => m.kind === 'episode'));
@@ -74,22 +94,26 @@
   }
 
   async function load() {
-    if (!sessionKey) return;
+    if (destroyed || !sessionKey) return;
+    const skey = sessionKey;
+    loadCtrl?.abort();
+    const ctrl = new AbortController();
+    loadCtrl = ctrl;
     const seq = ++loadSeq;
     loading = true;
     try {
-      const res = await fetchMemories(sessionKey, includeArchived);
-      if (seq !== loadSeq) return;
+      const res = await fetchMemories(skey, includeArchived, ctrl.signal);
+      if (destroyed || seq !== loadSeq || ctrl.signal.aborted) return;
       memories = res.memories;
       familiarity = res.familiarity;
       personaDraft = res.familiarity.persona_note;
       summaryDraft = res.familiarity.rolling_summary;
       affinityDraft = res.familiarity.affinity;
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : '加载记忆失败');
     } finally {
-      if (seq === loadSeq) loading = false;
+      if (seq === loadSeq && loadCtrl === ctrl) loading = false;
     }
   }
 
@@ -101,23 +125,44 @@
     editingAffinity = false;
     editingMemId = null;
     void load();
+    return () => {
+      loadCtrl?.abort();
+    };
   });
 
   async function handleAdd(ev: SubmitEvent) {
     ev.preventDefault();
     if (!newFact.trim()) return;
+    const skey = sessionKey;
     try {
-      await createMemory({
-        session_key: sessionKey,
+      const res = await createMemory({
+        session_key: skey,
         fact: newFact.trim(),
         kind: newKind,
         follow_up: newKind === 'episode' ? newFollowUp : false,
       });
       newFact = '';
       newFollowUp = false;
+      const prev = memories.find((m) => m.id === res.memory.id);
+      const isNewActive = !prev || prev.archived;
+      const entersKindCap = isNewActive || prev.kind !== res.memory.kind;
+      const activeKindCount = memories.filter(
+        (m) => m.kind === res.memory.kind && !m.archived
+      ).length;
       toast.success('已写入记忆');
-      await load();
-      onchanged?.();
+      // When adding or converting a memory into a kind already at the 20/kind cap, backend evicts/archives the oldest row -> reload cleanly
+      if (entersKindCap && activeKindCount >= 20) {
+        await load();
+        onchanged?.();
+      } else {
+        memories = prev
+          ? memories.map((m) => (m.id === res.memory.id ? res.memory : m))
+          : [res.memory, ...memories];
+        if (isNewActive) {
+          if (onmemoryDelta) onmemoryDelta(skey, 1);
+          else onchanged?.();
+        }
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '写入记忆失败');
     }
@@ -130,23 +175,43 @@
       if (m.kind === 'episode') {
         patch.event_date = editingMemDate.trim();
       }
-      await patchMemory(m.id, patch);
+      const res = await patchMemory(m.id, patch);
       editingMemId = null;
       toast.success('已更新记忆');
-      await load();
+      // If backend deduplicated into another existing row (id changed), reload cleanly so keyed {#each} never duplicates
+      if (res.memory.id !== m.id) {
+        await load();
+        onchanged?.();
+      } else {
+        memories = memories.map((x) => (x.id === m.id ? res.memory : x));
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新失败');
     }
   }
 
   async function handleToggleArchived(m: UserMemoryItem) {
+    if (busyIds[m.id]) return;
+    const skey = sessionKey;
+    setRowBusy(m.id, true);
     try {
-      await patchMemory(m.id, { archived: !m.archived });
-      toast.success(m.archived ? '已恢复该记忆' : '已归档该记忆');
-      await load();
-      onchanged?.();
+      const nextArchived = !m.archived;
+      const res = await patchMemory(m.id, { archived: nextArchived });
+      const liveBefore = memories.find((x) => x.id === m.id);
+      if (!includeArchived && res.memory.archived) {
+        memories = memories.filter((x) => x.id !== m.id);
+      } else {
+        memories = memories.map((x) => (x.id === m.id ? res.memory : x));
+      }
+      toast.success(res.memory.archived ? '已归档该记忆' : '已恢复该记忆');
+      if (liveBefore && liveBefore.archived !== res.memory.archived) {
+        if (onmemoryDelta) onmemoryDelta(skey, res.memory.archived ? -1 : 1);
+        else onchanged?.();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '归档状态切换失败');
+    } finally {
+      setRowBusy(m.id, false);
     }
   }
 
@@ -154,8 +219,10 @@
     checkinSaving = true;
     try {
       await saveSessionNotes({ session_key: sessionKey, checkin_enabled: next });
+      if (familiarity) {
+        familiarity = { ...familiarity, checkin_enabled: next };
+      }
       toast.success(next ? '已开启本会话主动惦记' : '已关闭本会话主动惦记');
-      await load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新主动惦记失败');
     } finally {
@@ -164,21 +231,34 @@
   }
 
   async function handleDeleteMem(id: number) {
+    if (busyIds[id]) return;
+    const skey = sessionKey;
+    setRowBusy(id, true);
     try {
       await deleteMemory(id);
-      await load();
-      onchanged?.();
+      const target = memories.find((x) => x.id === id);
+      memories = memories.filter((x) => x.id !== id);
+      if (target && !target.archived) {
+        if (onmemoryDelta) onmemoryDelta(skey, -1);
+        else onchanged?.();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setRowBusy(id, false);
     }
   }
 
   async function handleToggleFollowUp(m: UserMemoryItem) {
+    if (busyIds[m.id]) return;
+    setRowBusy(m.id, true);
     try {
-      await patchMemory(m.id, { follow_up: !m.follow_up });
-      await load();
+      const res = await patchMemory(m.id, { follow_up: !m.follow_up });
+      memories = memories.map((x) => (x.id === m.id ? res.memory : x));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新状态失败');
+    } finally {
+      setRowBusy(m.id, false);
     }
   }
 
@@ -274,7 +354,12 @@
         </span>
         <button
           type="button"
-          onclick={() => (editingAffinity = !editingAffinity)}
+          onclick={() => {
+            if (!editingAffinity && familiarity) {
+              affinityDraft = familiarity.affinity;
+            }
+            editingAffinity = !editingAffinity;
+          }}
           class="rounded-full border px-2 py-0.5 text-[11px] transition hover:brightness-110 {affinityBadgeClass(
             familiarity.affinity_tier
           )}"
@@ -446,17 +531,19 @@
             </button>
             <button
               type="button"
+              disabled={!!busyIds[m.id]}
               onclick={() => handleToggleArchived(m)}
               title={m.archived ? '恢复为活跃画像' : '归档此条画像'}
-              class="text-[10px] text-slate-400 hover:text-amber-300"
+              class="text-[10px] text-slate-400 hover:text-amber-300 disabled:opacity-40"
             >
               {m.archived ? '恢复' : '档'}
             </button>
             <button
               type="button"
+              disabled={!!busyIds[m.id]}
               onclick={() => handleDeleteMem(m.id)}
               aria-label="删除记忆"
-              class="text-slate-400 hover:text-rose-400"
+              class="text-slate-400 hover:text-rose-400 disabled:opacity-40"
             >
               ×
             </button>
@@ -523,26 +610,29 @@
             {#if !m.archived}
               <button
                 type="button"
+                disabled={!!busyIds[m.id]}
                 onclick={() => handleToggleFollowUp(m)}
                 title={m.follow_up ? '取消待跟进标记' : '标记为待跟进'}
-                class="opacity-80 hover:opacity-100"
+                class="opacity-80 hover:opacity-100 disabled:opacity-40"
               >
                 {m.follow_up ? '★' : '☆'}
               </button>
             {/if}
             <button
               type="button"
+              disabled={!!busyIds[m.id]}
               onclick={() => handleToggleArchived(m)}
               title={m.archived ? '恢复日记' : '归档日记'}
-              class="text-[10px] opacity-70 hover:text-amber-200 hover:opacity-100"
+              class="text-[10px] opacity-70 hover:text-amber-200 hover:opacity-100 disabled:opacity-40"
             >
               {m.archived ? '恢复' : '档'}
             </button>
             <button
               type="button"
+              disabled={!!busyIds[m.id]}
               onclick={() => handleDeleteMem(m.id)}
               aria-label="删除日记"
-              class="opacity-70 hover:text-rose-300"
+              class="opacity-70 hover:text-rose-300 disabled:opacity-40"
             >
               ×
             </button>

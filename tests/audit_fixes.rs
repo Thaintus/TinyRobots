@@ -737,3 +737,277 @@ async fn test_meme_concurrency_magic_bytes_checkin_prune_and_qq_guards() {
         "natural chat was hijacked by /status: {rep}"
     );
 }
+
+#[tokio::test]
+async fn test_ponytail_pass2_net_caps_batch_seed_and_body_limits() {
+    use tinyrobots::net::{bytes_capped, json_capped};
+
+    // 1. bytes_capped exact-cap boundary (Content-Length & chunked) + json_capped truncation guard
+    let exact_json = r#"{"ok":true}"#; // 11 bytes
+    let over_json = r#"{"ok":true} "#; // 12 bytes
+    let net_mock = Router::new()
+        .route("/exact", get(move || async move { exact_json }))
+        .route("/over", get(move || async move { over_json }))
+        .route(
+            "/chunked_exact",
+            get(|| async {
+                let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                    Ok(Bytes::from_static(br#"{"ok":"#)),
+                    Ok(Bytes::from_static(br#"true}"#)),
+                ];
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        )
+        .route(
+            "/chunked_over",
+            get(|| async {
+                let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                    Ok(Bytes::from_static(br#"{"ok":"#)),
+                    Ok(Bytes::from_static(br#"true}!"#)),
+                ];
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        );
+    let net_base = spawn_server(net_mock).await;
+    let hc = Client::builder().no_proxy().build().unwrap();
+
+    let (b1, t1) = bytes_capped(
+        hc.get(format!("{net_base}/exact")).send().await.unwrap(),
+        exact_json.len(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b1, exact_json.as_bytes());
+    assert!(!t1, "exact Content-Length == cap must not be truncated");
+
+    let (b2, t2) = bytes_capped(
+        hc.get(format!("{net_base}/over")).send().await.unwrap(),
+        exact_json.len(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b2.len(), exact_json.len());
+    assert!(t2, "Content-Length > cap must report truncated");
+
+    let (b3, t3) = bytes_capped(
+        hc.get(format!("{net_base}/chunked_exact"))
+            .send()
+            .await
+            .unwrap(),
+        exact_json.len(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b3, exact_json.as_bytes());
+    assert!(!t3, "chunked body == cap must not be truncated");
+
+    let (b4, t4) = bytes_capped(
+        hc.get(format!("{net_base}/chunked_over"))
+            .send()
+            .await
+            .unwrap(),
+        exact_json.len(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b4.len(), exact_json.len());
+    assert!(t4, "chunked body > cap must report truncated");
+
+    let parsed_exact: Option<Value> = json_capped(
+        hc.get(format!("{net_base}/exact")).send().await.unwrap(),
+        exact_json.len(),
+    )
+    .await;
+    assert_eq!(parsed_exact, Some(json!({"ok": true})));
+
+    let parsed_over: Option<Value> = json_capped(
+        hc.get(format!("{net_base}/over")).send().await.unwrap(),
+        exact_json.len(),
+    )
+    .await;
+    assert!(
+        parsed_over.is_none(),
+        "json_capped must reject truncated responses even when prefix is valid JSON"
+    );
+
+    // 2. seed_events_batch accurately counts only newly inserted rows (ignoring duplicates)
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_config(&tmp);
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    let now = Utc::now();
+    let make_ev = |id: &str| ResetEvent {
+        fingerprint: format!("fp-{id}"),
+        source_name: "src".into(),
+        source_label: "Src".into(),
+        tier: Tier::Official,
+        product: Product::Codex,
+        title: format!("Reset {id}"),
+        summary: "ok".into(),
+        published_at: now,
+        url: format!("https://example.com/{id}"),
+        original_url: format!("https://example.com/{id}"),
+        canonical_url: format!("https://example.com/{id}"),
+        tweet_id: None,
+        author: "official".into(),
+        event_kind: "completed".into(),
+        scope: "global".into(),
+        confidence: Confidence::High,
+        attribution: "official".into(),
+        published_is_fallback: false,
+        match_reasons: vec![],
+        extra: serde_json::Map::new(),
+    };
+    let ev1 = make_ev("1");
+    let ev2 = make_ev("2");
+    // Duplicate ev1 inside same batch -> should count (2, 0), not (3, 0)
+    let inserted = store
+        .seed_events_batch(&[ev1.clone(), ev1.clone(), ev2.clone()], now)
+        .unwrap();
+    assert_eq!(inserted, (2, 0));
+    // Re-seeding existing events -> should count (0, 0)
+    let inserted_again = store.seed_events_batch(&[ev1, ev2], now).unwrap();
+    assert_eq!(inserted_again, (0, 0));
+
+    // 3. Route-scoped DefaultBodyLimit precedence: /api/auth/login (64 KiB) vs /api/memes (28 MiB)
+    let svc = Arc::new(MonitorService::new(cfg).unwrap());
+    let web_base = spawn_server(create_web_app(svc, false)).await;
+    let oversized_login = format!(r#"{{"password":"{}"}}"#, "a".repeat(70 * 1024));
+    let login_resp = hc
+        .post(format!("{web_base}/api/auth/login"))
+        .header("content-type", "application/json")
+        .body(oversized_login)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        login_resp.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "/api/auth/login must enforce 64 KiB body limit"
+    );
+
+    // Authenticate first, then send a >1.2 MiB JSON body to /api/memes to verify the 28 MiB route cap
+    // overrides the 1 MiB outer router limit (returns 400 validation error, NOT 413!)
+    let ok_login = hc
+        .post(format!("{web_base}/api/auth/login"))
+        .json(&json!({"password": "admin-pass-123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_login.status(), StatusCode::OK);
+    let cookie = ok_login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let big_memes_body = format!(r#"{{"items":[],"pad":"{}"}}"#, "x".repeat(1200 * 1024));
+    let memes_resp = hc
+        .post(format!("{web_base}/api/memes"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header("content-type", "application/json")
+        .body(big_memes_body)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        memes_resp.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "/api/memes must override global 1 MiB body limit with 28 MiB"
+    );
+    assert_eq!(memes_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. RFC 9110 weak ETag matching on `/` and `/api/memes/{id}/file` (Pass 3 fix)
+    let idx_ok = hc.get(format!("{web_base}/")).send().await.unwrap();
+    if let Some(etag) = idx_ok
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+    {
+        let strong_form = etag.strip_prefix("W/").unwrap_or(etag);
+        let idx_304 = hc
+            .get(format!("{web_base}/"))
+            .header(reqwest::header::IF_NONE_MATCH, strong_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            idx_304.status(),
+            StatusCode::NOT_MODIFIED,
+            "strong ETag form must match weak index ETag"
+        );
+    }
+
+    let (meme_item, _) = store
+        .add_meme(TINY_PNG, "image/png", "e.png", "test", true, "")
+        .unwrap();
+    let meme_ok = hc
+        .get(format!("{web_base}/api/memes/{}/file", meme_item.id))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meme_ok.status(), StatusCode::OK);
+    let meme_etag = meme_ok
+        .headers()
+        .get(reqwest::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let weak_form = format!("W/{meme_etag}");
+    let meme_304 = hc
+        .get(format!("{web_base}/api/memes/{}/file", meme_item.id))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::IF_NONE_MATCH, &weak_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        meme_304.status(),
+        StatusCode::NOT_MODIFIED,
+        "proxy-weakened If-None-Match (W/\"...\") must match strong meme ETag"
+    );
+
+    // 5. ChineseBQB GhContentEntry tolerates explicit JSON nulls in category & item listings (Pass 3 fix)
+    let bqb_mock = Router::new()
+        .route(
+            "/contents",
+            get(|| async {
+                Json(json!([
+                    {"type": "dir", "name": "001_CatBQB", "size": null, "download_url": null},
+                    {"type": null, "name": null, "size": null, "download_url": null}
+                ]))
+            }),
+        )
+        .route(
+            "/contents/{cat}",
+            get(|| async {
+                Json(json!([
+                    {"type": "file", "name": "ok.png", "size": null, "download_url": "https://raw.githubusercontent.com/zhaoolee/ChineseBQB/master/001_CatBQB/ok.png"},
+                    {"type": "submodule", "name": "sub", "size": null, "download_url": null}
+                ]))
+            }),
+        );
+    let bqb_base = spawn_server(bqb_mock).await;
+    let rm = RemoteMemeClient::with_endpoints(
+        hc.clone(),
+        MemeSourceEndpoints {
+            memecub_url: format!("{bqb_base}/unused"),
+            bqb_contents_url: format!("{bqb_base}/contents"),
+            skip_ssrf_for_test: true,
+        },
+    );
+    let cats = rm.list_bqb_categories(true).await.unwrap();
+    assert_eq!(cats.len(), 1);
+    let (items, total) = rm
+        .list_bqb_items("001_CatBQB", "", 10, 0, false, true)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items[0].filename, "ok.png");
+}

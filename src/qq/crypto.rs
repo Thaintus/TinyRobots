@@ -26,6 +26,19 @@ pub fn derive_verifying_key(client_secret: &str) -> Result<VerifyingKey, CryptoE
     Ok(derive_signing_key(client_secret)?.verifying_key())
 }
 
+/// Sign QQ Bot Webhook validation payload (`op=13`) with a precomputed `SigningKey`.
+pub fn sign_webhook_validation_with_key(
+    key: &SigningKey,
+    event_ts: &str,
+    plain_token: &str,
+) -> String {
+    let mut msg = Vec::with_capacity(event_ts.len() + plain_token.len());
+    msg.extend_from_slice(event_ts.as_bytes());
+    msg.extend_from_slice(plain_token.as_bytes());
+    let sig = key.sign(&msg);
+    hex::encode(sig.to_bytes())
+}
+
 /// Sign QQ Bot Webhook validation payload (`op=13`): signs `{event_ts}{plain_token}` and returns lowercase hex.
 pub fn sign_webhook_validation(
     client_secret: &str,
@@ -33,14 +46,16 @@ pub fn sign_webhook_validation(
     plain_token: &str,
 ) -> Result<String, CryptoError> {
     let key = derive_signing_key(client_secret)?;
-    let msg = format!("{event_ts}{plain_token}");
-    let sig = key.sign(msg.as_bytes());
-    Ok(hex::encode(sig.to_bytes()))
+    Ok(sign_webhook_validation_with_key(
+        &key,
+        event_ts,
+        plain_token,
+    ))
 }
 
-/// Verify incoming QQ Webhook Ed25519 signature over `timestamp.as_bytes() + raw_body`.
-pub fn verify_webhook_signature(
-    client_secret: &str,
+/// Verify incoming QQ Webhook Ed25519 signature using a precomputed `VerifyingKey`.
+pub fn verify_webhook_signature_with_key(
+    vk: &VerifyingKey,
     signature_hex: &str,
     timestamp: &str,
     raw_body: &[u8],
@@ -53,20 +68,27 @@ pub fn verify_webhook_signature(
     let Ok(sig_bytes) = hex::decode(sig_clean) else {
         return false;
     };
-    if sig_bytes.len() != 64 {
-        return false;
-    }
     let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
         return false;
     };
     let signature = Signature::from_bytes(&sig_arr);
-    let Ok(vk) = derive_verifying_key(client_secret) else {
-        return false;
-    };
     let mut payload = Vec::with_capacity(ts_clean.len() + raw_body.len());
     payload.extend_from_slice(ts_clean.as_bytes());
     payload.extend_from_slice(raw_body);
     vk.verify(&payload, &signature).is_ok()
+}
+
+/// Verify incoming QQ Webhook Ed25519 signature over `timestamp.as_bytes() + raw_body`.
+pub fn verify_webhook_signature(
+    client_secret: &str,
+    signature_hex: &str,
+    timestamp: &str,
+    raw_body: &[u8],
+) -> bool {
+    let Ok(vk) = derive_verifying_key(client_secret) else {
+        return false;
+    };
+    verify_webhook_signature_with_key(&vk, signature_hex, timestamp, raw_body)
 }
 
 pub fn constant_time_equals(expected: &str, actual: &str) -> bool {

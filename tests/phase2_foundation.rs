@@ -563,7 +563,7 @@ fn test_cli_parsing_and_embedded_svelte_assets() {
     // Verify Svelte 5 production bundle is embedded into the Rust binary
     let (html_bytes, mime) = get_asset("/").expect("index.html must be embedded");
     assert!(mime.contains("text/html"));
-    let html = String::from_utf8(html_bytes).unwrap();
+    let html = String::from_utf8(html_bytes.into_owned()).unwrap();
     assert!(html.contains("坤坤 · QQ 机器人控制台"));
     assert!(FrontendAssets::iter().any(|p| p.ends_with(".js")));
     assert!(FrontendAssets::iter().any(|p| p.ends_with(".css")));

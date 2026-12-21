@@ -23,11 +23,15 @@
     presets = [],
     providers = [],
     proxyConfigured = false,
+    onproviderPatched,
+    onusageChanged,
     onrefresh,
   }: {
     presets: ProviderPreset[];
     providers: ProviderPublic[];
     proxyConfigured: boolean;
+    onproviderPatched?: (p: Partial<ProviderPublic> & { id: number }) => void;
+    onusageChanged?: () => Promise<void> | void;
     onrefresh: () => Promise<void> | void;
   } = $props();
 
@@ -72,25 +76,37 @@
 
   function handleThinkingToggle(p: ProviderPublic, enabled: boolean) {
     withBusy(`think-${p.id}`, async () => {
-      await patchProviderThinking(p.id, { thinking_enabled: enabled });
+      const res = await patchProviderThinking(p.id, { thinking_enabled: enabled });
       toast.success(enabled ? `${p.name} 已开启思考` : `${p.name} 已关闭思考`);
-      await onrefresh();
+      if (onproviderPatched && res.provider) {
+        onproviderPatched(res.provider);
+      } else {
+        await onrefresh();
+      }
     });
   }
 
   function handleDefaultEffort(p: ProviderPublic, effort: string) {
     withBusy(`think-${p.id}`, async () => {
-      await patchProviderThinking(p.id, { thinking_effort: effort });
+      const res = await patchProviderThinking(p.id, { thinking_effort: effort });
       toast.success(`默认思考强度已设为 ${effort}`);
-      await onrefresh();
+      if (onproviderPatched && res.provider) {
+        onproviderPatched(res.provider);
+      } else {
+        await onrefresh();
+      }
     });
   }
 
   function handleModelEffort(p: ProviderPublic, model: string, effort: string) {
     withBusy(`think-${p.id}`, async () => {
-      await patchProviderThinking(p.id, { model, effort });
+      const res = await patchProviderThinking(p.id, { model, effort });
       toast.success(`${model} 思考强度已更新`);
-      await onrefresh();
+      if (onproviderPatched && res.provider) {
+        onproviderPatched(res.provider);
+      } else {
+        await onrefresh();
+      }
     });
   }
 
@@ -98,7 +114,6 @@
     withBusy(`test-${p.id}`, async () => {
       const res = await testProvider({ provider_id: p.id });
       toast.success(`${p.name} (${res.model}) 连通正常 · ${res.latency_ms}ms`);
-      await onrefresh();
     });
   }
 
@@ -106,7 +121,11 @@
     withBusy(`quota-${p.id}`, async () => {
       const res = await fetchProviderQuota(p.id);
       toast.info(`${p.name}：${res.quota.summary}`);
-      await onrefresh();
+      if (onproviderPatched) {
+        onproviderPatched({ id: p.id, last_quota: res.quota });
+      } else {
+        await onrefresh();
+      }
     });
   }
 
@@ -115,7 +134,7 @@
     withBusy(`clr-${p.id}`, async () => {
       await clearProviderUsage(p.id);
       toast.success('已清零用量统计');
-      await onrefresh();
+      await Promise.all([onrefresh(), onusageChanged?.()]);
     });
   }
 
@@ -124,7 +143,7 @@
     withBusy(`del-${p.id}`, async () => {
       await deleteProvider(p.id);
       toast.success(`已删除供应商 ${p.name}`);
-      await onrefresh();
+      await Promise.all([onrefresh(), onusageChanged?.()]);
     });
   }
 </script>

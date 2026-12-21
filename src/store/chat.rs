@@ -125,32 +125,41 @@ impl Store {
         let now = now_iso_utc();
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
-        tx.execute(
-            "
-            INSERT INTO chat_messages (session_key, role, content, provider_name, model, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ",
-            params![session_key, role, content, provider_name, model, now],
-        )?;
+        {
+            let mut ins = tx.prepare_cached(
+                "
+                INSERT INTO chat_messages (session_key, role, content, provider_name, model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ",
+            )?;
+            ins.execute(params![
+                session_key,
+                role,
+                content,
+                provider_name,
+                model,
+                now
+            ])?;
+        }
         let inserted_id = tx.last_insert_rowid();
         if keep_max > 0 {
-            let cutoff: Option<i64> = tx
-                .query_row(
+            let cutoff: Option<i64> = {
+                let mut q = tx.prepare_cached(
                     "
                     SELECT id FROM chat_messages
                     WHERE session_key = ?
                     ORDER BY id DESC
                     LIMIT 1 OFFSET ?
                     ",
-                    params![session_key, keep_max as i64],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(cid) = cutoff {
-                tx.execute(
-                    "DELETE FROM chat_messages WHERE session_key = ? AND id <= ?",
-                    params![session_key, cid],
                 )?;
+                q.query_row(params![session_key, keep_max as i64], |r| r.get(0))
+                    .optional()?
+            };
+            if let Some(cid) = cutoff {
+                let mut del = tx.prepare_cached(
+                    "DELETE FROM chat_messages WHERE session_key = ? AND id <= ?",
+                )?;
+                del.execute(params![session_key, cid])?;
             }
         }
         tx.commit()?;
@@ -166,7 +175,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT * FROM (
                 SELECT * FROM chat_messages
@@ -195,58 +204,83 @@ impl Store {
         limit: usize,
     ) -> StoreResult<(Vec<ChatMessage>, bool, i64)> {
         let clamped_limit = limit.clamp(1, 500) as i64;
-        let mut clauses: Vec<String> = Vec::new();
-        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+        let kw_clean = keyword.map(str::trim).filter(|s| !s.is_empty());
+        let use_fts = self.fts_enabled && kw_clean.map(|k| k.chars().count() >= 3).unwrap_or(false);
 
-        if let Some(sk) = session_key.filter(|s| !s.is_empty()) {
-            clauses.push("session_key = ?".to_string());
-            bind.push(rusqlite::types::Value::Text(sk.to_string()));
-        }
-        if let Some(r) = role.filter(|r| *r == "user" || *r == "assistant") {
-            clauses.push("role = ?".to_string());
-            bind.push(rusqlite::types::Value::Text(r.to_string()));
-        }
-        if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("INSTR(LOWER(content), LOWER(?)) > 0".to_string());
-            bind.push(rusqlite::types::Value::Text(kw.to_string()));
-        }
+        let run_query = |with_fts: bool| -> StoreResult<(Vec<ChatMessage>, bool, i64)> {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+            let from_sql = if with_fts {
+                "chat_messages m JOIN chat_messages_fts f ON f.rowid = m.id"
+            } else {
+                "chat_messages m"
+            };
 
-        let base_where = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
+            if let Some(sk) = session_key.filter(|s| !s.is_empty()) {
+                clauses.push("m.session_key = ?".to_string());
+                bind.push(rusqlite::types::Value::Text(sk.to_string()));
+            }
+            if let Some(r) = role.filter(|r| *r == "user" || *r == "assistant") {
+                clauses.push("m.role = ?".to_string());
+                bind.push(rusqlite::types::Value::Text(r.to_string()));
+            }
+            if let Some(kw) = kw_clean {
+                if with_fts {
+                    let fts_expr = format!("\"{}\"", kw.replace('"', "\"\""));
+                    clauses.push("chat_messages_fts MATCH ?".to_string());
+                    bind.push(rusqlite::types::Value::Text(fts_expr));
+                } else {
+                    clauses.push("INSTR(LOWER(m.content), LOWER(?)) > 0".to_string());
+                    bind.push(rusqlite::types::Value::Text(kw.to_string()));
+                }
+            }
+
+            let base_where = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", clauses.join(" AND "))
+            };
+
+            let conn = self.lock_conn();
+            let count_sql = format!("SELECT COUNT(*) FROM {from_sql} {base_where}");
+            let total: i64 =
+                conn.query_row(&count_sql, rusqlite::params_from_iter(bind.iter()), |r| {
+                    r.get(0)
+                })?;
+
+            if let Some(bid) = before_id {
+                clauses.push("m.id < ?".to_string());
+                bind.push(rusqlite::types::Value::Integer(bid));
+            }
+            let page_where = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", clauses.join(" AND "))
+            };
+            bind.push(rusqlite::types::Value::Integer(clamped_limit + 1));
+
+            let page_sql = format!(
+                "SELECT m.id, m.session_key, m.role, m.content, m.provider_name, m.model, m.created_at FROM {from_sql} {page_where} ORDER BY m.id DESC LIMIT ?"
+            );
+            let mut stmt = conn.prepare(&page_sql)?;
+            let mut rows = stmt
+                .query_map(rusqlite::params_from_iter(bind.iter()), row_to_chat_message)?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let has_more = rows.len() > clamped_limit as usize;
+            if has_more {
+                rows.truncate(clamped_limit as usize);
+            }
+            rows.reverse();
+            Ok((rows, has_more, total))
         };
 
-        let conn = self.lock_conn();
-        let count_sql = format!("SELECT COUNT(*) FROM chat_messages {base_where}");
-        let total: i64 =
-            conn.query_row(&count_sql, rusqlite::params_from_iter(bind.iter()), |r| {
-                r.get(0)
-            })?;
-
-        if let Some(bid) = before_id {
-            clauses.push("id < ?".to_string());
-            bind.push(rusqlite::types::Value::Integer(bid));
+        if use_fts {
+            if let Ok(res) = run_query(true) {
+                return Ok(res);
+            }
         }
-        let page_where = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
-        bind.push(rusqlite::types::Value::Integer(clamped_limit + 1));
-
-        let page_sql = format!("SELECT * FROM chat_messages {page_where} ORDER BY id DESC LIMIT ?");
-        let mut stmt = conn.prepare(&page_sql)?;
-        let mut rows = stmt
-            .query_map(rusqlite::params_from_iter(bind.iter()), row_to_chat_message)?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let has_more = rows.len() > clamped_limit as usize;
-        if has_more {
-            rows.truncate(clamped_limit as usize);
-        }
-        rows.reverse();
-        Ok((rows, has_more, total))
+        run_query(false)
     }
 
     pub fn get_session_labels(&self) -> StoreResult<HashMap<String, String>> {
@@ -292,14 +326,24 @@ impl Store {
             return Ok(None);
         }
         let conn = self.lock_conn();
-        let lbl: Option<String> = conn
-            .query_row(
-                "SELECT label FROM session_labels WHERE session_key = ?",
-                params![skey],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(lbl.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        let mut stmt =
+            conn.prepare_cached("SELECT label FROM session_labels WHERE session_key = ?")?;
+        let lbl: Option<String> = stmt.query_row(params![skey], |r| r.get(0)).optional()?;
+        if let Some(val) = lbl.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return Ok(Some(val));
+        }
+        if let Some((tt, tid)) = skey.split_once(':') {
+            let mut sub_stmt = conn.prepare_cached(
+                "SELECT label FROM subscribers WHERE target_type = ? AND target_id = ? AND label != ''",
+            )?;
+            let sub_lbl: Option<String> = sub_stmt
+                .query_row(params![tt, tid], |r| r.get(0))
+                .optional()?;
+            return Ok(sub_lbl
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()));
+        }
+        Ok(None)
     }
 
     pub fn set_session_label(&self, session_key: &str, label: &str) -> StoreResult<String> {
@@ -1102,30 +1146,26 @@ impl Store {
         })
     }
 
-    fn window_cutoff_id(
-        &self,
+    fn window_cutoff_id_conn(
+        conn: &rusqlite::Connection,
         session_key: &str,
         window_messages: usize,
     ) -> StoreResult<Option<i64>> {
-        let conn = self.lock_conn();
         if window_messages == 0 {
-            let mx: Option<i64> = conn.query_row(
-                "SELECT MAX(id) FROM chat_messages WHERE session_key = ?",
-                params![session_key],
-                |r| r.get(0),
-            )?;
+            let mut stmt =
+                conn.prepare_cached("SELECT MAX(id) FROM chat_messages WHERE session_key = ?")?;
+            let mx: Option<i64> = stmt.query_row(params![session_key], |r| r.get(0))?;
             return Ok(mx.map(|v| v + 1));
         }
-        let mut stmt = conn.prepare(
-            "SELECT id FROM chat_messages WHERE session_key = ? ORDER BY id DESC LIMIT ?",
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM chat_messages WHERE session_key = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
         )?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![session_key, window_messages as i64], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        if ids.len() < window_messages {
-            return Ok(None);
-        }
-        Ok(ids.last().copied())
+        let id: Option<i64> = stmt
+            .query_row(params![session_key, (window_messages - 1) as i64], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(id)
     }
 
     pub fn count_overflow_messages(
@@ -1137,16 +1177,22 @@ impl Store {
         if skey.is_empty() {
             return Ok(0);
         }
-        let Some(cutoff) = self.window_cutoff_id(skey, window_messages)? else {
+        let conn = self.lock_conn();
+        let Some(cutoff) = Self::window_cutoff_id_conn(&conn, skey, window_messages)? else {
             return Ok(0);
         };
-        let notes = self.get_session_notes(skey)?;
-        let conn = self.lock_conn();
-        let cnt: i64 = conn.query_row(
+        let through_id: i64 = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT summary_through_id FROM memory_cursor WHERE session_key = ?",
+            )?;
+            stmt.query_row(params![skey], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0)
+        };
+        let mut cnt_stmt = conn.prepare_cached(
             "SELECT COUNT(*) FROM chat_messages WHERE session_key = ? AND id > ? AND id < ?",
-            params![skey, notes.summary_through_id, cutoff],
-            |r| r.get(0),
         )?;
+        let cnt: i64 = cnt_stmt.query_row(params![skey, through_id, cutoff], |r| r.get(0))?;
         Ok(cnt)
     }
 
@@ -1160,21 +1206,29 @@ impl Store {
         if skey.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let Some(cutoff) = self.window_cutoff_id(skey, window_messages)? else {
+        let conn = self.lock_conn();
+        let Some(cutoff) = Self::window_cutoff_id_conn(&conn, skey, window_messages)? else {
             return Ok((Vec::new(), 0));
         };
-        let through_id = self.get_session_notes(skey)?.summary_through_id;
-        let conn = self.lock_conn();
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM chat_messages WHERE session_key = ? AND id > ? AND id < ?",
-            params![skey, through_id, cutoff],
-            |r| r.get(0),
-        )?;
+        let through_id: i64 = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT summary_through_id FROM memory_cursor WHERE session_key = ?",
+            )?;
+            stmt.query_row(params![skey], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0)
+        };
+        let total: i64 = {
+            let mut cnt_stmt = conn.prepare_cached(
+                "SELECT COUNT(*) FROM chat_messages WHERE session_key = ? AND id > ? AND id < ?",
+            )?;
+            cnt_stmt.query_row(params![skey, through_id, cutoff], |r| r.get(0))?
+        };
         if total <= 0 {
             return Ok((Vec::new(), 0));
         }
         let lim = limit.clamp(1, 80) as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT * FROM (
                 SELECT id, session_key, role, content, provider_name, model, created_at
@@ -1368,14 +1422,27 @@ impl Store {
     ) -> StoreResult<Vec<String>> {
         let cutoff = iso_utc(now.unwrap_or_else(Utc::now) - Duration::minutes(idle_minutes.max(1)));
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
-            SELECT m.session_key, COUNT(*) AS cnt, MAX(m.created_at) AS last_ts
-            FROM chat_messages m
-            LEFT JOIN memory_cursor c ON c.session_key = m.session_key
-            WHERE m.id > COALESCE(c.last_message_id, 0)
-            GROUP BY m.session_key
-            HAVING cnt >= ? AND last_ts <= ?
+            WITH RECURSIVE sk(k) AS (
+                SELECT MIN(session_key) FROM chat_messages
+                UNION ALL
+                SELECT (SELECT MIN(session_key) FROM chat_messages WHERE session_key > k)
+                FROM sk WHERE k IS NOT NULL
+            ),
+            per_session AS (
+                SELECT sk.k AS session_key,
+                       (SELECT COUNT(*) FROM chat_messages m
+                        WHERE m.session_key = sk.k AND m.id > COALESCE(c.last_message_id, 0)) AS cnt,
+                       (SELECT MAX(m.created_at) FROM chat_messages m
+                        WHERE m.session_key = sk.k AND m.id > COALESCE(c.last_message_id, 0)) AS last_ts
+                FROM sk
+                LEFT JOIN memory_cursor c ON c.session_key = sk.k
+                WHERE sk.k IS NOT NULL
+            )
+            SELECT session_key
+            FROM per_session
+            WHERE cnt >= ? AND last_ts IS NOT NULL AND last_ts <= ?
             ORDER BY last_ts ASC
             LIMIT ?
             ",
@@ -1399,14 +1466,25 @@ impl Store {
         limit: usize,
     ) -> StoreResult<Vec<String>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
-            SELECT m.session_key, COUNT(*) AS cnt, MAX(m.created_at) AS last_ts
-            FROM chat_messages m
-            LEFT JOIN memory_cursor c ON c.session_key = m.session_key
-            WHERE COALESCE(c.persona_note, '') = ''
-            GROUP BY m.session_key
-            HAVING cnt >= ?
+            WITH RECURSIVE sk(k) AS (
+                SELECT MIN(session_key) FROM chat_messages
+                UNION ALL
+                SELECT (SELECT MIN(session_key) FROM chat_messages WHERE session_key > k)
+                FROM sk WHERE k IS NOT NULL
+            ),
+            per_session AS (
+                SELECT sk.k AS session_key,
+                       (SELECT COUNT(*) FROM chat_messages m WHERE m.session_key = sk.k) AS cnt,
+                       (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_key = sk.k) AS last_ts
+                FROM sk
+                LEFT JOIN memory_cursor c ON c.session_key = sk.k
+                WHERE sk.k IS NOT NULL AND COALESCE(c.persona_note, '') = ''
+            )
+            SELECT session_key
+            FROM per_session
+            WHERE cnt >= ? AND last_ts IS NOT NULL
             ORDER BY last_ts DESC
             LIMIT ?
             ",
@@ -1461,28 +1539,10 @@ impl Store {
         }
         ep_bind.push(rusqlite::types::Value::Integer(ep_fetch));
         let mut ep_stmt = conn.prepare(&ep_sql)?;
-        let mut ep_candidates: Vec<UserMemory> = ep_stmt
+        let ep_raw: Vec<UserMemory> = ep_stmt
             .query_map(rusqlite::params_from_iter(ep_bind.iter()), row_to_memory)?
             .collect::<Result<Vec<_>, _>>()?;
-        // Rank by distinct keyword hits first, then non-archived & recency
-        ep_candidates.sort_by(|a, b| {
-            let a_low = a.fact.to_lowercase();
-            let b_low = b.fact.to_lowercase();
-            let a_hits = toks_low
-                .iter()
-                .filter(|t| a_low.contains(t.as_str()))
-                .count();
-            let b_hits = toks_low
-                .iter()
-                .filter(|t| b_low.contains(t.as_str()))
-                .count();
-            b_hits
-                .cmp(&a_hits)
-                .then_with(|| a.archived.cmp(&b.archived))
-                .then_with(|| b.event_date.cmp(&a.event_date))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-        });
-        ep_candidates.truncate(limit_episodes.max(1));
+        drop(ep_stmt);
 
         // 2. Older chat_messages via FTS5 trigram BM25 (len >= 3) + INSTR fallback (len 1..=2 or FTS error)
         let lim_m = limit_messages.max(1);
@@ -1585,6 +1645,29 @@ impl Store {
                 candidates.push((msg, 0.5));
             }
         }
+        // Release the global SQLite mutex before CPU-side lowercase scoring and sorting.
+        drop(conn);
+
+        // Rank episodes using precomputed O(N) keyword hit counts instead of O(N log N) lowercasing
+        let mut ep_scored: Vec<(usize, UserMemory)> = ep_raw
+            .into_iter()
+            .map(|ep| {
+                let low = ep.fact.to_lowercase();
+                let hits = toks_low.iter().filter(|t| low.contains(t.as_str())).count();
+                (hits, ep)
+            })
+            .collect();
+        ep_scored.sort_by(|(ah, a), (bh, b)| {
+            bh.cmp(ah)
+                .then_with(|| a.archived.cmp(&b.archived))
+                .then_with(|| b.event_date.cmp(&a.event_date))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let ep_candidates: Vec<UserMemory> = ep_scored
+            .into_iter()
+            .take(limit_episodes.max(1))
+            .map(|(_, ep)| ep)
+            .collect();
 
         // Hybrid score: distinct keyword coverage + BM25 + recency - weather/filler noise penalty
         let max_id = candidates
@@ -1650,6 +1733,7 @@ impl Store {
                 .take(2)
                 .map(|m| (m.id, m.role.clone()))
                 .collect();
+            let conn = self.lock_conn();
             for (aid, arole) in anchors {
                 if msgs_out.len() >= lim_m {
                     break;
@@ -1659,22 +1743,24 @@ impl Store {
                 } else {
                     "SELECT id, role, content, created_at FROM chat_messages WHERE session_key = ? AND id < ? AND role = 'user' ORDER BY id DESC LIMIT 1"
                 };
-                if let Ok(Some(nb)) = conn
-                    .query_row(neighbor_sql, params![skey, aid], |r| {
-                        Ok(RecalledMessage {
-                            id: r.get(0)?,
-                            role: r.get(1)?,
-                            content: r.get(2)?,
-                            created_at: r.get(3)?,
+                if let Ok(mut stmt) = conn.prepare_cached(neighbor_sql) {
+                    if let Ok(Some(nb)) = stmt
+                        .query_row(params![skey, aid], |r| {
+                            Ok(RecalledMessage {
+                                id: r.get(0)?,
+                                role: r.get(1)?,
+                                content: r.get(2)?,
+                                created_at: r.get(3)?,
+                            })
                         })
-                    })
-                    .optional()
-                {
-                    if (nb.id - aid).abs() <= 2
-                        && !exclude_message_ids.contains(&nb.id)
-                        && picked_ids.insert(nb.id)
+                        .optional()
                     {
-                        msgs_out.push(nb);
+                        if (nb.id - aid).abs() <= 2
+                            && !exclude_message_ids.contains(&nb.id)
+                            && picked_ids.insert(nb.id)
+                        {
+                            msgs_out.push(nb);
+                        }
                     }
                 }
             }
@@ -1689,27 +1775,43 @@ impl Store {
 
     // -------------------- Opt-In Proactive Follow-Up Check-Ins --------------------
 
+    pub fn get_checkin_flags(&self, session_key: &str) -> StoreResult<(bool, String)> {
+        let skey = session_key.trim();
+        if skey.is_empty() {
+            return Ok((false, String::new()));
+        }
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT checkin_enabled, last_checkin_at FROM memory_cursor WHERE session_key = ?",
+        )?;
+        let row: Option<(i64, String)> = stmt
+            .query_row(params![skey], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row
+            .map(|(en, ts)| (en != 0, ts))
+            .unwrap_or((false, String::new())))
+    }
+
     pub fn get_checkin_status(&self, session_key: &str) -> StoreResult<(bool, String, usize)> {
         let skey = session_key.trim();
         if skey.is_empty() {
             return Ok((false, String::new(), 0));
         }
         let conn = self.lock_conn();
-        let row: Option<(i64, String)> = conn
-            .query_row(
+        let row: Option<(i64, String)> = {
+            let mut stmt = conn.prepare_cached(
                 "SELECT checkin_enabled, last_checkin_at FROM memory_cursor WHERE session_key = ?",
-                params![skey],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+            )?;
+            stmt.query_row(params![skey], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+        };
         let (enabled, last_at) = row
             .map(|(en, ts)| (en != 0, ts))
             .unwrap_or((false, String::new()));
-        let pending_followups: i64 = conn.query_row(
+        let mut cnt_stmt = conn.prepare_cached(
             "SELECT COUNT(*) FROM user_memories WHERE session_key = ? AND kind = 'episode' AND archived = 0 AND follow_up = 1",
-            params![skey],
-            |r| r.get(0),
         )?;
+        let pending_followups: i64 = cnt_stmt.query_row(params![skey], |r| r.get(0))?;
         Ok((enabled, last_at, pending_followups.max(0) as usize))
     }
 
@@ -1749,13 +1851,13 @@ impl Store {
         let cd_cutoff = iso_utc(now_utc - Duration::hours(min_cooldown_hours.max(1)));
 
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT c.session_key
             FROM memory_cursor c
             WHERE c.checkin_enabled = 1
               AND (c.last_checkin_at = '' OR c.last_checkin_at <= ?)
-              AND COALESCE((SELECT MAX(m.created_at) FROM chat_messages m WHERE m.session_key = c.session_key), '') <= ?
+              AND COALESCE((SELECT m.created_at FROM chat_messages m WHERE m.session_key = c.session_key ORDER BY m.id DESC LIMIT 1), '') <= ?
               AND EXISTS (
                   SELECT 1 FROM user_memories u
                   WHERE u.session_key = c.session_key

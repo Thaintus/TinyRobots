@@ -70,120 +70,120 @@ pub async fn monitor_overview(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
-    let tz = &state.service.config.app.timezone;
-    let states = state.service.store.list_source_states().unwrap_or_default();
-    let targets = state.service.get_push_targets();
-    let active_provider = state.service.store.get_active_provider().ok().flatten();
-    let chat_settings = state.service.store.get_chat_settings().unwrap_or_default();
-    let overrides = state
-        .service
-        .store
-        .get_source_overrides()
-        .unwrap_or_default();
+    let svc = state.service.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let tz = &svc.config.app.timezone;
+        let states = svc.store.list_source_states().unwrap_or_default();
+        let targets = svc.get_push_targets();
+        let active_provider = svc.store.get_active_provider().ok().flatten();
+        let chat_settings = svc.store.get_chat_settings().unwrap_or_default();
+        let overrides = svc.store.get_source_overrides().unwrap_or_default();
 
-    let sources_out: Vec<Value> = state
-        .service
-        .config
-        .sources
-        .iter()
-        .map(|src| {
-            let st = states.get(&src.name);
-            let eff_enabled = overrides.get(&src.name).copied().unwrap_or(src.enabled);
-            let overridden = overrides
-                .get(&src.name)
-                .map(|&v| v != src.enabled)
-                .unwrap_or(false);
-            json!({
-                "name": src.name,
-                "label": src.label,
-                "type": src.source_type,
-                "tier": src.tier.as_str(),
-                "url": src.url,
-                "enabled": eff_enabled,
-                "default_enabled": src.enabled,
-                "overridden": overridden,
-                "interval_seconds": src.interval_seconds,
-                "last_checked_at": st.and_then(|s| s.last_checked_at).map(|dt| format_local_time(dt, tz)),
-                "last_error": st.and_then(|s| s.last_error.clone()),
-                "consecutive_errors": st.map(|s| s.consecutive_errors).unwrap_or(0),
-                "total_seen": st.map(|s| s.total_seen).unwrap_or(0),
-                "last_raw_count": st.map(|s| s.last_raw_count).unwrap_or(0),
-                "last_duration_ms": st.map(|s| s.last_duration_ms).unwrap_or(0),
+        let sources_out: Vec<Value> = svc
+            .config
+            .sources
+            .iter()
+            .map(|src| {
+                let st = states.get(&src.name);
+                let eff_enabled = overrides.get(&src.name).copied().unwrap_or(src.enabled);
+                let overridden = overrides
+                    .get(&src.name)
+                    .map(|&v| v != src.enabled)
+                    .unwrap_or(false);
+                json!({
+                    "name": src.name,
+                    "label": src.label,
+                    "type": src.source_type,
+                    "tier": src.tier.as_str(),
+                    "url": src.url,
+                    "enabled": eff_enabled,
+                    "default_enabled": src.enabled,
+                    "overridden": overridden,
+                    "interval_seconds": src.interval_seconds,
+                    "last_checked_at": st.and_then(|s| s.last_checked_at).map(|dt| format_local_time(dt, tz)),
+                    "last_error": st.and_then(|s| s.last_error.clone()),
+                    "consecutive_errors": st.map(|s| s.consecutive_errors).unwrap_or(0),
+                    "total_seen": st.map(|s| s.total_seen).unwrap_or(0),
+                    "last_raw_count": st.map(|s| s.last_raw_count).unwrap_or(0),
+                    "last_duration_ms": st.map(|s| s.last_duration_ms).unwrap_or(0),
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    let latest_events: Vec<Value> = state
-        .service
-        .store
-        .get_latest_events(None, 12, false)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|ev| {
-            let kind_lbl = if ev.event_kind.is_empty() {
-                "动态"
-            } else {
-                event_kind_label(&ev.event_kind)
-            };
-            json!({
-                "fingerprint": ev.fingerprint,
-                "product": ev.product.as_str(),
-                "product_label": ev.product.label(),
-                "tier": ev.tier.as_str(),
-                "event_kind": ev.event_kind,
-                "kind_label": kind_lbl,
-                "scope": ev.scope,
-                "title": ev.title,
-                "summary": ev.summary,
-                "source_label": ev.source_label,
-                "author": ev.author,
-                "published_at": format_local_time(ev.published_at, tz),
-                "url": if !ev.url.is_empty() { ev.url } else { ev.original_url },
-                "tweet_id": ev.tweet_id,
+        let latest_events: Vec<Value> = svc
+            .store
+            .get_latest_events(None, 12, false)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ev| {
+                let kind_lbl = if ev.event_kind.is_empty() {
+                    "动态"
+                } else {
+                    event_kind_label(&ev.event_kind)
+                };
+                json!({
+                    "fingerprint": ev.fingerprint,
+                    "product": ev.product.as_str(),
+                    "product_label": ev.product.label(),
+                    "tier": ev.tier.as_str(),
+                    "event_kind": ev.event_kind,
+                    "kind_label": kind_lbl,
+                    "scope": ev.scope,
+                    "title": ev.title,
+                    "summary": ev.summary,
+                    "source_label": ev.source_label,
+                    "author": ev.author,
+                    "published_at": format_local_time(ev.published_at, tz),
+                    "url": if !ev.url.is_empty() { ev.url } else { ev.original_url },
+                    "tweet_id": ev.tweet_id,
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    let session_labels = state.service.store.get_session_labels().unwrap_or_default();
-    let targets_out: Vec<Value> = targets
-        .iter()
-        .map(|t| {
-            let skey = t.session_key();
-            let lbl = session_labels
-                .get(&skey)
-                .cloned()
-                .unwrap_or_else(|| t.label.clone());
-            json!({
-                "target_type": t.target_type.as_str(),
-                "target_id": t.target_id,
-                "origin": t.origin,
-                "label": lbl,
+        let session_labels = svc.store.get_session_labels().unwrap_or_default();
+        let targets_out: Vec<Value> = targets
+            .iter()
+            .map(|t| {
+                let skey = t.session_key();
+                let lbl = session_labels
+                    .get(&skey)
+                    .cloned()
+                    .unwrap_or_else(|| t.label.clone());
+                json!({
+                    "target_type": t.target_type.as_str(),
+                    "target_id": t.target_id,
+                    "origin": t.origin,
+                    "label": lbl,
+                })
             })
+            .collect();
+
+        let weather_subs: Vec<Value> = svc
+            .store
+            .list_weather_subscriptions(false)
+            .unwrap_or_default()
+            .iter()
+            .map(|w| weather_sub_with_label(w, &session_labels))
+            .collect();
+
+        json!({
+            "qq_mode": svc.config.qq.mode,
+            "qq_dry_run": svc.config.qq.effective_dry_run(),
+            "qq_has_credentials": svc.config.qq.has_credentials(),
+            "targets": targets_out,
+            "pending_pushes": svc.store.count_pending_pushes().unwrap_or(0),
+            "event_counts": svc.store.count_events_by_status().unwrap_or_default(),
+            "chat_enabled": chat_settings.enabled,
+            "active_provider": active_provider.map(|p| p.to_public_value()),
+            "sources": sources_out,
+            "latest_events": latest_events,
+            "weather_subscriptions": weather_subs,
         })
-        .collect();
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    let weather_subs: Vec<Value> = state
-        .service
-        .store
-        .list_weather_subscriptions(false)
-        .unwrap_or_default()
-        .iter()
-        .map(|w| weather_sub_with_label(w, &session_labels))
-        .collect();
-
-    Ok(Json(json!({
-        "qq_mode": state.service.config.qq.mode,
-        "qq_dry_run": state.service.config.qq.effective_dry_run(),
-        "qq_has_credentials": state.service.config.qq.has_credentials(),
-        "targets": targets_out,
-        "pending_pushes": state.service.store.count_pending_pushes().unwrap_or(0),
-        "event_counts": state.service.store.count_events_by_status().unwrap_or_default(),
-        "chat_enabled": chat_settings.enabled,
-        "active_provider": active_provider.map(|p| p.to_public_value()),
-        "sources": sources_out,
-        "latest_events": latest_events,
-        "weather_subscriptions": weather_subs,
-    })))
+    Ok(Json(payload))
 }
 
 pub async fn toggle_monitor_source(

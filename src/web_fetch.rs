@@ -196,7 +196,6 @@ pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
     static UNCLOSED_TAIL_RE: OnceLock<Regex> = OnceLock::new();
     static BLOCK_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static ANY_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
     let title_re =
         TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("regex"));
@@ -219,7 +218,6 @@ pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
             .expect("regex")
     });
     let tag_re = ANY_TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("regex"));
-    let nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("regex"));
 
     let raw_title = title_re
         .captures(html)
@@ -230,27 +228,58 @@ pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
     let title_decoded = html_escape::decode_html_entities(&title_no_tags);
     let title = truncate_chars(&collapse_whitespace(&title_decoded), 120);
 
-    let mut stripped = self_closing_re.replace_all(html, " ").into_owned();
+    // Avoid cloning the entire HTML buffer on regexes that don't match (`Cow::Borrowed`)
+    let mut stripped: std::borrow::Cow<'_, str> = self_closing_re.replace_all(html, " ");
     for re in noise_res {
-        stripped = re.replace_all(&stripped, " ").into_owned();
+        if let std::borrow::Cow::Owned(next) = re.replace_all(&stripped, " ") {
+            stripped = std::borrow::Cow::Owned(next);
+        }
     }
-    let stripped = unclosed_tail_re.replace(&stripped, " ");
+    if let std::borrow::Cow::Owned(next) = unclosed_tail_re.replace(&stripped, " ") {
+        stripped = std::borrow::Cow::Owned(next);
+    }
     let with_breaks = block_re.replace_all(&stripped, "\n");
     let no_tags = tag_re.replace_all(&with_breaks, " ");
     let decoded = html_escape::decode_html_entities(&no_tags);
 
-    let mut clean_lines = Vec::new();
-    for line in decoded.lines() {
-        let collapsed = collapse_whitespace(line);
-        if !collapsed.is_empty() {
-            clean_lines.push(collapsed);
+    let mut excerpt = String::with_capacity(max_chars.min(2048));
+    let mut chars_written = 0usize;
+    if max_chars > 0 {
+        for line in decoded.lines() {
+            let mut wrote_word = false;
+            for word in line.split_whitespace() {
+                if !wrote_word {
+                    if chars_written > 0 {
+                        if chars_written >= max_chars {
+                            break;
+                        }
+                        excerpt.push('\n');
+                        chars_written += 1;
+                    }
+                    wrote_word = true;
+                } else {
+                    if chars_written >= max_chars {
+                        break;
+                    }
+                    excerpt.push(' ');
+                    chars_written += 1;
+                }
+                for ch in word.chars() {
+                    if chars_written >= max_chars {
+                        break;
+                    }
+                    excerpt.push(ch);
+                    chars_written += 1;
+                }
+                if chars_written >= max_chars {
+                    break;
+                }
+            }
+            if chars_written >= max_chars {
+                break;
+            }
         }
     }
-    let joined = nl_re
-        .replace_all(&clean_lines.join("\n"), "\n\n")
-        .trim()
-        .to_string();
-    let excerpt = truncate_chars(&joined, max_chars);
     (title, excerpt)
 }
 

@@ -471,14 +471,7 @@ pub struct CommandHandler {
 
 impl CommandHandler {
     pub fn new(service: Arc<MonitorService>, bubble_delay: bool, debounce_enabled: bool) -> Self {
-        let media_client = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(15))
-            .build()
-            .expect("build media reqwest client");
+        let media_client = service.direct_no_redir_client.clone();
         Self {
             service,
             bubble_delay,
@@ -1081,7 +1074,7 @@ impl CommandHandler {
         } else {
             String::new()
         };
-        self.handle_natural_chat(&session_key, &chat_input, attachments, out_meta)
+        self.handle_natural_chat(&session_key, &chat_input, attachments, &settings, out_meta)
             .await
     }
 
@@ -1225,15 +1218,17 @@ impl CommandHandler {
                     tags = auto_tags;
                 }
             }
-            match self.service.store.add_meme(
-                &raw_bytes,
-                &img.mime_type,
-                &img.filename,
-                &tags,
-                true,
-                session_key,
-            ) {
-                Ok((item, created)) => {
+            let store_bg = self.service.store.clone();
+            let mime_bg = img.mime_type.clone();
+            let fname_bg = img.filename.clone();
+            let tags_bg = tags.clone();
+            let skey_bg = session_key.to_string();
+            let add_res = tokio::task::spawn_blocking(move || {
+                store_bg.add_meme(&raw_bytes, &mime_bg, &fname_bg, &tags_bg, true, &skey_bg)
+            })
+            .await;
+            match add_res {
+                Ok(Ok((item, created))) => {
                     let act = if created {
                         "已收藏"
                     } else {
@@ -1246,6 +1241,7 @@ impl CommandHandler {
                     };
                     saved_notes.push(format!("{act} #{}{t_part}", item.id));
                 }
+                Ok(Err(e)) => errors.push(e.to_string()),
                 Err(e) => errors.push(e.to_string()),
             }
         }
@@ -1693,9 +1689,9 @@ impl CommandHandler {
         session_key: &str,
         raw_text: &str,
         attachments: &[AttachmentInfo],
+        settings: &crate::models::ChatSettings,
         out_meta: &mut ReplyMeta,
     ) -> String {
-        let settings = self.service.store.get_chat_settings().unwrap_or_default();
         let mut images = Vec::new();
         let mut note_prefix = String::new();
         let mut chat_text = raw_text.to_string();

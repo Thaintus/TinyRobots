@@ -101,68 +101,40 @@ impl Store {
         preserve_validators: bool,
     ) -> StoreResult<()> {
         let conn = self.lock_conn();
-        let prev = conn
-            .query_row(
-                "SELECT * FROM source_state WHERE source_name = ?",
-                params![source_name],
-                row_to_source_state,
-            )
-            .optional()?
-            .unwrap_or_else(|| SourceState::empty(source_name));
-
-        let final_etag = if etag.is_some() {
-            etag.map(str::to_string)
-        } else if preserve_validators {
-            prev.etag
-        } else {
-            None
-        };
-        let final_lm = if last_modified.is_some() {
-            last_modified.map(str::to_string)
-        } else if preserve_validators {
-            prev.last_modified
-        } else {
-            None
-        };
         let ts = iso_utc(checked_at);
-        let init_int = if prev.initialized || mark_initialized {
-            1
-        } else {
-            0
-        };
-        let total_seen = prev.total_seen + (new_events as i64);
-
-        conn.execute(
+        let init_int = if mark_initialized { 1i64 } else { 0i64 };
+        let preserve_int = if preserve_validators { 1i64 } else { 0i64 };
+        let mut stmt = conn.prepare_cached(
             "
             INSERT INTO source_state (
                 source_name, initialized, etag, last_modified, last_checked_at,
                 last_success_at, last_error, consecutive_errors, total_seen,
                 last_raw_count, last_duration_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL, 0, ?6, ?7, ?8)
             ON CONFLICT(source_name) DO UPDATE SET
-                initialized = excluded.initialized,
-                etag = excluded.etag,
-                last_modified = excluded.last_modified,
+                initialized = CASE WHEN source_state.initialized != 0 OR excluded.initialized != 0 THEN 1 ELSE 0 END,
+                etag = CASE WHEN ?3 IS NOT NULL THEN ?3 WHEN ?9 != 0 THEN source_state.etag ELSE NULL END,
+                last_modified = CASE WHEN ?4 IS NOT NULL THEN ?4 WHEN ?9 != 0 THEN source_state.last_modified ELSE NULL END,
                 last_checked_at = excluded.last_checked_at,
                 last_success_at = excluded.last_success_at,
                 last_error = NULL,
                 consecutive_errors = 0,
-                total_seen = excluded.total_seen,
+                total_seen = source_state.total_seen + excluded.total_seen,
                 last_raw_count = excluded.last_raw_count,
                 last_duration_ms = excluded.last_duration_ms
             ",
-            params![
-                source_name,
-                init_int,
-                final_etag,
-                final_lm,
-                ts,
-                ts,
-                total_seen,
-                raw_count as i64,
-                duration_ms,
-            ],
         )?;
+        stmt.execute(params![
+            source_name,
+            init_int,
+            etag,
+            last_modified,
+            ts,
+            new_events as i64,
+            raw_count as i64,
+            duration_ms,
+            preserve_int,
+        ])?;
         Ok(())
     }
 
@@ -174,44 +146,23 @@ impl Store {
         duration_ms: i64,
     ) -> StoreResult<()> {
         let conn = self.lock_conn();
-        let prev = conn
-            .query_row(
-                "SELECT * FROM source_state WHERE source_name = ?",
-                params![source_name],
-                row_to_source_state,
-            )
-            .optional()?
-            .unwrap_or_else(|| SourceState::empty(source_name));
         let ts = iso_utc(checked_at);
         let err_short = truncate_chars(error, 500);
-        let prev_success = prev.last_success_at.map(iso_utc);
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "
             INSERT INTO source_state (
                 source_name, initialized, etag, last_modified, last_checked_at,
                 last_success_at, last_error, consecutive_errors, total_seen,
                 last_raw_count, last_duration_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?1, 0, NULL, NULL, ?2, NULL, ?3, 1, 0, 0, ?4)
             ON CONFLICT(source_name) DO UPDATE SET
                 last_checked_at = excluded.last_checked_at,
                 last_error = excluded.last_error,
-                consecutive_errors = excluded.consecutive_errors,
+                consecutive_errors = source_state.consecutive_errors + 1,
                 last_duration_ms = excluded.last_duration_ms
             ",
-            params![
-                source_name,
-                if prev.initialized { 1 } else { 0 },
-                prev.etag,
-                prev.last_modified,
-                ts,
-                prev_success,
-                err_short,
-                prev.consecutive_errors + 1,
-                prev.total_seen,
-                prev.last_raw_count,
-                duration_ms,
-            ],
         )?;
+        stmt.execute(params![source_name, ts, err_short, duration_ms])?;
         Ok(())
     }
 
@@ -262,14 +213,127 @@ impl Store {
 
     pub fn has_fingerprint(&self, fingerprint: &str) -> StoreResult<bool> {
         let conn = self.lock_conn();
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM seen_events WHERE fingerprint = ? LIMIT 1",
-                params![fingerprint],
-                |r| r.get(0),
-            )
+        let mut stmt =
+            conn.prepare_cached("SELECT 1 FROM seen_events WHERE fingerprint = ? LIMIT 1")?;
+        let found: Option<i64> = stmt
+            .query_row(params![fingerprint], |r| r.get(0))
             .optional()?;
         Ok(found.is_some())
+    }
+
+    /// Check a batch of fingerprints under a single lock and cached prepared statement.
+    /// Returns the subset that already exist in `seen_events`.
+    pub fn filter_existing_fingerprints<'a>(
+        &self,
+        fingerprints: impl IntoIterator<Item = &'a str>,
+    ) -> StoreResult<std::collections::HashSet<String>> {
+        let conn = self.lock_conn();
+        let mut stmt =
+            conn.prepare_cached("SELECT 1 FROM seen_events WHERE fingerprint = ? LIMIT 1")?;
+        let mut existing = std::collections::HashSet::new();
+        for fp in fingerprints {
+            if stmt
+                .query_row(params![fp], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some()
+            {
+                existing.insert(fp.to_string());
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Seed a batch of new events inside a single SQLite transaction (eliminates per-event WAL
+    /// auto-commits during first-run seeding), returning `(seeded, suppressed)`.
+    pub fn seed_events_batch(
+        &self,
+        events: &[ResetEvent],
+        now: DateTime<Utc>,
+    ) -> StoreResult<(usize, usize)> {
+        if events.is_empty() {
+            return Ok((0, 0));
+        }
+        let seen_ts = iso_utc(now);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut seeded = 0usize;
+        let mut suppressed = 0usize;
+        {
+            let mut dup_stmt = tx.prepare_cached(
+                "
+                SELECT source_name FROM seen_events
+                WHERE tweet_id = ? AND source_name != ?
+                  AND status IN ('pushed', 'queued', 'dry_run', 'seeded')
+                ORDER BY first_seen_at ASC LIMIT 1
+                ",
+            )?;
+            let mut ins_stmt = tx.prepare_cached(
+                "
+                INSERT OR IGNORE INTO seen_events (
+                    fingerprint, source_name, source_label, tier, product,
+                    title, summary, url, original_url, canonical_url,
+                    tweet_id, author, event_kind, scope, confidence,
+                    attribution, published_at, published_is_fallback, first_seen_at,
+                    status, suppress_reason, match_reasons_json, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ",
+            )?;
+            for ev in events {
+                let dup_other: Option<String> = ev
+                    .tweet_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|tid| {
+                        dup_stmt
+                            .query_row(params![tid, ev.source_name], |r| r.get::<_, String>(0))
+                            .optional()
+                            .ok()
+                            .flatten()
+                    });
+                let (status, reason_owned, is_suppressed) = match dup_other {
+                    Some(other) => ("suppressed", Some(format!("seed_dup_tweet:{other}")), true),
+                    None => ("seeded", None, false),
+                };
+                let reasons_json =
+                    serde_json::to_string(&ev.match_reasons).unwrap_or_else(|_| "[]".to_string());
+                let extra_json =
+                    serde_json::to_string(&ev.extra).unwrap_or_else(|_| "{}".to_string());
+                let changed = ins_stmt.execute(params![
+                    ev.fingerprint,
+                    ev.source_name,
+                    ev.source_label,
+                    ev.tier.as_str(),
+                    ev.product.as_str(),
+                    ev.title,
+                    ev.summary,
+                    ev.url,
+                    ev.original_url,
+                    ev.canonical_url,
+                    ev.tweet_id,
+                    ev.author,
+                    ev.event_kind,
+                    ev.scope,
+                    ev.confidence.as_str(),
+                    ev.attribution,
+                    iso_utc(ev.published_at),
+                    if ev.published_is_fallback { 1 } else { 0 },
+                    seen_ts,
+                    status,
+                    reason_owned.as_deref(),
+                    reasons_json,
+                    extra_json,
+                ])?;
+                if changed > 0 {
+                    if is_suppressed {
+                        suppressed += 1;
+                    } else {
+                        seeded += 1;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((seeded, suppressed))
     }
 
     pub fn find_duplicate_by_tweet_id(
@@ -604,23 +668,25 @@ impl Store {
             ],
         )?;
         let mut queued = 0usize;
-        for target in targets {
-            let changed = tx.execute(
+        {
+            let mut pq_stmt = tx.prepare_cached(
                 "
                 INSERT OR IGNORE INTO push_queue (
                     fingerprint, target_type, target_id, status, attempts, next_attempt_at, created_at
                 ) VALUES (?, ?, ?, 'pending', 0, ?, ?)
                 ",
-                params![
+            )?;
+            for target in targets {
+                let changed = pq_stmt.execute(params![
                     event.fingerprint,
                     target.target_type.as_str(),
                     target.target_id,
                     ts,
                     ts,
-                ],
-            )?;
-            if changed > 0 {
-                queued += 1;
+                ])?;
+                if changed > 0 {
+                    queued += 1;
+                }
             }
         }
         tx.commit()?;

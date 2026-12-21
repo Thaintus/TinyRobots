@@ -275,19 +275,22 @@ impl Store {
     ) -> StoreResult<Vec<String>> {
         let skey = session_key.trim();
         let lim = limit.clamp(1, 10) as i64;
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "
-            SELECT content FROM chat_messages
-            WHERE session_key = ? AND role = 'assistant' AND model = 'weather'
-              AND INSTR(content, '实况：') > 0
-            ORDER BY id DESC
-            LIMIT ?
-            ",
-        )?;
-        let rows = stmt
-            .query_map(params![skey, lim], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare_cached(
+                "
+                SELECT content FROM chat_messages
+                WHERE session_key = ? AND role = 'assistant' AND model = 'weather'
+                  AND INSTR(content, '实况：') > 0
+                ORDER BY id DESC
+                LIMIT ?
+                ",
+            )?;
+            let out = stmt
+                .query_map(params![skey, lim], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        };
         let mut remarks = Vec::new();
         for txt in rows {
             let trimmed = txt.trim();

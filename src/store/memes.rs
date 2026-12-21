@@ -328,43 +328,44 @@ impl Store {
             "SELECT * FROM memes WHERE {} ORDER BY use_count ASC, id DESC LIMIT ?",
             clauses.join(" AND ")
         );
-        let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt
-            .query_map(rusqlite::params_from_iter(bind.iter()), row_to_meme)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare(&sql)?;
+            let out = stmt
+                .query_map(rusqlite::params_from_iter(bind.iter()), row_to_meme)?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        };
         let toks_low: Vec<String> = tokens.iter().map(|t| t.to_lowercase()).collect();
-        rows.sort_by(|a, b| {
-            let a_tags = a.tags.to_lowercase();
-            let a_fn = a.filename.to_lowercase();
-            let b_tags = b.tags.to_lowercase();
-            let b_fn = b.filename.to_lowercase();
-            let a_hits = toks_low
-                .iter()
-                .filter(|t| a_tags.contains(t.as_str()) || a_fn.contains(t.as_str()))
-                .count();
-            let b_hits = toks_low
-                .iter()
-                .filter(|t| b_tags.contains(t.as_str()) || b_fn.contains(t.as_str()))
-                .count();
-            b_hits
-                .cmp(&a_hits)
+        let mut scored: Vec<(usize, MemeItem)> = rows
+            .into_iter()
+            .map(|item| {
+                let tags_low = item.tags.to_lowercase();
+                let fn_low = item.filename.to_lowercase();
+                let hits = toks_low
+                    .iter()
+                    .filter(|t| tags_low.contains(t.as_str()) || fn_low.contains(t.as_str()))
+                    .count();
+                (hits, item)
+            })
+            .collect();
+        scored.sort_by(|(ah, a), (bh, b)| {
+            bh.cmp(ah)
                 .then_with(|| a.use_count.cmp(&b.use_count))
                 .then_with(|| b.id.cmp(&a.id))
         });
-        rows.truncate(target_limit);
+        let rows: Vec<MemeItem> = scored
+            .into_iter()
+            .take(target_limit)
+            .map(|(_, item)| item)
+            .collect();
         Ok(rows)
     }
 
     pub fn get_meme(&self, meme_id: i64) -> StoreResult<Option<MemeItem>> {
         let conn = self.lock_conn();
-        Ok(conn
-            .query_row(
-                "SELECT * FROM memes WHERE id = ?",
-                params![meme_id],
-                row_to_meme,
-            )
-            .optional()?)
+        let mut stmt = conn.prepare_cached("SELECT * FROM memes WHERE id = ?")?;
+        Ok(stmt.query_row(params![meme_id], row_to_meme).optional()?)
     }
 
     pub fn update_meme(

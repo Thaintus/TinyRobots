@@ -186,13 +186,12 @@ pub fn build_openai_body(
     reasoning_effort: Option<&str>,
 ) -> Value {
     let sys_text = system_prompt.trim();
-    let normalized = normalize_turn_messages(messages);
-    let mut copied: Vec<Map<String, Value>> = normalized
-        .iter()
+    let mut copied: Vec<Map<String, Value>> = normalize_turn_messages(messages)
+        .into_iter()
         .map(|m| {
             let mut obj = Map::new();
-            obj.insert("role".to_string(), Value::String(m.role.clone()));
-            obj.insert("content".to_string(), Value::String(m.content.clone()));
+            obj.insert("role".to_string(), Value::String(m.role));
+            obj.insert("content".to_string(), Value::String(m.content));
             obj
         })
         .collect();
@@ -357,19 +356,18 @@ pub fn build_openai_responses_body(
     images: &[ImageInput],
     reasoning_effort: Option<&str>,
 ) -> Value {
-    let normalized = normalize_turn_messages(messages);
-    let mut copied: Vec<(String, String)> = normalized
-        .iter()
+    let mut copied: Vec<(String, String)> = normalize_turn_messages(messages)
+        .into_iter()
         .map(|m| {
             let role = if matches!(
                 m.role.as_str(),
                 "user" | "assistant" | "developer" | "system"
             ) {
-                m.role.clone()
+                m.role
             } else {
                 "user".to_string()
             };
-            (role, m.content.clone())
+            (role, m.content)
         })
         .collect();
 
