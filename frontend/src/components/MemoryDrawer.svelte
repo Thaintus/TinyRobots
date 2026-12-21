@@ -52,6 +52,7 @@
 
   let curating = $state(false);
   let compacting = $state(false);
+  let expanded = $state(false);
   let busyIds = $state<Record<number, boolean>>({});
   let destroyed = false;
 
@@ -340,11 +341,30 @@
   }
 </script>
 
-<div class="space-y-3 rounded-xl border border-slate-800/90 bg-[#0a1324] p-3.5 text-xs">
-  <!-- Header bar -->
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex flex-wrap items-center gap-2">
-      <span class="font-semibold text-slate-200">熟人记忆</span>
+<div class="rounded-xl border border-slate-800/90 bg-[#0a1324] text-xs">
+  <!-- Compact Always-Visible Summary Strip -->
+  <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+    <div class="flex flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        onclick={() => (expanded = !expanded)}
+        aria-expanded={expanded}
+        class="inline-flex items-center gap-1.5 font-semibold text-slate-200 transition hover:text-emerald-300"
+      >
+        <svg
+          class="h-3.5 w-3.5 text-slate-400 transition-transform {expanded ? 'rotate-90 text-emerald-400' : ''}"
+          viewBox="0 0 20 20"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path
+            fill-rule="evenodd"
+            d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+            clip-rule="evenodd"
+          />
+        </svg>
+        <span>熟人记忆</span>
+      </button>
       <span class="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
         {memories.length}
       </span>
@@ -355,10 +375,16 @@
         <button
           type="button"
           onclick={() => {
-            if (!editingAffinity && familiarity) {
-              affinityDraft = familiarity.affinity;
+            if (!expanded) {
+              if (familiarity) affinityDraft = familiarity.affinity;
+              editingAffinity = true;
+              expanded = true;
+            } else {
+              if (!editingAffinity && familiarity) {
+                affinityDraft = familiarity.affinity;
+              }
+              editingAffinity = !editingAffinity;
             }
-            editingAffinity = !editingAffinity;
           }}
           class="rounded-full border px-2 py-0.5 text-[11px] transition hover:brightness-110 {affinityBadgeClass(
             familiarity.affinity_tier
@@ -367,8 +393,10 @@
         >
           {familiarity.affinity_label} · {familiarity.affinity}
         </button>
-        {#if familiarity.uncurated_count > 0}
-          <span class="text-[11px] text-amber-300">待归纳 {familiarity.uncurated_count} 条</span>
+        {#if loading}
+          <span class="text-[10px] text-slate-500">同步中…</span>
+        {:else if familiarity.uncurated_count > 0}
+          <span class="text-[11px] text-amber-300">待归纳 {familiarity.uncurated_count}</span>
         {:else}
           <span class="text-[11px] text-slate-500">已同步</span>
         {/if}
@@ -392,40 +420,55 @@
         type="button"
         disabled={curating}
         onclick={handleCurate}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-50"
+        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-50"
       >
         {curating ? '归纳中…' : '立即归纳'}
       </button>
-      <button
-        type="button"
-        disabled={compacting}
-        onclick={handleCompact}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-200 hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
-      >
-        {compacting ? '压缩中…' : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
-      </button>
-      <button
-        type="button"
-        onclick={handleCopyMarkdown}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
-      >
-        复制 MD
-      </button>
-      <label class="ml-1 flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
-        <input type="checkbox" bind:checked={includeArchived} />
-        含归档
-      </label>
-      {#if memories.length > 0}
+      {#if expanded}
         <button
           type="button"
-          onclick={handleClearAll}
-          class="rounded-lg px-2 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10"
+          disabled={compacting}
+          onclick={handleCompact}
+          class="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-200 hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
         >
-          清空
+          {compacting ? '压缩中…' : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
         </button>
+        <button
+          type="button"
+          onclick={handleCopyMarkdown}
+          class="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+        >
+          复制 MD
+        </button>
+        <label class="ml-0.5 flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
+          <input type="checkbox" bind:checked={includeArchived} />
+          含归档
+        </label>
+        {#if memories.length > 0}
+          <button
+            type="button"
+            onclick={handleClearAll}
+            class="rounded-lg px-2 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10"
+          >
+            清空
+          </button>
+        {/if}
       {/if}
+      <button
+        type="button"
+        onclick={() => (expanded = !expanded)}
+        aria-expanded={expanded}
+        class="rounded-lg border px-2.5 py-1 text-[11px] font-medium transition {expanded
+          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+          : 'border-slate-700/80 bg-slate-800/60 text-slate-300 hover:border-slate-600 hover:text-slate-100'}"
+      >
+        {expanded ? '收起档案' : '展开档案'}
+      </button>
     </div>
   </div>
+
+  {#if expanded}
+    <div class="max-h-72 space-y-3 overflow-y-auto border-t border-slate-800/80 p-3">
 
   <!-- Affinity Slider Editor -->
   {#if editingAffinity}
@@ -760,5 +803,7 @@
 
   {#if loading}
     <div class="text-[11px] text-slate-500">同步记忆中…</div>
+  {/if}
+    </div>
   {/if}
 </div>

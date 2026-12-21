@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import CustomSelect from './ui/CustomSelect.svelte';
+  import { tick, untrack } from 'svelte';
   import MemoryDrawer from './MemoryDrawer.svelte';
   import {
     clearChatSession,
@@ -14,9 +13,11 @@
   import type { ChatMessageItem, ChatSessionItem } from '../lib/types';
 
   let {
+    active = true,
     historyVersion = 0,
     onplaygroundCleared,
   }: {
+    active?: boolean;
     historyVersion?: number;
     onplaygroundCleared?: () => void;
   } = $props();
@@ -40,6 +41,32 @@
 
   let editingLabel = $state(false);
   let labelDraft = $state('');
+
+  let streamEl = $state<HTMLDivElement | null>(null);
+  let showScrollBottom = $state(false);
+  let pendingScrollBottom = false;
+
+  const ROLE_FILTERS: { value: string; label: string }[] = [
+    { value: '', label: '全部' },
+    { value: 'user', label: '对方' },
+    { value: 'assistant', label: '坤坤' },
+  ];
+
+  function msgDateDay(createdLocal: string): string {
+    return createdLocal.length >= 10 ? createdLocal.slice(0, 10) : '';
+  }
+
+  function handleStreamScroll() {
+    if (!streamEl) return;
+    const distFromBottom = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+    showScrollBottom = distFromBottom > 180;
+  }
+
+  function scrollToBottom(smooth = true) {
+    if (!streamEl) return;
+    streamEl.scrollTo({ top: streamEl.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    showScrollBottom = false;
+  }
 
   const filteredSessions = $derived.by(() => {
     const q = sessionFilter.trim().toLowerCase();
@@ -66,6 +93,7 @@
     msgTotal = 0;
     hasMore = false;
     nextBeforeId = null;
+    showScrollBottom = false;
   }
 
   async function loadSessions(forceReloadMsgs = false): Promise<boolean> {
@@ -120,6 +148,8 @@
         ctrl.signal
       );
       if (destroyed || seq !== msgReqSeq || ctrl.signal.aborted) return;
+      const prevHeight = appendOlder ? (streamEl?.scrollHeight ?? 0) : 0;
+      const prevTop = appendOlder ? (streamEl?.scrollTop ?? 0) : 0;
       if (appendOlder) {
         messages = [...res.messages, ...messages];
       } else {
@@ -128,6 +158,23 @@
       msgTotal = res.total;
       hasMore = res.has_more;
       nextBeforeId = res.next_before_id;
+      if (appendOlder) {
+        void tick().then(() => {
+          if (streamEl && !destroyed) {
+            streamEl.scrollTop = prevTop + (streamEl.scrollHeight - prevHeight);
+          }
+        });
+      } else if (streamEl && streamEl.clientHeight > 0) {
+        pendingScrollBottom = false;
+        void tick().then(() => {
+          if (streamEl && !destroyed) {
+            streamEl.scrollTop = streamEl.scrollHeight;
+            showScrollBottom = false;
+          }
+        });
+      } else {
+        pendingScrollBottom = true;
+      }
     } catch (err) {
       if (destroyed || seq !== msgReqSeq || isAbortError(err)) return;
       toast.error(err instanceof Error ? err.message : '加载聊天记录失败');
@@ -153,6 +200,18 @@
     return () => {
       msgCtrl?.abort();
     };
+  });
+
+  $effect(() => {
+    if (active && pendingScrollBottom) {
+      pendingScrollBottom = false;
+      void tick().then(() => {
+        if (streamEl && !destroyed) {
+          streamEl.scrollTop = streamEl.scrollHeight;
+          showScrollBottom = false;
+        }
+      });
+    }
   });
 
   function selectSession(skey: string) {
@@ -222,248 +281,365 @@
   }
 </script>
 
-<div class="space-y-4">
-  <!-- Top search bar -->
-  <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 px-4 py-3">
-    <div>
-      <h2 class="text-sm font-semibold text-slate-100">对话记录与记忆管理</h2>
-      <p class="text-xs text-slate-400">
-        共 {sessions.length} 个会话 · {totalMessages} 条消息（单会话最多保留 2000 条）
-      </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <input
-        type="text"
-        bind:value={searchQuery}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') void loadMessages(false);
-        }}
-        placeholder="搜索聊天内容…"
-        class="w-48 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
-      />
-      <div class="w-28">
-        <CustomSelect
-          size="sm"
-          options={[
-            { value: '', label: '全部消息' },
-            { value: 'user', label: '仅对方' },
-            { value: 'assistant', label: '仅坤坤' },
-          ]}
-          value={roleFilter}
-          onchange={(v) => {
-            roleFilter = v;
-            void loadMessages(false);
-          }}
-        />
+<!-- Unified Master-Detail Split-Pane Workspace (side-by-side from md / 768px) -->
+<section
+  class="grid grid-cols-1 overflow-hidden rounded-2xl border border-slate-800/90 bg-[#0d1629]/90 shadow-lg shadow-black/20 md:h-[calc(100vh-11.2rem)] md:min-h-[540px] md:max-h-[860px] md:grid-cols-[260px_minmax(0,1fr)] lg:grid-cols-[300px_minmax(0,1fr)]"
+>
+  <!-- Left Sidebar: Sessions -->
+  <aside class="flex min-h-0 flex-col border-b border-slate-800/80 bg-[#0a1222]/70 md:border-b-0 md:border-r">
+    <div class="flex items-center justify-between gap-2 border-b border-slate-800/80 px-3 py-2.5">
+      <div class="min-w-0">
+        <h2 class="text-xs font-semibold text-slate-100">会话列表</h2>
+        <p class="text-[10px] text-slate-500">
+          {sessions.length} 个会话 · {totalMessages} 条消息
+        </p>
       </div>
       <button
         type="button"
         onclick={() => void refreshHistory()}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+        title="刷新会话与聊天记录"
+        class="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 transition hover:bg-slate-700 hover:text-white"
       >
-        刷新记录
+        <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M21 3v5h-5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        刷新
       </button>
     </div>
-  </div>
 
-  <!-- Two-column layout -->
-  <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-    <!-- Left Sidebar: Sessions -->
-    <aside class="flex max-h-64 flex-col rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 lg:col-span-4 lg:max-h-[760px]">
-      <div class="border-b border-slate-800 p-3">
+    <div class="border-b border-slate-800/70 p-2">
+      <div class="relative">
         <input
           type="text"
           bind:value={sessionFilter}
-          placeholder="筛选 OpenID / 备注…"
-          class="w-full rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+          placeholder="筛选会话 / OpenID / 备注…"
+          class="w-full rounded-lg border border-slate-800 bg-[#080f1d] py-1.5 pl-2.5 pr-7 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/60 focus:outline-none"
         />
-      </div>
-
-      <div class="flex-1 space-y-1.5 overflow-y-auto p-2.5">
-        <button
-          type="button"
-          onclick={() => selectSession('')}
-          class="w-full rounded-xl border p-2.5 text-left transition {selectedSessionKey === ''
-            ? 'border-emerald-500/50 bg-emerald-500/10'
-            : 'border-transparent bg-[#09101f]/70 hover:border-slate-700'}"
-        >
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-semibold text-slate-100">全部会话</span>
-            <span class="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-              {totalMessages}
-            </span>
-          </div>
-          <p class="mt-1 text-[11px] text-slate-400">按时间顺序合并查看所有用户对话</p>
-        </button>
-
-        {#each filteredSessions as s (s.session_key)}
-          {@const badge = sessionTypeBadge(s.session_type)}
+        {#if sessionFilter}
           <button
             type="button"
-            onclick={() => selectSession(s.session_key)}
-            class="w-full rounded-xl border p-2.5 text-left transition {selectedSessionKey === s.session_key
-              ? 'border-emerald-500/50 bg-emerald-500/10'
-              : 'border-slate-800/60 bg-[#09101f]/70 hover:border-slate-700'}"
+            onclick={() => (sessionFilter = '')}
+            aria-label="清空会话筛选"
+            class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded px-1 text-xs text-slate-500 hover:text-slate-200"
           >
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex min-w-0 items-center gap-1.5">
-                <span class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] {badge.cls}">
-                  {badge.label}
+            ×
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <div class="max-h-52 flex-1 space-y-1 overflow-y-auto p-2 md:max-h-none">
+      <button
+        type="button"
+        onclick={() => selectSession('')}
+        class="w-full rounded-xl border px-2.5 py-2 text-left transition {selectedSessionKey === ''
+          ? 'border-emerald-500/45 bg-emerald-500/12'
+          : 'border-transparent bg-transparent hover:border-slate-800 hover:bg-[#0d172b]/80'}"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <span class="rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+              全部
+            </span>
+            <span class="text-xs font-semibold text-slate-100">全部会话</span>
+          </div>
+          <span class="rounded-full bg-slate-800/90 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+            {totalMessages}
+          </span>
+        </div>
+        <p class="mt-1 truncate text-[11px] text-slate-400">按时间合并查看所有对话流</p>
+      </button>
+
+      {#each filteredSessions as s (s.session_key)}
+        {@const badge = sessionTypeBadge(s.session_type)}
+        {@const isSelected = selectedSessionKey === s.session_key}
+        <button
+          type="button"
+          onclick={() => selectSession(s.session_key)}
+          class="w-full rounded-xl border px-2.5 py-2 text-left transition {isSelected
+            ? 'border-emerald-500/45 bg-emerald-500/12'
+            : 'border-transparent bg-transparent hover:border-slate-800 hover:bg-[#0d172b]/80'}"
+        >
+          <div class="flex items-center justify-between gap-1.5">
+            <div class="flex min-w-0 items-center gap-1.5">
+              <span class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none {badge.cls}">
+                {badge.label}
+              </span>
+              <span class="truncate text-xs font-semibold text-slate-100">
+                {s.label || shortId(s.target_id)}
+              </span>
+            </div>
+            <span class="shrink-0 text-[10px] tabular-nums text-slate-500">
+              {s.last_message_local.slice(5, 16)}
+            </span>
+          </div>
+          <p class="mt-1 truncate text-[11px] text-slate-400">
+            {s.last_role === 'assistant' ? '坤坤: ' : ''}{s.last_preview}
+          </p>
+          <div class="mt-1.5 flex items-center justify-between gap-1 text-[10px] text-slate-500">
+            <span>问 {s.user_count} · 答 {s.assistant_count}</span>
+            <div class="flex items-center gap-1">
+              {#if s.memory_count > 0}
+                <span class="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none text-emerald-300">
+                  记 {s.memory_count}
                 </span>
-                <span class="truncate text-xs font-medium text-slate-100">
-                  {s.label || shortId(s.target_id)}
-                </span>
-              </div>
-              <span class="shrink-0 rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+              {/if}
+              <span class="rounded-full bg-slate-800/90 px-1.5 py-0.5 text-[10px] leading-none text-slate-300">
                 {s.message_count}
               </span>
             </div>
-            <p class="mt-1.5 truncate text-[11px] text-slate-400">
-              {s.last_role === 'assistant' ? '坤坤: ' : ''}{s.last_preview}
-            </p>
-            <div class="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-              <span>问 {s.user_count} / 答 {s.assistant_count}{s.memory_count > 0 ? ` · 记 ${s.memory_count}` : ''}</span>
-              <span>{s.last_message_local.slice(5, 16)}</span>
-            </div>
-          </button>
-        {/each}
-      </div>
-    </aside>
+          </div>
+        </button>
+      {/each}
+    </div>
+  </aside>
 
-    <!-- Right Main Panel -->
-    <div class="flex max-h-[760px] flex-col rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 lg:col-span-8">
-      <!-- Session Header -->
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+  <!-- Right Main Panel -->
+  <div class="relative flex min-h-[460px] min-w-0 flex-col md:min-h-0">
+    <!-- Integrated Chat Header & Toolbar -->
+    <div class="shrink-0 space-y-2 border-b border-slate-800/80 bg-[#0c1528]/90 px-3.5 py-2.5">
+      <!-- Row 1: Session Title + Actions -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 flex-wrap items-center gap-2">
           {#if activeSession}
             {@const badge = sessionTypeBadge(activeSession.session_type)}
-            <span class="rounded border px-2 py-0.5 text-[11px] {badge.cls}">{badge.label}</span>
+            <span class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] {badge.cls}">{badge.label}</span>
             {#if editingLabel}
               <input
                 type="text"
                 bind:value={labelDraft}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    void handleSaveLabel();
+                  } else if (e.key === 'Escape') {
+                    editingLabel = false;
+                  }
+                }}
                 placeholder="输入好友备注名"
-                class="w-36 rounded-md border border-emerald-500/60 bg-[#09101f] px-2 py-0.5 text-xs text-slate-100"
+                class="w-36 rounded-md border border-emerald-500/60 bg-[#080f1d] px-2 py-0.5 text-xs text-slate-100 focus:outline-none"
               />
               <button
                 type="button"
                 onclick={handleSaveLabel}
-                class="rounded bg-emerald-500 px-2 py-0.5 text-xs font-semibold text-slate-950"
+                class="rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950"
               >
                 保存
               </button>
               <button
                 type="button"
                 onclick={() => (editingLabel = false)}
-                class="text-xs text-slate-400"
+                class="text-[11px] text-slate-400 hover:text-slate-200"
               >
                 取消
               </button>
             {:else}
-              <span class="font-semibold text-slate-100">
+              <span class="truncate text-sm font-semibold text-slate-100">
                 {activeSession.label || shortId(activeSession.target_id)}
               </span>
-              <span class="truncate font-mono text-[11px] text-slate-500">
-                {activeSession.target_id}
-              </span>
+              <button
+                type="button"
+                onclick={() => handleCopyId(activeSession.session_key)}
+                title={`点击复制完整 ID：${activeSession.session_key}`}
+                class="rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 transition hover:bg-slate-700 hover:text-sky-300"
+              >
+                {shortId(activeSession.target_id)}
+              </button>
               <button
                 type="button"
                 onclick={() => {
                   labelDraft = activeSession.label;
                   editingLabel = true;
                 }}
-                class="text-xs text-slate-400 hover:text-emerald-300"
+                class="text-[11px] text-slate-400 hover:text-emerald-300"
               >
                 改备注
               </button>
-              <button
-                type="button"
-                onclick={() => handleCopyId(activeSession.session_key)}
-                class="text-xs text-slate-400 hover:text-sky-300"
-              >
-                复制 ID
-              </button>
             {/if}
           {:else}
-            <span class="font-semibold text-slate-100">全部会话消息</span>
+            <span class="text-sm font-semibold text-slate-100">全部会话消息</span>
           {/if}
-          <span class="text-xs text-slate-500">已显示 {messages.length} / {msgTotal} 条</span>
+          <span class="text-[11px] text-slate-500">
+            {messages.length} / {msgTotal} 条
+          </span>
         </div>
 
         <button
           type="button"
           onclick={handleClearSession}
-          class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-xs text-rose-300 hover:bg-rose-500/20"
+          class="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 transition hover:bg-rose-500/20"
         >
           {activeSession ? '清空此会话' : '清空全部'}
         </button>
       </div>
 
-      <!-- Memory Drawer (single session) -->
-      {#if activeSession}
-        {@const skey = activeSession?.session_key ?? ''}
-        <div class="border-b border-slate-800/80 p-3">
-          {#key skey}
-            <MemoryDrawer
-              sessionKey={skey}
-              onmemoryDelta={applySessionMemoryDelta}
-              onchanged={handleMemoryChanged}
+      <!-- Row 2: Search + Instant Segmented Role Filter -->
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative min-w-[160px] flex-1">
+          <svg
+            class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              fill-rule="evenodd"
+              d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z"
+              clip-rule="evenodd"
             />
-          {/key}
+          </svg>
+          <input
+            type="text"
+            bind:value={searchQuery}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                void loadMessages(false);
+              }
+            }}
+            placeholder="搜索聊天内容（回车查找）…"
+            class="w-full rounded-lg border border-slate-800 bg-[#080f1d] py-1 pl-8 pr-14 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/60 focus:outline-none"
+          />
+          {#if searchQuery}
+            <button
+              type="button"
+              onclick={() => {
+                searchQuery = '';
+                void loadMessages(false);
+              }}
+              aria-label="清空搜索"
+              class="absolute right-10 top-1/2 -translate-y-1/2 rounded px-1 text-xs text-slate-500 hover:text-slate-200"
+            >
+              ×
+            </button>
+          {/if}
+          <button
+            type="button"
+            onclick={() => void loadMessages(false)}
+            class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 hover:text-white"
+          >
+            搜
+          </button>
+        </div>
+
+        <div class="inline-flex rounded-lg border border-slate-800 bg-[#080f1d] p-0.5" role="group" aria-label="按发言角色筛选">
+          {#each ROLE_FILTERS as opt (opt.value)}
+            <button
+              type="button"
+              onclick={() => {
+                if (roleFilter === opt.value) return;
+                roleFilter = opt.value;
+                void loadMessages(false);
+              }}
+              class="rounded-md px-2.5 py-1 text-[11px] font-medium transition {roleFilter === opt.value
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'text-slate-400 hover:text-slate-200'}"
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
+
+    <!-- Collapsible Memory Drawer (single session; compact 1-line bar by default) -->
+    {#if activeSession}
+      {@const skey = activeSession?.session_key ?? ''}
+      <div class="shrink-0 border-b border-slate-800/80 px-3 py-2">
+        {#key skey}
+          <MemoryDrawer
+            sessionKey={skey}
+            onmemoryDelta={applySessionMemoryDelta}
+            onchanged={handleMemoryChanged}
+          />
+        {/key}
+      </div>
+    {/if}
+
+    <!-- Message Stream -->
+    <div
+      bind:this={streamEl}
+      onscroll={handleStreamScroll}
+      class="flex-1 space-y-2.5 overflow-y-auto px-4 py-3"
+    >
+      {#if hasMore}
+        <div class="pb-1 text-center">
+          <button
+            type="button"
+            disabled={loadingMsgs}
+            onclick={() => loadMessages(true)}
+            class="rounded-full border border-slate-700/80 bg-slate-800/80 px-3.5 py-1 text-[11px] text-slate-300 transition hover:border-slate-600 hover:bg-slate-700 disabled:opacity-50"
+          >
+            {loadingMsgs ? '正在加载更早消息…' : '↑ 加载更早的消息'}
+          </button>
         </div>
       {/if}
 
-      <!-- Message Stream -->
-      <div class="flex-1 space-y-3 overflow-y-auto p-4">
-        {#if hasMore}
-          <div class="text-center">
-            <button
-              type="button"
-              disabled={loadingMsgs}
-              onclick={() => loadMessages(true)}
-              class="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-1 text-xs text-slate-300 hover:bg-slate-700"
-            >
-              {loadingMsgs ? '加载中…' : '加载更早的消息'}
-            </button>
-          </div>
-        {/if}
-
-        {#if messages.length === 0}
-          <div class="py-14 text-center text-xs text-slate-500">
-            {loadingMsgs ? '正在加载记录…' : '暂无匹配的聊天记录'}
-          </div>
-        {:else}
-          {#each messages as m (m.id)}
-            {@const memeIds = m.role === 'assistant' ? extractMemeIds(m.content) : []}
-            <div class="cv-msg-row flex flex-col {m.role === 'user' ? 'items-end' : 'items-start'}">
-              {#if !activeSession}
-                <span class="mb-1 text-[10px] text-slate-500">
-                  {m.label || shortId(m.target_id)} · {m.created_local}
-                </span>
-              {/if}
-              <div
-                class="max-w-[82%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-sm leading-relaxed {m.role === 'user'
-                  ? 'bg-emerald-500 text-slate-950'
-                  : 'border border-slate-700/70 bg-[#142038] text-slate-100'}"
-              >
-                {m.content}
-                {#each memeIds as mid (mid)}
-                  <img
-                    src={`/api/memes/${mid}/file`}
-                    alt={`表情包 #${mid}`}
-                    loading="lazy"
-                    decoding="async"
-                    class="mt-2 max-h-40 rounded-lg border border-slate-700/70"
-                  />
-                {/each}
-              </div>
-              <span class="mt-1 text-[10px] text-slate-500">
-                {m.time_local}{#if m.model} · {m.provider_name} / {m.model}{/if}
+      {#if messages.length === 0}
+        <div class="py-20 text-center text-xs text-slate-500">
+          {loadingMsgs ? '正在加载聊天记录…' : '暂无匹配的聊天记录'}
+        </div>
+      {:else}
+        {#each messages as m, i (m.id)}
+          {@const memeIds = m.role === 'assistant' ? extractMemeIds(m.content) : []}
+          {@const day = msgDateDay(m.created_local)}
+          {@const prevDay = i > 0 ? msgDateDay(messages[i - 1].created_local) : ''}
+          {#if day && day !== prevDay}
+            <div class="my-2 flex items-center justify-center">
+              <span class="rounded-full border border-slate-800/90 bg-[#080f1d]/90 px-3 py-0.5 text-[10px] font-medium tabular-nums text-slate-400">
+                {day}
               </span>
             </div>
-          {/each}
-        {/if}
-      </div>
+          {/if}
+          <div class="cv-msg-row flex flex-col {m.role === 'user' ? 'items-end' : 'items-start'}">
+            {#if !activeSession}
+              <div class="mb-1 flex items-center gap-1.5 text-[10px] text-slate-500">
+                <button
+                  type="button"
+                  onclick={() => selectSession(m.session_key)}
+                  title="点击只看此会话"
+                  class="rounded bg-slate-800/80 px-1.5 py-0.5 font-medium text-slate-300 transition hover:bg-emerald-500/20 hover:text-emerald-300"
+                >
+                  {m.label || shortId(m.target_id)}
+                </button>
+                <span class="tabular-nums">{m.time_local}</span>
+              </div>
+            {/if}
+            <div
+              class="max-w-[84%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-[13px] leading-relaxed {m.role === 'user'
+                ? 'rounded-br-md bg-emerald-500 text-slate-950'
+                : 'rounded-bl-md border border-slate-700/70 bg-[#14223b] text-slate-100'}"
+            >
+              {m.content}
+              {#each memeIds as mid (mid)}
+                <img
+                  src={`/api/memes/${mid}/file`}
+                  alt={`表情包 #${mid}`}
+                  loading="lazy"
+                  decoding="async"
+                  class="mt-2 max-h-40 rounded-lg border border-slate-700/70"
+                />
+              {/each}
+            </div>
+            {#if activeSession || m.model}
+              <span class="mt-0.5 px-1 text-[10px] tabular-nums text-slate-500">
+                {#if activeSession}{m.time_local}{/if}{#if activeSession && m.model} · {/if}{#if m.model}{m.provider_name} / {m.model}{/if}
+              </span>
+            {/if}
+          </div>
+        {/each}
+      {/if}
     </div>
+
+    {#if showScrollBottom}
+      <button
+        type="button"
+        onclick={() => scrollToBottom(true)}
+        class="absolute bottom-4 right-4 z-10 inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-[#0b1528]/95 px-3 py-1.5 text-xs font-medium text-emerald-300 shadow-lg shadow-black/40 backdrop-blur transition hover:bg-emerald-500/20"
+      >
+        ↓ 回到最新
+      </button>
+    {/if}
   </div>
-</div>
+</section>

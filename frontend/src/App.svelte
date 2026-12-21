@@ -272,14 +272,14 @@
     }}
   />
 {:else}
-  <div class="min-h-screen pb-10">
+  <div class="min-h-screen pb-6">
     <!-- Topbar -->
-    <header class="sticky top-0 z-30 border-b border-slate-800/90 bg-[#091121]/90 backdrop-blur-md">
-      <div class="mx-auto max-w-7xl px-4 py-3">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex items-center gap-3">
-            <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/35">
-              <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <header class="sticky top-0 z-30 border-b border-slate-800/90 bg-[#091121]/92 backdrop-blur-md">
+      <div class="mx-auto max-w-7xl px-4 py-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex items-center gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/35">
+              <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <rect x="4" y="6" width="16" height="12" rx="3" />
                 <circle cx="9.5" cy="11.5" r="1.2" fill="currentColor" />
                 <circle cx="14.5" cy="11.5" r="1.2" fill="currentColor" />
@@ -287,19 +287,38 @@
               </svg>
             </div>
             <div>
-              <h1 class="text-sm font-semibold tracking-tight text-slate-100">
+              <h1 class="text-sm font-semibold leading-tight tracking-tight text-slate-100">
                 坤坤 · QQ 机器人控制台
               </h1>
-              <p class="text-[11px] text-slate-400">
-                Codex / Antigravity 重置监控 &amp; AI 长期记忆聊天 · Rust + Svelte 5
+              <p class="hidden text-[11px] text-slate-400 sm:block">
+                Codex / Antigravity 重置监控 &amp; AI 长期记忆聊天
               </p>
             </div>
           </div>
 
-          <div class="flex items-center gap-2">
+          <!-- Inline Tab Navigation on wide screens -->
+          <nav aria-label="控制台面板切换" class="order-3 w-full lg:order-2 lg:w-auto">
+            <div class="flex flex-wrap gap-1 rounded-xl border border-slate-800/80 bg-[#0b1325]/90 p-1" role="tablist">
+              {#each tabs as tab (tab.id)}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === tab.id}
+                  onclick={() => selectTab(tab.id)}
+                  class="rounded-lg px-3 py-1 text-xs font-medium transition {activeTab === tab.id
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/40'
+                    : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'}"
+                >
+                  {tab.label}
+                </button>
+              {/each}
+            </div>
+          </nav>
+
+          <div class="order-2 flex items-center gap-2 lg:order-3">
             {#if overview}
               <span
-                class="rounded-full border px-2.5 py-1 text-xs font-medium {overview.qq_dry_run || !overview.qq_has_credentials
+                class="rounded-full border px-2.5 py-1 text-[11px] font-medium {overview.qq_dry_run || !overview.qq_has_credentials
                   ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
                   : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'}"
               >
@@ -315,86 +334,89 @@
               type="button"
               disabled={refreshing}
               onclick={refreshAll}
-              class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-3 py-1.5 text-xs text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+              class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-xs text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
             >
               {refreshing ? '刷新中…' : '刷新'}
             </button>
             <button
               type="button"
               onclick={handleLogout}
-              class="rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-100"
+              class="rounded-lg border border-slate-800 px-2.5 py-1 text-xs text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-100"
             >
               退出
             </button>
           </div>
         </div>
-
-        <!-- Tab Navigation -->
-        <nav aria-label="控制台面板切换" class="mt-3">
-          <div class="flex flex-wrap gap-1.5" role="tablist">
-            {#each tabs as tab (tab.id)}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === tab.id}
-                onclick={() => selectTab(tab.id)}
-                class="rounded-xl px-3.5 py-1.5 text-xs font-medium transition {activeTab === tab.id
-                  ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-                  : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'}"
-              >
-                {tab.label}
-              </button>
-            {/each}
-          </div>
-        </nav>
       </div>
     </header>
 
-    <main class="mx-auto max-w-7xl space-y-5 px-4 pt-5">
-      <!-- 4-Card KPI Strip -->
-      <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/85 p-3.5">
-          <div class="text-[11px] text-slate-400">当前对话模型</div>
-          <div class="mt-1 truncate font-mono text-sm font-semibold text-emerald-300">
+    <main class="mx-auto max-w-7xl space-y-3.5 px-4 pt-3.5">
+      <!-- Compact 4-Card KPI Ribbon (stays 1-row on >= md 768px) -->
+      <section class="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+        <button
+          type="button"
+          onclick={() => selectTab('providers')}
+          class="group rounded-xl border border-slate-800/80 bg-[#0d1629]/85 px-3 py-2 text-left transition hover:border-emerald-500/40"
+        >
+          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>当前对话模型</span>
+            <span class="truncate text-[10px] text-slate-500 group-hover:text-emerald-300/80">
+              {activeProvider ? `${activeProvider.name} · ${activeProvider.effective_thinking}` : '去配置'}
+            </span>
+          </div>
+          <div class="mt-0.5 truncate font-mono text-sm font-semibold text-emerald-300">
             {activeProvider ? activeProvider.model : '未配置'}
           </div>
-          <div class="mt-0.5 truncate text-[11px] text-slate-500">
-            {activeProvider
-              ? `${activeProvider.name} · 思考 ${activeProvider.effective_thinking}`
-              : '请在下方添加供应商'}
+        </button>
+
+        <div class="rounded-xl border border-slate-800/80 bg-[#0d1629]/85 px-3 py-2">
+          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>今日 Token</span>
+            <span class="truncate text-[10px] text-slate-500">
+              {todayUsage.requests} 次 · {todayUsage.user_turns} 轮
+            </span>
           </div>
-        </div>
-        <div class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/85 p-3.5">
-          <div class="text-[11px] text-slate-400">今日 Token 消耗</div>
-          <div class="mt-1 text-sm font-semibold text-slate-100">
+          <div class="mt-0.5 text-sm font-semibold text-slate-100">
             {formatCompactTokens(todayUsage.tokens)}
           </div>
-          <div class="mt-0.5 text-[11px] text-slate-500">
-            {todayUsage.requests} 次调用 · {todayUsage.user_turns} 轮对话
-          </div>
         </div>
-        <div class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/85 p-3.5">
-          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-            <span>重置监控源 / 订阅</span>
+
+        <button
+          type="button"
+          onclick={() => selectTab('monitor')}
+          class="group rounded-xl border border-slate-800/80 bg-[#0d1629]/85 px-3 py-2 text-left transition hover:border-sky-500/40"
+        >
+          <div class="flex items-center justify-between gap-1.5 text-[11px] text-slate-400">
+            <span>监控 / 订阅</span>
             {#if failingSourcesCount > 0}
               <span class="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
-                {failingSourcesCount} 源异常
+                {failingSourcesCount} 异常
+              </span>
+            {:else}
+              <span class="truncate text-[10px] text-slate-500">
+                {overview?.targets.length ?? 0} 目标 · {overview?.weather_subscriptions.length ?? 0} 天气
               </span>
             {/if}
           </div>
-          <div class="mt-1 text-sm font-semibold text-sky-300">
+          <div class="mt-0.5 text-sm font-semibold text-sky-300">
             {enabledSourcesCount} / {overview?.sources.length ?? 0} 源启用
           </div>
-          <div class="mt-0.5 text-[11px] text-slate-500">
-            {overview?.targets.length ?? 0} 个推送目标 · {overview?.weather_subscriptions.length ?? 0} 个天气提醒
+        </button>
+
+        <button
+          type="button"
+          onclick={() => selectTab('chat')}
+          title={dailyState.text || '（今日状态未生成）'}
+          class="group rounded-xl border border-slate-800/80 bg-[#0d1629]/85 px-3 py-2 text-left transition hover:border-emerald-500/40"
+        >
+          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>今日小状态</span>
+            <span class="text-[10px] text-slate-500 group-hover:text-emerald-300/80">调整 ›</span>
           </div>
-        </div>
-        <div class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/85 p-3.5">
-          <div class="text-[11px] text-slate-400">今日小状态</div>
-          <div class="mt-1 line-clamp-2 text-xs leading-relaxed text-slate-200">
+          <div class="mt-0.5 truncate text-xs leading-snug text-slate-200">
             {dailyState.text || '（今日状态未生成）'}
           </div>
-        </div>
+        </button>
       </section>
 
       <!-- Lazy-mounted, retained Tab Panels (avoids unmounting DOM & re-fetching on switch) -->
@@ -445,7 +467,11 @@
 
       {#if visitedTabs.history}
         <div class:hidden={activeTab !== 'history'}>
-          <HistoryTab {historyVersion} onplaygroundCleared={() => (playgroundVersion += 1)} />
+          <HistoryTab
+            active={activeTab === 'history'}
+            {historyVersion}
+            onplaygroundCleared={() => (playgroundVersion += 1)}
+          />
         </div>
       {/if}
 
