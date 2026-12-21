@@ -583,8 +583,8 @@
       {:else}
         {#each messages as m, i (m.id)}
           {@const memeIds = m.role === 'assistant' ? extractMemeIds(m.content) : []}
-          {@const day = msgDateDay(m.created_local)}
-          {@const prevDay = i > 0 ? msgDateDay(messages[i - 1].created_local) : ''}
+          {@const day = m.date_local || msgDateDay(m.created_local)}
+          {@const prevDay = i > 0 ? messages[i - 1].date_local || msgDateDay(messages[i - 1].created_local) : ''}
           {#if day && day !== prevDay}
             <div class="my-2 flex items-center justify-center">
               <span class="rounded-full border border-slate-800/90 bg-[#080f1d]/90 px-3 py-0.5 text-[10px] font-medium tabular-nums text-slate-400">
@@ -603,7 +603,7 @@
                 >
                   {m.label || shortId(m.target_id)}
                 </button>
-                <span class="tabular-nums">{m.time_local}</span>
+                <span class="tabular-nums">{m.created_local || m.time_local}</span>
               </div>
             {/if}
             <div
@@ -623,9 +623,17 @@
               {/each}
             </div>
             {#if activeSession || m.model}
-              <span class="mt-0.5 px-1 text-[10px] tabular-nums text-slate-500">
-                {#if activeSession}{m.time_local}{/if}{#if activeSession && m.model} · {/if}{#if m.model}{m.provider_name} / {m.model}{/if}
-              </span>
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 px-1 text-[10px] tabular-nums text-slate-500">
+                {#if activeSession}
+                  <span>{m.created_local || m.time_local}</span>
+                {/if}
+                {#if activeSession && m.model}
+                  <span aria-hidden="true">·</span>
+                {/if}
+                {#if m.model}
+                  <span>{m.provider_name} / {m.model}</span>
+                {/if}
+              </div>
             {/if}
           </div>
         {/each}
