@@ -89,12 +89,12 @@ if command -v file >/dev/null 2>&1; then
   file "$BIN"
 fi
 ls -lh "$BIN"
-gzip -c -6 "$BIN" > "$OUT_GZ"
+gzip -c -9 "$BIN" > "$OUT_GZ"
 ls -lh "$OUT_GZ"
 '@
 
     $wslFull = "REPO_DIR=$(Format-BashSingleQuoted $wslRepo)`nOUT_GZ=$(Format-BashSingleQuoted $wslGz)`n$wslBuildBody"
-    (Convert-ToUtf8LfBase64 $wslFull) | wsl -d $WslDistro -- sh -c 'base64 -d | bash'
+    (Convert-ToUtf8LfBase64 $wslFull) | wsl -d $WslDistro -- sh -c 'base64 -di | bash'
     if ($LASTEXITCODE -ne 0) { throw "WSL musl build failed (exit $LASTEXITCODE)" }
     if (-not (Test-Path $localGz)) { throw "Compressed binary not found at $localGz" }
     Write-Host ("      Rust musl binary built & compressed in {0:N1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
@@ -139,7 +139,7 @@ docker image prune -f >/dev/null 2>&1 || true
 '@
 
     $remoteFull = "REMOTE_DIR=$(Format-BashSingleQuoted $RemoteDir)`nREMOTE_GZ=$(Format-BashSingleQuoted $remoteGz)`nSKIP_GIT=$(Format-BashSingleQuoted $skipGitFlag)`n$remoteBody"
-    (Convert-ToUtf8LfBase64 $remoteFull) | ssh -o ConnectTimeout=10 $RemoteHost "base64 -d | bash"
+    (Convert-ToUtf8LfBase64 $remoteFull) | ssh -o ConnectTimeout=10 $RemoteHost "base64 -di | bash"
     if ($LASTEXITCODE -ne 0) { throw "Remote deploy on $RemoteHost failed (exit $LASTEXITCODE)" }
 
     Write-Host ("      Upload + restart finished in {0:N1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
