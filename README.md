@@ -174,9 +174,16 @@ WEB_SSL_KEYFILE=/app/certs/privkey.pem
 </details>
 
 <details>
-<summary><b>展开查看：低配 VPS（如 1C / 1G）构建建议</b></summary>
+<summary><b>展开查看：低配 VPS（如 1C / 1G）极速部署方案</b></summary>
 
-Release 构建启用了 `lto = true` 与 `codegen-units = 1` 以获得最小体积，在 1 GB 内存以下的机器上直接跑多阶段 Docker 构建容易触发内存不足。建议在本地开发机或 CI 中编译静态 `x86_64-unknown-linux-musl` 二进制，再上传至服务器用极简 `alpine:3.21` 封装镜像（整个过程只需几秒，且不在生产机留存任何编译缓存）。
+项目默认已将 Release 配置调优为 `lto = false`、`codegen-units = 16`、`opt-level = "s"` 以避免小内存 VPS 触发 Swap 抖动；若希望每次部署仅耗时 **20~40 秒**，推荐直接用本机多核环境交叉编译静态 `x86_64-unknown-linux-musl` 二进制并上传封装：
+
+```powershell
+# Windows（前置：WSL2 Ubuntu 安装 rustup + x86_64-unknown-linux-musl 与 musl-tools）
+.\scripts\deploy.ps1 -RemoteHost your-vps -RemoteDir /opt/TinyRobots
+```
+
+脚本会自动在本机构建 Svelte 5 前端与静态 musl 二进制，压缩上传至服务器后通过 [`Dockerfile.prebuilt`](Dockerfile.prebuilt) 秒级封装 `alpine:3.21` 镜像并平滑重启容器，完全不在小配 VPS 上跑重编译。
 
 </details>
 
@@ -288,8 +295,10 @@ cargo build --release
 
 ```text
 TinyRobots/
-├── Cargo.toml                # Rust 依赖与 release 体积优化配置（LTO + opt-level=s + strip）
+├── Cargo.toml                # Rust 依赖与 release 平衡配置（opt-level=s + strip + codegen-units=16）
 ├── Dockerfile                # 三阶段静态构建（node:22-alpine -> rust:alpine -> alpine:3.21）
+├── Dockerfile.prebuilt       # 预编译静态二进制极速封装镜像（配合 scripts/deploy.ps1）
+├── scripts/deploy.ps1        # 本机 WSL2 交叉编译 + 一键秒级部署脚本
 ├── docker-compose.yml        # 容器编排配置（默认 128M 内存限额）
 ├── config.example.yaml       # 完整运行配置模板
 ├── .env.example              # 环境变量模板

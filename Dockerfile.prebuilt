@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+
+# Runtime-only Alpine image built from a locally cross-compiled static musl binary.
+# Used by scripts/deploy.ps1 for ~20-40s deploys without compiling Rust on small VPS hosts.
+FROM alpine:3.21
+
+RUN adduser -D -H -u 10001 tinyrobots \
+    && mkdir -p /app/data \
+    && chown -R tinyrobots:tinyrobots /app
+
+WORKDIR /app
+COPY --chmod=0755 tinyrobots /usr/local/bin/tinyrobots
+COPY config.example.yaml /app/config.example.yaml
+
+ENV TZ=Asia/Shanghai
+EXPOSE 8080
+VOLUME ["/app/data"]
+USER tinyrobots
+
+ENTRYPOINT ["tinyrobots"]
+CMD ["run", "-c", "/app/config.yaml"]
