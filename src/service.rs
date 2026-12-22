@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tracing::{info, warn};
@@ -17,7 +17,9 @@ use crate::meme_sources::RemoteMemeClient;
 use crate::models::{FetchResult, PollSummary, Product, PushTarget, ResetEvent, TargetType, Tier};
 use crate::qq::client::QQBotClient;
 use crate::store::Store;
-use crate::weather::{format_weather_push, summarize_day, WeatherClient, WeatherReport};
+use crate::weather::{
+    format_weather_push, summarize_day, weather_weekdays_contains, WeatherClient, WeatherReport,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct WeatherTickStats {
@@ -103,14 +105,17 @@ impl MonitorService {
             proxied_opt,
             proxied_no_redir_opt,
         ));
-        let chat_service = Arc::new(ChatService::with_http_clients(
-            store.clone(),
-            Arc::clone(&llm),
-            Some(Arc::clone(&remote_memes)),
-            fetch_client.clone(),
-            no_redir_client.clone(),
-            config.app.timezone.clone(),
-        ));
+        let chat_service = Arc::new(
+            ChatService::with_http_clients(
+                store.clone(),
+                Arc::clone(&llm),
+                Some(Arc::clone(&remote_memes)),
+                fetch_client.clone(),
+                no_redir_client.clone(),
+                config.app.timezone.clone(),
+            )
+            .with_weather(Arc::clone(&weather)),
+        );
         let chat: Arc<dyn ChatBackend> = chat_service.clone();
         Ok(Self {
             config,
@@ -158,14 +163,17 @@ impl MonitorService {
             None,
             None,
         ));
-        let chat_service = Arc::new(ChatService::with_http_clients(
-            store.clone(),
-            Arc::clone(&llm),
-            Some(Arc::clone(&remote_memes)),
-            fetch_client.clone(),
-            no_redir_client.clone(),
-            config.app.timezone.clone(),
-        ));
+        let chat_service = Arc::new(
+            ChatService::with_http_clients(
+                store.clone(),
+                Arc::clone(&llm),
+                Some(Arc::clone(&remote_memes)),
+                fetch_client.clone(),
+                no_redir_client.clone(),
+                config.app.timezone.clone(),
+            )
+            .with_weather(Arc::clone(&weather)),
+        );
         Self {
             config,
             store,
@@ -668,7 +676,18 @@ impl MonitorService {
 
         let mut tick_reports: HashMap<(i64, i64), WeatherReport> = HashMap::new();
         for sub in subs {
+            if sub.target_type == "web" {
+                continue;
+            }
             if !force {
+                if !sub.paused_until.is_empty() && today_str.as_str() <= sub.paused_until.as_str() {
+                    stats.skipped += 1;
+                    continue;
+                }
+                if !weather_weekdays_contains(&sub.weekdays, local_now.weekday()) {
+                    stats.skipped += 1;
+                    continue;
+                }
                 if sub.last_checked_date >= today_str {
                     continue;
                 }

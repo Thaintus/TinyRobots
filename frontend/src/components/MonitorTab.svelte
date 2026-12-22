@@ -30,14 +30,46 @@
   let sourceTestModal = $state<SourceTestResult | null>(null);
 
   // Weather edit & preview state
+  const WEEKDAY_ITEMS = [
+    { day: 1, label: '一' },
+    { day: 2, label: '二' },
+    { day: 3, label: '三' },
+    { day: 4, label: '四' },
+    { day: 5, label: '五' },
+    { day: 6, label: '六' },
+    { day: 7, label: '日' },
+  ];
   let editingWeather = $state<WeatherSubItem | null>(null);
   let wLocation = $state('');
   let wMode = $state<'daily' | 'rain_snow'>('daily');
   let wTime = $state('07:30');
+  let wDays = $state<number[]>([1, 2, 3, 4, 5, 6, 7]);
+  let wPausedUntil = $state('');
   let wEnabled = $state(true);
   let wSaving = $state(false);
   let wTestingKey = $state<string | null>(null);
   let weatherPreviewModal = $state<{ title: string; message: string; isRainSnow: boolean } | null>(null);
+
+  function parseWeekdaysList(raw?: string): number[] {
+    const parsed = (raw || '')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 7);
+    const uniq = Array.from(new Set(parsed)).sort((a, b) => a - b);
+    return uniq.length > 0 ? uniq : [1, 2, 3, 4, 5, 6, 7];
+  }
+
+  function toggleWeekday(day: number) {
+    if (wDays.includes(day)) {
+      if (wDays.length <= 1) {
+        toast.info('至少保留 1 天；如需彻底关闭请关闭下方开关');
+        return;
+      }
+      wDays = wDays.filter((d) => d !== day);
+    } else {
+      wDays = [...wDays, day].sort((a, b) => a - b);
+    }
+  }
 
   const eventCountEntries = $derived(
     Object.entries(overview.event_counts || {}).filter(([, v]) => v > 0)
@@ -116,6 +148,8 @@
     wLocation = w.location_query || w.location_name;
     wMode = w.mode;
     wTime = w.notify_time;
+    wDays = parseWeekdaysList(w.weekdays);
+    wPausedUntil = w.paused_active ? w.paused_until : '';
     wEnabled = w.enabled;
   }
 
@@ -130,6 +164,8 @@
         location_query: trimmedLoc && trimmedLoc !== origLoc ? trimmedLoc : undefined,
         mode: wMode,
         notify_time: wTime.trim(),
+        weekdays: wDays.join(','),
+        paused_until: wPausedUntil.trim(),
         enabled: wEnabled,
       });
       toast.success('天气订阅已更新');
@@ -237,7 +273,7 @@
         <h2 class="text-sm font-semibold text-slate-100">
           区级天气定时提醒 ({overview.weather_subscriptions.length})
         </h2>
-        <p class="text-xs text-slate-400">QQ 发送 /weather 地区 开启或调整，也可在此直接管理与测试推送</p>
+        <p class="text-xs text-slate-400">QQ 发送 /weather 地区 或在聊天中直接口语调整（如“周末别发天气了”“改成8点发”），也可在此管理</p>
       </div>
     </div>
     {#if overview.weather_subscriptions.length === 0}
@@ -248,11 +284,16 @@
           <div class="rounded-xl border border-slate-800 bg-[#09101f] p-3 text-xs">
             <div class="flex items-start justify-between gap-2">
               <div>
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-semibold text-slate-100">{w.location_name}</span>
                   <span class="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
-                    {w.mode === 'daily' ? '每天' : '仅雨雪'} · {w.notify_time}
+                    {w.mode === 'daily' ? '定时播报' : '仅雨雪'} · {w.weekdays_label || '每天'} {w.notify_time}
                   </span>
+                  {#if w.paused_active && w.paused_until}
+                    <span class="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                      暂停至 {w.paused_until}
+                    </span>
+                  {/if}
                   {#if !w.enabled}
                     <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">已停用</span>
                   {/if}
@@ -536,8 +577,72 @@
         />
       </div>
     </div>
+    <div>
+      <div class="mb-1.5 flex items-center justify-between">
+        <span class="text-slate-300">推送星期</span>
+        <div class="flex items-center gap-1.5 text-[11px]">
+          <button
+            type="button"
+            onclick={() => (wDays = [1, 2, 3, 4, 5, 6, 7])}
+            class="text-slate-400 hover:text-emerald-300"
+          >
+            每天
+          </button>
+          <span class="text-slate-700">·</span>
+          <button
+            type="button"
+            onclick={() => (wDays = [1, 2, 3, 4, 5])}
+            class="text-slate-400 hover:text-emerald-300"
+          >
+            工作日
+          </button>
+          <span class="text-slate-700">·</span>
+          <button
+            type="button"
+            onclick={() => (wDays = [6, 7])}
+            class="text-slate-400 hover:text-emerald-300"
+          >
+            仅周末
+          </button>
+        </div>
+      </div>
+      <div class="grid grid-cols-7 gap-1.5">
+        {#each WEEKDAY_ITEMS as item (item.day)}
+          {@const active = wDays.includes(item.day)}
+          <button
+            type="button"
+            onclick={() => toggleWeekday(item.day)}
+            class="rounded-lg border py-1.5 text-center text-xs font-medium transition {active
+              ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
+              : 'border-slate-800 bg-[#09101f] text-slate-500 hover:border-slate-700 hover:text-slate-300'}"
+          >
+            周{item.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+    <div>
+      <div class="mb-1 flex items-center justify-between">
+        <label for="w-pause" class="text-slate-300">临时暂停至（含当天，留空不暂停）</label>
+        {#if wPausedUntil}
+          <button
+            type="button"
+            onclick={() => (wPausedUntil = '')}
+            class="text-[11px] text-amber-300 hover:underline"
+          >
+            清除暂停
+          </button>
+        {/if}
+      </div>
+      <input
+        id="w-pause"
+        type="date"
+        bind:value={wPausedUntil}
+        class="w-full rounded-lg border border-slate-700 bg-[#09101f] px-3 py-1.5 font-mono text-sm text-slate-100"
+      />
+    </div>
     <div class="flex items-center justify-between rounded-lg border border-slate-800 bg-[#09101f] px-3 py-2">
-      <span class="text-slate-300">启用每日检查推送</span>
+      <span class="text-slate-300">启用天气定时推送</span>
       <Switch bind:checked={wEnabled} label="启用天气订阅" />
     </div>
   </div>

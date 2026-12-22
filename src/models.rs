@@ -655,6 +655,8 @@ pub struct WeatherSubscription {
     pub longitude: f64,
     pub mode: String,
     pub notify_time: String,
+    pub weekdays: String,
+    pub paused_until: String,
     pub enabled: bool,
     pub last_notified_date: String,
     pub last_checked_date: String,

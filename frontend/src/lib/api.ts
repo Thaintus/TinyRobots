@@ -425,6 +425,8 @@ export const updateWeatherSub = (payload: {
   session_key: string;
   mode?: string;
   notify_time?: string;
+  weekdays?: string;
+  paused_until?: string;
   enabled?: boolean;
   location_query?: string;
 }) =>

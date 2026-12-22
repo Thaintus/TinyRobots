@@ -1011,3 +1011,335 @@ async fn test_ponytail_pass2_net_caps_batch_seed_and_body_limits() {
     assert_eq!(total, 1);
     assert_eq!(items[0].filename, "ok.png");
 }
+
+#[tokio::test]
+async fn test_natural_language_weather_policy_weekdays_pause_and_scheduler() {
+    use chrono::TimeZone;
+    use tinyrobots::llm::chat::{
+        extract_weather_set_directive, should_inject_weather_context, WeatherSetDirective,
+    };
+    use tinyrobots::models::ChatMessage;
+    use tinyrobots::weather::{
+        normalize_paused_until, normalize_weather_weekdays, weather_weekdays_contains,
+        weather_weekdays_label,
+    };
+
+    // 1. Weekday & pause helper normalization / labels
+    assert_eq!(
+        normalize_weather_weekdays("工作日").as_deref(),
+        Some("1,2,3,4,5")
+    );
+    assert_eq!(
+        normalize_weather_weekdays("周一三五").as_deref(),
+        Some("1,3,5")
+    );
+    assert_eq!(
+        normalize_weather_weekdays("1,2,4,5,6,7").as_deref(),
+        Some("1,2,4,5,6,7")
+    );
+    assert_eq!(weather_weekdays_label("1,2,3,4,5"), "工作日");
+    assert_eq!(weather_weekdays_label("6,7"), "仅周末");
+    assert_eq!(weather_weekdays_label("1,2,4,5,6,7"), "除周三外每天");
+    assert_eq!(weather_weekdays_label("1,3,5"), "周一、三、五");
+    assert!(weather_weekdays_contains("1,2,3,4,5", chrono::Weekday::Mon));
+    assert!(!weather_weekdays_contains(
+        "1,2,3,4,5",
+        chrono::Weekday::Sat
+    ));
+    assert!(!weather_weekdays_contains(
+        "1,2,3,4,5",
+        chrono::Weekday::Sun
+    ));
+    assert_eq!(
+        normalize_paused_until("2026-12-25").as_deref(),
+        Some("2026-12-25")
+    );
+    assert_eq!(normalize_paused_until("").as_deref(), Some(""));
+    assert!(normalize_paused_until("not-a-date").is_none());
+
+    // 2. Directive extraction (both string and JSON array weekdays, plus stripping)
+    let (clean1, dir1) = extract_weather_set_directive(
+        r#"行，周末撤掉，只留工作日的早报。[WEATHER_SET:{"weekdays":[1,2,3,4,5]}]"#,
+    );
+    assert_eq!(clean1, "行，周末撤掉，只留工作日的早报。");
+    assert_eq!(
+        dir1,
+        Some(WeatherSetDirective {
+            weekdays: Some("1,2,3,4,5".to_string()),
+            ..Default::default()
+        })
+    );
+    let (clean2, dir2) = extract_weather_set_directive("好的 [WEATHER_SET:invalid]");
+    assert_eq!(clean2, "好的");
+    assert!(dir2.is_none());
+
+    // 3. Context trigger gating (zero overhead on unrelated chat, works on direct & follow-up)
+    assert!(should_inject_weather_context(
+        "以后周六周天别给我发天气了",
+        &[]
+    ));
+    assert!(!should_inject_weather_context("周末去哪玩啊", &[]));
+    let recent_weather = vec![ChatMessage {
+        id: 1,
+        session_key: "c2c:u1".into(),
+        role: "assistant".into(),
+        content: "☀️ 山东省·莱山区\n实况：晴 1°C".into(),
+        provider_name: "天气提醒".into(),
+        model: "weather".into(),
+        created_at: "2026-12-20T00:00:00Z".into(),
+    }];
+    assert!(should_inject_weather_context(
+        "以后周末别发了",
+        &recent_weather
+    ));
+
+    // 4. End-to-end natural chat directive execution + scheduler weekday/pause enforcement
+    let llm_replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        r#"行，周末撤掉，只留工作日的早报。[WEATHER_SET:{"weekdays":"1,2,3,4,5"}]"#.to_string(),
+        r#"好嘞，明天先停一天。[WEATHER_SET:{"paused_until":"2026-12-22"}]"#.to_string(),
+        r#"行，换成朝阳区早上八点半，仅雨雪提醒。[WEATHER_SET:{"location":"北京朝阳区","mode":"rain_snow","notify_time":"08:30","weekdays":"1,2,3,4,5,6,7","paused_until":""}]"#.to_string(),
+    ])));
+    let llm_replies_c = llm_replies.clone();
+    let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_prompts_c = seen_prompts.clone();
+
+    let mock_server = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let q = llm_replies_c.clone();
+                let sp = seen_prompts_c.clone();
+                async move {
+                    let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                    if sys.contains("[天气感想规则]") {
+                        return Json(json!({
+                            "model": "mock-gpt",
+                            "choices": [{"message": {"role": "assistant", "content": "今天挺晴朗，正常穿衣就行。"}}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
+                        }));
+                    }
+                    sp.lock().unwrap().push(sys.to_string());
+                    let txt = q
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| "好嘞".to_string());
+                    Json(json!({
+                        "model": "mock-gpt",
+                        "choices": [{"message": {"role": "assistant", "content": txt}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/nominatim",
+            get(|| async {
+                Json(json!([{
+                    "lat": "39.9219",
+                    "lon": "116.4435",
+                    "class": "boundary",
+                    "addresstype": "city_district",
+                    "name": "朝阳区",
+                    "address": {"city": "北京市", "city_district": "朝阳区", "country_code": "cn"}
+                }]))
+            }),
+        )
+        .route(
+            "/forecast",
+            get(|| async {
+                Json(json!({
+                    "current": {
+                        "temperature_2m": 3.0,
+                        "apparent_temperature": 0.5,
+                        "relative_humidity_2m": 55,
+                        "weather_code": 0,
+                        "wind_speed_10m": 8.0
+                    },
+                    "daily": {
+                        "time": ["2026-12-21", "2026-12-22"],
+                        "weather_code": [0, 0],
+                        "temperature_2m_max": [6.0, 5.0],
+                        "temperature_2m_min": [-1.0, -2.0],
+                        "precipitation_probability_max": [5, 10],
+                        "precipitation_sum": [0.0, 0.0],
+                        "wind_speed_10m_max": [12.0, 10.0]
+                    }
+                }))
+            }),
+        );
+    let mock_base = spawn_server(mock_server).await;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_config(&tmp);
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    store
+        .create_provider(&ProviderInput {
+            name: "Mock".into(),
+            protocol: "openai".into(),
+            base_url: format!("{mock_base}/v1"),
+            api_key: Some("sk-test".into()),
+            clear_api_key: false,
+            model: "mock-gpt".into(),
+            models: vec!["mock-gpt".into()],
+            extra_headers: HashMap::new(),
+            use_proxy: false,
+            set_active: Some(true),
+            thinking_enabled: Some(false),
+            thinking_effort: Some("off".into()),
+            model_thinking: Some(HashMap::new()),
+        })
+        .unwrap();
+
+    let skey = "c2c:u_weather";
+    store
+        .upsert_weather_subscription(
+            skey,
+            "c2c",
+            "u_weather",
+            "烟台莱山区",
+            "山东省·莱山区",
+            37.51,
+            121.44,
+            "daily",
+            "07:00",
+            true,
+        )
+        .unwrap();
+
+    let hc = Client::builder().no_proxy().build().unwrap();
+    let weather = Arc::new(WeatherClient::with_endpoints(
+        hc.clone(),
+        WeatherEndpoints {
+            nominatim_url: format!("{mock_base}/nominatim"),
+            geocode_url: format!("{mock_base}/unused"),
+            forecast_url: format!("{mock_base}/forecast"),
+        },
+    ));
+    let llm = Arc::new(LLMClient::for_tests(hc.clone(), hc.clone()));
+    let chat = Arc::new(
+        ChatService::new(store.clone(), llm, None, "Asia/Shanghai").with_weather(weather.clone()),
+    );
+
+    // Turn 1: "以后周六周天别给我发天气了" -> updates weekdays to 1,2,3,4,5
+    let rep1 = chat
+        .reply(skey, "以后周六周天别给我发天气了", vec![])
+        .await
+        .unwrap();
+    assert!(!rep1.text.contains("WEATHER_SET"));
+    assert!(rep1.text.contains("工作日"), "reply={}", rep1.text);
+    assert!(
+        seen_prompts.lock().unwrap()[0].contains("WEATHER_SET"),
+        "weather policy block must be injected into system prompt"
+    );
+    let sub1 = store.get_weather_subscription(skey).unwrap().unwrap();
+    assert_eq!(sub1.weekdays, "1,2,3,4,5");
+
+    // Verify scheduler skips Sunday 2026-12-20 07:05 CST, sends Monday 2026-12-21 07:05 CST
+    let qq = Arc::new(tinyrobots::qq::client::QQBotClient::new(
+        cfg.qq.clone(),
+        cfg.app.timezone.clone(),
+    ));
+    let rm = Arc::new(RemoteMemeClient::new(hc.clone()));
+    let svc = Arc::new(MonitorService::with_components(
+        cfg,
+        store.clone(),
+        hc.clone(),
+        qq,
+        weather.clone(),
+        rm,
+        chat.clone(),
+    ));
+    // Clear last_checked_date so we can deterministically test Sunday -> Monday transitions
+    let _ = store.mark_weather_checked(skey, "", None, "");
+
+    let sun_utc = Utc.with_ymd_and_hms(2026, 12, 19, 23, 5, 0).unwrap(); // 2026-12-20 07:05 Asia/Shanghai (Sun)
+    let st_sun = svc
+        .check_weather_reminders(Some(sun_utc), true, false)
+        .await;
+    assert_eq!(
+        st_sun.sent, 0,
+        "Sunday must be skipped for workday schedule"
+    );
+    assert_eq!(st_sun.skipped, 1);
+
+    let mon_utc = Utc.with_ymd_and_hms(2026, 12, 20, 23, 5, 0).unwrap(); // 2026-12-21 07:05 Asia/Shanghai (Mon)
+                                                                         // Reset 60s throttle via force=false? No, wait: tick throttle blocks <60s; test with fresh MonitorService or pass time!
+                                                                         // Use fresh svc sharing same store so Instant throttle doesn't suppress second test tick
+    let svc2 = Arc::new(MonitorService::with_components(
+        make_config(&tmp),
+        store.clone(),
+        hc.clone(),
+        Arc::new(tinyrobots::qq::client::QQBotClient::new(
+            make_config(&tmp).qq,
+            "Asia/Shanghai".into(),
+        )),
+        weather.clone(),
+        Arc::new(RemoteMemeClient::new(hc.clone())),
+        chat.clone(),
+    ));
+    let st_mon = svc2
+        .check_weather_reminders(Some(mon_utc), true, false)
+        .await;
+    assert_eq!(st_mon.sent, 1, "Monday must send for workday schedule");
+
+    // Turn 2: "明天先暂停一天" -> sets paused_until=2026-12-22
+    let rep2 = chat.reply(skey, "明天先暂停一天", vec![]).await.unwrap();
+    assert!(rep2.text.contains("2026-12-22"), "reply={}", rep2.text);
+    let sub2 = store.get_weather_subscription(skey).unwrap().unwrap();
+    assert_eq!(sub2.paused_until, "2026-12-22");
+    let _ = store.mark_weather_checked(skey, "2026-12-21", None, "");
+
+    let tue_utc = Utc.with_ymd_and_hms(2026, 12, 21, 23, 5, 0).unwrap(); // 2026-12-22 07:05 (paused)
+    let svc3 = Arc::new(MonitorService::with_components(
+        make_config(&tmp),
+        store.clone(),
+        hc.clone(),
+        Arc::new(tinyrobots::qq::client::QQBotClient::new(
+            make_config(&tmp).qq,
+            "Asia/Shanghai".into(),
+        )),
+        weather.clone(),
+        Arc::new(RemoteMemeClient::new(hc.clone())),
+        chat.clone(),
+    ));
+    let st_tue = svc3
+        .check_weather_reminders(Some(tue_utc), true, false)
+        .await;
+    assert_eq!(st_tue.sent, 0, "Paused date must be skipped");
+    assert_eq!(st_tue.skipped, 1);
+
+    let wed_utc = Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 0).unwrap(); // 2026-12-23 07:05 (resumed!)
+    let svc4 = Arc::new(MonitorService::with_components(
+        make_config(&tmp),
+        store.clone(),
+        hc.clone(),
+        Arc::new(tinyrobots::qq::client::QQBotClient::new(
+            make_config(&tmp).qq,
+            "Asia/Shanghai".into(),
+        )),
+        weather.clone(),
+        Arc::new(RemoteMemeClient::new(hc.clone())),
+        chat.clone(),
+    ));
+    let st_wed = svc4
+        .check_weather_reminders(Some(wed_utc), true, false)
+        .await;
+    assert_eq!(
+        st_wed.sent, 1,
+        "Day after paused_until must resume automatically"
+    );
+
+    // Turn 3: relocate + mode + time + clear pause via natural chat
+    let rep3 = chat
+        .reply(skey, "我搬去北京朝阳区了，改成早上8点半仅雨雪提醒", vec![])
+        .await
+        .unwrap();
+    assert!(rep3.text.contains("朝阳区"), "reply={}", rep3.text);
+    let sub3 = store.get_weather_subscription(skey).unwrap().unwrap();
+    assert_eq!(sub3.location_name, "北京市·朝阳区");
+    assert_eq!(sub3.mode, "rain_snow");
+    assert_eq!(sub3.notify_time, "08:30");
+    assert_eq!(sub3.weekdays, "1,2,3,4,5,6,7");
+    assert_eq!(sub3.paused_until, "");
+}

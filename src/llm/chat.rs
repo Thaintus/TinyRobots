@@ -30,11 +30,15 @@ use crate::meme_sources::RemoteMemeClient;
 use crate::models::{
     affinity_tier, clamp_affinity, collapse_whitespace, event_kind_label, normalize_meme_tags,
     parse_iso_utc, truncate_chars, ChatMessage, ChatSettings, LLMProvider, MemeItem, Product,
-    RecallResult, UserMemory, DEFAULT_IMAGE_MODEL, DEFAULT_SYSTEM_PROMPT,
+    RecallResult, UserMemory, WeatherSubscription, DEFAULT_IMAGE_MODEL, DEFAULT_SYSTEM_PROMPT,
 };
+use crate::store::weather::WeatherSubPatch;
 use crate::store::{Store, UsageRecord};
 use crate::weather::{
-    build_weather_fact_sheet, format_weather_card, weather_mode_label, WeatherReport,
+    build_weather_fact_sheet, format_weather_card, format_weather_policy_summary,
+    normalize_notify_time, normalize_paused_until, normalize_weather_mode,
+    normalize_weather_weekdays, weather_mode_label, weather_weekdays_label, WeatherClient,
+    WeatherReport,
 };
 use crate::web_fetch::{
     extract_non_image_urls, extract_web_search_query, fetch_url_summary, web_search, SearchHit,
@@ -472,6 +476,170 @@ pub fn extract_draw_directive(raw_text: &str, allow_draw: bool) -> (String, Stri
     (cleaned, prompt, is_edit)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeatherSetDirective {
+    pub enabled: Option<bool>,
+    pub mode: Option<String>,
+    pub weekdays: Option<String>,
+    pub notify_time: Option<String>,
+    pub paused_until: Option<String>,
+    pub location: Option<String>,
+}
+
+impl WeatherSetDirective {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.mode.is_none()
+            && self.weekdays.is_none()
+            && self.notify_time.is_none()
+            && self.paused_until.is_none()
+            && self.location.is_none()
+    }
+}
+
+fn parse_weather_directive_json(raw_json: &str) -> Option<WeatherSetDirective> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let obj = val.as_object()?;
+    let mut dir = WeatherSetDirective::default();
+
+    if let Some(v) = obj.get("enabled") {
+        dir.enabled = match v {
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "on" | "yes" | "开启" => Some(true),
+                "false" | "0" | "off" | "no" | "关闭" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        };
+    }
+    if let Some(s) = obj.get("mode").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            dir.mode = Some(trimmed.to_string());
+        }
+    }
+    if let Some(v) = obj.get("weekdays") {
+        dir.weekdays = match v {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Array(arr) => {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|item| match item {
+                        serde_json::Value::Number(n) => n.as_u64().map(|u| u.to_string()),
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            Some(s.trim().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(","))
+                }
+            }
+            _ => None,
+        };
+    }
+    if let Some(s) = obj.get("notify_time").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            dir.notify_time = Some(trimmed.to_string());
+        }
+    }
+    if let Some(v) = obj.get("paused_until") {
+        dir.paused_until = match v {
+            serde_json::Value::Null => Some(String::new()),
+            serde_json::Value::String(s) => Some(s.trim().to_string()),
+            _ => None,
+        };
+    }
+    if let Some(s) = obj
+        .get("location")
+        .or_else(|| obj.get("location_query"))
+        .and_then(|v| v.as_str())
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            dir.location = Some(truncate_chars(trimmed, 60));
+        }
+    }
+
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
+/// Extract `[WEATHER_SET:{...}]` from model output and strip all `[WEATHER_SET...]` tags.
+pub fn extract_weather_set_directive(raw_text: &str) -> (String, Option<WeatherSetDirective>) {
+    static WEATHER_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static WEATHER_ANY_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tag_re = WEATHER_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?is)\[WEATHER_SET\s*[:：]\s*(\{[^{}\r\n]{2,600}\})\s*\]")
+            .expect("valid regex")
+    });
+    let any_re = WEATHER_ANY_RE.get_or_init(|| {
+        Regex::new(r"(?is)\[WEATHER_SET(?:\s*[:：]\s*\{[^{}]*\}\s*|\s*[:：][^\]]*|\s*)\]")
+            .expect("valid regex")
+    });
+    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
+    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
+
+    let mut directive = None;
+    for cap in tag_re.captures_iter(raw_text) {
+        if let Some(m) = cap.get(1) {
+            if let Some(parsed) = parse_weather_directive_json(m.as_str()) {
+                directive = Some(parsed);
+            }
+        }
+    }
+
+    let cleaned = any_re.replace_all(raw_text, "");
+    let cleaned = trail_re.replace_all(&cleaned, "\n");
+    let cleaned = multi_nl_re.replace_all(&cleaned, "\n\n").trim().to_string();
+    (cleaned, directive)
+}
+
+/// Decide whether this turn should inject current weather-subscription state & policy-edit capability
+/// (keeps normal non-weather chats zero-overhead and prefix-cache friendly).
+pub fn should_inject_weather_context(raw_text: &str, history: &[ChatMessage]) -> bool {
+    static DIRECT_WEATHER_RE: OnceLock<Regex> = OnceLock::new();
+    static FOLLOWUP_SCHED_RE: OnceLock<Regex> = OnceLock::new();
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let direct_re = DIRECT_WEATHER_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:天气|早报|播报|预报|雨雪|下雨|下雪|\bweather\b)").expect("valid regex")
+    });
+    if direct_re.is_match(trimmed) {
+        return true;
+    }
+    let sched_re = FOLLOWUP_SCHED_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:周末|周六|周日|周天|工作日|双休|周一|周二|周三|周四|周五|每天|每日|几点|点发|点半|暂停|恢复|关闭|开启|别发|不要发|不用发|停发|改到|改成|换成|提醒)",
+        )
+        .expect("valid regex")
+    });
+    if !sched_re.is_match(trimmed) {
+        return false;
+    }
+    history.iter().rev().take(4).any(|m| {
+        m.model == "weather"
+            || m.model == "weather_cmd"
+            || m.content.contains("天气")
+            || m.content.contains("早报")
+            || m.content.contains("实况：")
+            || m.content.contains("已生效：")
+    })
+}
+
 pub fn split_human_bubbles(raw_text: &str, allow_split: bool, max_bubbles: usize) -> Vec<String> {
     static PIPE_RE: OnceLock<Regex> = OnceLock::new();
     let cleaned = raw_text.trim();
@@ -637,6 +805,7 @@ pub(crate) struct ChatServiceInner {
     pub(crate) store: Store,
     pub(crate) llm: Arc<LLMClient>,
     pub(crate) remote_memes: Option<Arc<RemoteMemeClient>>,
+    pub(crate) weather: Option<Arc<WeatherClient>>,
     pub(crate) http_client: reqwest::Client,
     pub(crate) no_redir_client: reqwest::Client,
     pub(crate) skip_ssrf_for_test: bool,
@@ -704,6 +873,7 @@ impl ChatService {
                 store,
                 llm,
                 remote_memes,
+                weather: None,
                 http_client,
                 no_redir_client,
                 skip_ssrf_for_test: false,
@@ -736,6 +906,242 @@ impl ChatService {
             inner.skip_ssrf_for_test = skip;
         }
         self
+    }
+
+    pub fn with_weather(mut self, weather: Arc<WeatherClient>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.weather = Some(weather);
+        }
+        self
+    }
+
+    fn build_weather_policy_prompt_block(
+        &self,
+        current_sub: Option<&WeatherSubscription>,
+    ) -> String {
+        let local_now = Utc::now().with_timezone(&get_zone(&self.inner.tz_name));
+        let today_str = local_now.format("%Y-%m-%d").to_string();
+        let weekday_lbl = WEEKDAY_ZH[local_now.weekday().num_days_from_monday() as usize];
+        let cur_desc = match current_sub {
+            Some(sub) => {
+                let st = if sub.enabled { "已开启" } else { "已关闭" };
+                let mode_lbl = weather_mode_label(&sub.mode);
+                let days_lbl = weather_weekdays_label(&sub.weekdays);
+                let pause_desc = if !sub.paused_until.is_empty()
+                    && sub.paused_until.as_str() >= today_str.as_str()
+                {
+                    format!("暂停至 {}（含当天）", sub.paused_until)
+                } else {
+                    "无".to_string()
+                };
+                format!(
+                    "当前订阅：地点={}｜状态={st}｜模式={mode_lbl}({})｜周期={days_lbl}({})｜时间={}｜临时暂停={pause_desc}",
+                    sub.location_name, sub.mode, sub.weekdays, sub.notify_time
+                )
+            }
+            None => "当前订阅：尚未开启天气提醒（若对方明确要求开启某地天气提醒，可附带 location 帮TA开启）"
+                .to_string(),
+        };
+        format!(
+            concat!(
+                "\n\n[天气提醒策略调整能力（今天是 {today} {wday}）]\n",
+                "{cur}\n",
+                "只有当对方**明确要求**开启、关闭、暂停、恢复或修改天气提醒策略（例如改周几推送如“周六周天别发/仅工作日/周一三五”、改时间如“改成8点发”、改模式如“仅雨雪提醒/每天发”、临时暂停如“明天别发/这周先停”、或改城市/区）时，必须在回复**最末尾**附 1 个 JSON 指令标签：\n",
+                "`[WEATHER_SET:{{\"enabled\":true,\"mode\":\"daily\",\"weekdays\":\"1,2,3,4,5\",\"notify_time\":\"07:30\",\"paused_until\":\"\",\"location\":\"烟台莱山区\"}}]`\n",
+                "字段说明（**只填本次需要变更的字段**，未提及的字段省略）：\n",
+                "- `enabled`: `true`（开启/恢复）或 `false`（彻底关闭）\n",
+                "- `mode`: `\"daily\"`（定时都报）或 `\"rain_snow\"`（仅雨雪提醒）\n",
+                "- `weekdays`: 1=周一..7=周日，逗号分隔。如“周六周天别发/仅工作日”填 `\"1,2,3,4,5\"`，“仅周末”填 `\"6,7\"`，“恢复每天”填 `\"1,2,3,4,5,6,7\"`，“周三不发”填 `\"1,2,4,5,6,7\"`\n",
+                "- `notify_time`: `\"HH:MM\"` 24小时制，如 `\"08:00\"`、`\"06:30\"`\n",
+                "- `paused_until`: `\"YYYY-MM-DD\"` 表示暂停至该日期（含当天，请结合今天日期 {today} {wday} 准确换算），恢复/取消暂停填 `\"\"`\n",
+                "- `location`: 仅当对方要求更换或新绑城市/区县时填写\n",
+                "重要规则：\n",
+                "- 只要你在口头回复里答应了帮对方修改/关闭/暂停/恢复天气提醒，就**必须**附上对应的 `[WEATHER_SET:{{...}}]` 标签，绝不能只嘴上答应不带标签！\n",
+                "- 如果对方只是随口聊天气（如“今天好冷”“明天会下雨吗”），不要附此标签。"
+            ),
+            today = today_str,
+            wday = weekday_lbl,
+            cur = cur_desc,
+        )
+    }
+
+    async fn apply_weather_directive(
+        &self,
+        session_key: &str,
+        dir: &WeatherSetDirective,
+    ) -> Result<Option<WeatherSubscription>, String> {
+        let existing = self
+            .inner
+            .store
+            .get_weather_subscription(session_key)
+            .map_err(|e| format!("读取天气配置失败：{e}"))?;
+
+        let norm_mode = match dir.mode.as_deref() {
+            Some(m) => match normalize_weather_mode(m) {
+                Some(v) => Some(v),
+                None => return Err(format!("提醒模式「{m}」不支持，仅支持每天或仅雨雪")),
+            },
+            None => None,
+        };
+        let norm_time = match dir.notify_time.as_deref() {
+            Some(t) => match normalize_notify_time(t) {
+                Some(v) => Some(v),
+                None => return Err(format!("推送时间「{t}」格式不对，请用 HH:MM（如 08:00）")),
+            },
+            None => None,
+        };
+        let norm_days = match dir.weekdays.as_deref() {
+            Some(w) => match normalize_weather_weekdays(w) {
+                Some(v) => Some(v),
+                None => {
+                    return Err(format!(
+                        "推送星期「{w}」没识别出来，可说工作日/周末/周一三五"
+                    ))
+                }
+            },
+            None => None,
+        };
+        let mut norm_pause = match dir.paused_until.as_deref() {
+            Some(p) => match normalize_paused_until(p) {
+                Some(v) => Some(v),
+                None => return Err(format!("暂停日期「{p}」格式不对，请用 YYYY-MM-DD")),
+            },
+            None => None,
+        };
+
+        let loc_query = dir
+            .location
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if dir.enabled.is_none()
+            && norm_mode.is_none()
+            && norm_time.is_none()
+            && norm_days.is_none()
+            && norm_pause.is_none()
+            && loc_query.is_none()
+        {
+            return Ok(None);
+        }
+
+        // If user asks to re-enable while currently paused without specifying a new pause date, clear pause
+        if dir.enabled == Some(true)
+            && norm_pause.is_none()
+            && existing
+                .as_ref()
+                .map(|s| !s.paused_until.is_empty())
+                .unwrap_or(false)
+        {
+            norm_pause = Some(String::new());
+        }
+
+        let updated = if let Some(q) = loc_query {
+            let Some(weather_client) = &self.inner.weather else {
+                return Err("当前环境未启用地理编码服务，请用 /weather 城市名 设置".to_string());
+            };
+            let geo = weather_client
+                .geocode_location(q)
+                .await
+                .map_err(|e| format!("地点「{q}」没改成功：{e}"))?;
+            if existing.is_some() {
+                self.inner
+                    .store
+                    .patch_weather_subscription(
+                        session_key,
+                        &WeatherSubPatch {
+                            mode: norm_mode,
+                            notify_time: norm_time.as_deref(),
+                            weekdays: norm_days.as_deref(),
+                            paused_until: norm_pause.as_deref(),
+                            enabled: dir.enabled,
+                            location_query: Some(q),
+                            location_name: Some(&geo.display_name),
+                            latitude: Some(geo.latitude),
+                            longitude: Some(geo.longitude),
+                        },
+                    )
+                    .map_err(|e| format!("保存天气配置失败：{e}"))?
+            } else {
+                let (ttype, tid) = session_key.split_once(':').unwrap_or(("c2c", session_key));
+                let _ = self
+                    .inner
+                    .store
+                    .upsert_weather_subscription(
+                        session_key,
+                        ttype,
+                        tid,
+                        q,
+                        &geo.display_name,
+                        geo.latitude,
+                        geo.longitude,
+                        norm_mode.unwrap_or("rain_snow"),
+                        norm_time.as_deref().unwrap_or("07:30"),
+                        dir.enabled.unwrap_or(true),
+                    )
+                    .map_err(|e| format!("保存天气订阅失败：{e}"))?;
+                if norm_days.is_some() || norm_pause.is_some() {
+                    self.inner
+                        .store
+                        .patch_weather_subscription(
+                            session_key,
+                            &WeatherSubPatch {
+                                weekdays: norm_days.as_deref(),
+                                paused_until: norm_pause.as_deref(),
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| format!("保存天气周期失败：{e}"))?
+                } else {
+                    self.inner
+                        .store
+                        .get_weather_subscription(session_key)
+                        .map_err(|e| format!("读取天气订阅失败：{e}"))?
+                }
+            }
+        } else {
+            if existing.is_none() {
+                return Err(
+                    "你还没绑定过城市呢，告诉我你在哪个城市/区或发 /weather 城市名 就能开启～"
+                        .to_string(),
+                );
+            }
+            self.inner
+                .store
+                .patch_weather_subscription(
+                    session_key,
+                    &WeatherSubPatch {
+                        mode: norm_mode,
+                        notify_time: norm_time.as_deref(),
+                        weekdays: norm_days.as_deref(),
+                        paused_until: norm_pause.as_deref(),
+                        enabled: dir.enabled,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| format!("保存天气配置失败：{e}"))?
+        };
+
+        if let Some(ref sub) = updated {
+            let local_now = Utc::now().with_timezone(&get_zone(&self.inner.tz_name));
+            let cur_hhmm = local_now.format("%H:%M").to_string();
+            let today_str = local_now.format("%Y-%m-%d").to_string();
+            // Avoid immediate duplicate push today when notify_time has already passed
+            if sub.enabled && cur_hhmm >= sub.notify_time {
+                let _ = self.inner.store.mark_weather_checked(
+                    session_key,
+                    &today_str,
+                    None,
+                    &sub.last_summary,
+                );
+            }
+            info!(
+                "Updated weather policy via natural chat for {}: enabled={} mode={} weekdays={} time={} paused_until={}",
+                session_key, sub.enabled, sub.mode, sub.weekdays, sub.notify_time, sub.paused_until
+            );
+        }
+
+        Ok(updated)
     }
 
     fn get_session_lock(&self, session_key: &str) -> Arc<AsyncMutex<()>> {
@@ -1345,7 +1751,7 @@ impl ChatService {
         });
 
         let strip_re = STRIP_TAG_RE.get_or_init(|| {
-            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT)\s*:[^\]]*\]")
+            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT|WEATHER_SET)\s*:[^\]]*\]")
                 .expect("valid regex")
         });
         let text = strip_re
@@ -1729,7 +2135,7 @@ impl ChatService {
         });
 
         let strip_re = STRIP_TAG_RE.get_or_init(|| {
-            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT)\s*:[^\]]*\]")
+            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT|WEATHER_SET)\s*:[^\]]*\]")
                 .expect("valid regex")
         });
         let remark = strip_re
@@ -2089,8 +2495,18 @@ impl ChatService {
         let repeated_phrases = extract_recent_repeated_phrases(&history);
         let is_group_session =
             session_key.starts_with("group:") || session_key.starts_with("channel:");
+        let want_weather_ctx = should_inject_weather_context(raw_text, &history);
+        let current_weather_sub = if want_weather_ctx {
+            self.inner
+                .store
+                .get_weather_subscription(session_key)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
 
-        let system_prompt = self.build_system_prompt(
+        let mut system_prompt = self.build_system_prompt(
             &settings.system_prompt,
             is_group_session,
             want_reset_ctx,
@@ -2125,6 +2541,10 @@ impl ChatService {
                 && turns_since_meme >= meme_cd + 2,
             allow_draw_this_turn,
         );
+        if want_weather_ctx {
+            system_prompt
+                .push_str(&self.build_weather_policy_prompt_block(current_weather_sub.as_ref()));
+        }
 
         let effective_temp = match query_intent {
             QueryIntent::TechQA => settings.temperature.min(0.45),
@@ -2175,8 +2595,9 @@ impl ChatService {
             latency_ms: reply.latency_ms,
         });
 
+        let (text_after_weather, weather_dir) = extract_weather_set_directive(&reply.text);
         let (text_after_draw, draw_prompt, draw_is_edit) =
-            extract_draw_directive(&reply.text, allow_draw_this_turn);
+            extract_draw_directive(&text_after_weather, allow_draw_this_turn);
         let (mut stripped_text, mut chosen_meme_id, meme_search_query) = extract_meme_directive(
             &text_after_draw,
             if draw_prompt.is_empty() {
@@ -2186,6 +2607,30 @@ impl ChatService {
             },
             allow_meme_search && draw_prompt.is_empty(),
         );
+
+        let mut weather_policy_changed = false;
+        if let Some(ref wdir) = weather_dir {
+            let (_, today_str_w) = fmt_minute_time(&self.inner.tz_name, None);
+            match self.apply_weather_directive(session_key, wdir).await {
+                Ok(Some(updated)) => {
+                    weather_policy_changed = true;
+                    let summary = format_weather_policy_summary(&updated, &today_str_w);
+                    if stripped_text.is_empty() {
+                        stripped_text = format!("行，已更新天气提醒：{summary}。");
+                    } else {
+                        stripped_text = format!("{stripped_text}\n（已生效：{summary}）");
+                    }
+                }
+                Ok(None) => {}
+                Err(err_note) => {
+                    if stripped_text.is_empty() {
+                        stripped_text = err_note;
+                    } else {
+                        stripped_text = format!("{stripped_text}\n（{err_note}）");
+                    }
+                }
+            }
+        }
 
         let mut picked_meme: Option<MemeItem> =
             chosen_meme_id.and_then(|mid| meme_catalog.iter().find(|m| m.id == mid).cloned());
@@ -2326,6 +2771,7 @@ impl ChatService {
             && ephemeral_bytes.is_none()
             && draw_prompt.is_empty()
             && !want_reset_ctx
+            && !weather_policy_changed
             && turns_since_meme >= meme_cd + 3
             && !meme_catalog.is_empty()
         {

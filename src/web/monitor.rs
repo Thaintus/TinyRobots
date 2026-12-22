@@ -9,9 +9,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::info;
 
-use crate::formatter::format_local_time;
+use crate::formatter::{format_local_time, get_zone};
 use crate::models::{event_kind_label, PushTarget, TargetType, WeatherSubscription};
-use crate::weather::{format_weather_push, normalize_notify_time, normalize_weather_mode};
+use crate::store::weather::WeatherSubPatch;
+use crate::weather::{
+    format_weather_push, normalize_notify_time, normalize_paused_until, normalize_weather_mode,
+    normalize_weather_weekdays, weather_weekdays_label,
+};
 use crate::web::{require_auth, ApiError, ApiResult, WebState};
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +36,10 @@ pub struct WeatherSubWriteRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub notify_time: Option<String>,
+    #[serde(default)]
+    pub weekdays: Option<String>,
+    #[serde(default)]
+    pub paused_until: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -54,13 +62,23 @@ fn default_true() -> bool {
     true
 }
 
-fn weather_sub_with_label(w: &WeatherSubscription, labels: &HashMap<String, String>) -> Value {
+fn weather_sub_with_label(
+    w: &WeatherSubscription,
+    labels: &HashMap<String, String>,
+    today_str: &str,
+) -> Value {
     let mut v = serde_json::to_value(w).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
         obj.insert(
             "label".to_string(),
             Value::String(labels.get(&w.session_key).cloned().unwrap_or_default()),
         );
+        obj.insert(
+            "weekdays_label".to_string(),
+            Value::String(weather_weekdays_label(&w.weekdays)),
+        );
+        let paused_active = !w.paused_until.is_empty() && w.paused_until.as_str() >= today_str;
+        obj.insert("paused_active".to_string(), Value::Bool(paused_active));
     }
     v
 }
@@ -158,12 +176,16 @@ pub async fn monitor_overview(
             })
             .collect();
 
+        let today_str = Utc::now()
+            .with_timezone(&get_zone(tz))
+            .format("%Y-%m-%d")
+            .to_string();
         let weather_subs: Vec<Value> = svc
             .store
             .list_weather_subscriptions(false)
             .unwrap_or_default()
             .iter()
-            .map(|w| weather_sub_with_label(w, &session_labels))
+            .map(|w| weather_sub_with_label(w, &session_labels, &today_str))
             .collect();
 
         json!({
@@ -336,13 +358,17 @@ pub async fn list_weather_subs(
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
     let labels = state.service.store.get_session_labels().unwrap_or_default();
+    let today_str = Utc::now()
+        .with_timezone(&get_zone(&state.service.config.app.timezone))
+        .format("%Y-%m-%d")
+        .to_string();
     let subs: Vec<Value> = state
         .service
         .store
         .list_weather_subscriptions(false)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .iter()
-        .map(|w| weather_sub_with_label(w, &labels))
+        .map(|w| weather_sub_with_label(w, &labels, &today_str))
         .collect();
     Ok(Json(json!({ "subscriptions": subs })))
 }
@@ -378,6 +404,22 @@ pub async fn put_weather_sub(
         None
     };
 
+    let clean_weekdays = if let Some(ref w) = body.weekdays {
+        let norm = normalize_weather_weekdays(w)
+            .ok_or_else(|| ApiError::bad_request("推送星期格式无效，至少需选择 1 天（1-7）"))?;
+        Some(norm)
+    } else {
+        None
+    };
+
+    let clean_paused = if let Some(ref p) = body.paused_until {
+        let norm = normalize_paused_until(p)
+            .ok_or_else(|| ApiError::bad_request("暂停日期格式应为 YYYY-MM-DD 或留空"))?;
+        Some(norm)
+    } else {
+        None
+    };
+
     let updated = if let Some(q) = body
         .location_query
         .as_deref()
@@ -393,41 +435,57 @@ pub async fn put_weather_sub(
         state
             .service
             .store
-            .upsert_weather_subscription(
+            .patch_weather_subscription(
                 skey,
-                &existing.target_type,
-                &existing.target_id,
-                q,
-                &geo.display_name,
-                geo.latitude,
-                geo.longitude,
-                clean_mode.unwrap_or(&existing.mode),
-                clean_time.as_deref().unwrap_or(&existing.notify_time),
-                body.enabled.unwrap_or(existing.enabled),
+                &WeatherSubPatch {
+                    mode: clean_mode,
+                    notify_time: clean_time.as_deref(),
+                    weekdays: clean_weekdays.as_deref(),
+                    paused_until: clean_paused.as_deref(),
+                    enabled: body.enabled,
+                    location_query: Some(q),
+                    location_name: Some(&geo.display_name),
+                    latitude: Some(geo.latitude),
+                    longitude: Some(geo.longitude),
+                },
             )
             .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("未找到该会话的天气订阅"))?
     } else {
         state
             .service
             .store
-            .update_weather_subscription(
+            .patch_weather_subscription(
                 skey,
-                clean_mode,
-                clean_time.as_deref(),
-                body.enabled,
-                None,
-                None,
-                None,
-                None,
+                &WeatherSubPatch {
+                    mode: clean_mode,
+                    notify_time: clean_time.as_deref(),
+                    weekdays: clean_weekdays.as_deref(),
+                    paused_until: clean_paused.as_deref(),
+                    enabled: body.enabled,
+                    ..Default::default()
+                },
             )
             .map_err(|e| ApiError::internal(e.to_string()))?
             .ok_or_else(|| ApiError::not_found("未找到该会话的天气订阅"))?
     };
 
+    // Prevent unintended immediate push if today's notify_time has already passed
+    let local_now = Utc::now().with_timezone(&get_zone(&state.service.config.app.timezone));
+    let today_str = local_now.format("%Y-%m-%d").to_string();
+    if updated.enabled && local_now.format("%H:%M").to_string() >= updated.notify_time {
+        let _ =
+            state
+                .service
+                .store
+                .mark_weather_checked(skey, &today_str, None, &updated.last_summary);
+    }
+    let _ = existing;
+
     let labels = state.service.store.get_session_labels().unwrap_or_default();
     Ok(Json(json!({
         "ok": true,
-        "subscription": weather_sub_with_label(&updated, &labels),
+        "subscription": weather_sub_with_label(&updated, &labels, &today_str),
     })))
 }
 

@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use lru::LruCache;
 use regex::Regex;
 use reqwest::Client;
@@ -9,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::models::{collapse_whitespace, truncate_chars};
+use crate::models::{collapse_whitespace, truncate_chars, WeatherSubscription};
+
+pub const DEFAULT_WEATHER_WEEKDAYS: &str = "1,2,3,4,5,6,7";
 
 pub const OPEN_METEO_GEOCODE_URL: &str = "https://geocoding-api.open-meteo.com/v1/search";
 pub const OPEN_METEO_FORECAST_URL: &str = "https://api.open-meteo.com/v1/forecast";
@@ -676,6 +679,235 @@ pub fn weather_mode_label(mode: &str) -> &str {
         "rain_snow" => "仅雨雪提醒",
         other => other,
     }
+}
+
+fn parse_single_weekday_token(tok: &str) -> Option<u8> {
+    let clean = tok
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("每个")
+        .trim_start_matches('每')
+        .trim_start_matches("星期")
+        .trim_start_matches("礼拜")
+        .trim_start_matches('周')
+        .to_string();
+    match clean.as_str() {
+        "1" | "一" | "mon" | "monday" => Some(1),
+        "2" | "二" | "tue" | "tues" | "tuesday" => Some(2),
+        "3" | "三" | "wed" | "wednesday" => Some(3),
+        "4" | "四" | "thu" | "thur" | "thurs" | "thursday" => Some(4),
+        "5" | "五" | "fri" | "friday" => Some(5),
+        "6" | "六" | "sat" | "saturday" => Some(6),
+        "7" | "0" | "日" | "天" | "sun" | "sunday" => Some(7),
+        _ => None,
+    }
+}
+
+fn parse_weekday_flags(raw: &str) -> Option<[bool; 8]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let mut flags = [false; 8];
+    match low.as_str() {
+        "all" | "everyday" | "every_day" | "daily" | "1-7" | "1~7" | "每天" | "每日" | "天天"
+        | "全周" | "周一到周日" | "周一至周日" | "周一到周天" | "周一至周天" =>
+        {
+            for f in &mut flags[1..=7] {
+                *f = true;
+            }
+            return Some(flags);
+        }
+        "weekdays" | "weekday" | "workdays" | "workday" | "mon-fri" | "1-5" | "1~5" | "工作日"
+        | "仅工作日" | "周一到周五" | "周一至周五" | "周末不发" | "周末除外" =>
+        {
+            for f in &mut flags[1..=5] {
+                *f = true;
+            }
+            return Some(flags);
+        }
+        "weekends" | "weekend" | "sat-sun" | "6-7" | "6~7" | "周末" | "仅周末" | "双休日"
+        | "周六周日" | "周六周天" | "周六日" => {
+            flags[6] = true;
+            flags[7] = true;
+            return Some(flags);
+        }
+        _ => {}
+    }
+
+    let normalized = low
+        .replace(['，', '、', ';', '；', '|', '/'], ",")
+        .replace(['～', '至', '到'], "-");
+    let mut any = false;
+    for part in normalized.split(|c: char| c == ',' || c.is_whitespace()) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((lhs, rhs)) = p.split_once('-') {
+            if let (Some(a), Some(b)) = (
+                parse_single_weekday_token(lhs),
+                parse_single_weekday_token(rhs),
+            ) {
+                if a <= b {
+                    for d in a..=b {
+                        flags[d as usize] = true;
+                    }
+                } else {
+                    for d in a..=7 {
+                        flags[d as usize] = true;
+                    }
+                    for d in 1..=b {
+                        flags[d as usize] = true;
+                    }
+                }
+                any = true;
+                continue;
+            }
+        }
+        if let Some(d) = parse_single_weekday_token(p) {
+            flags[d as usize] = true;
+            any = true;
+            continue;
+        }
+        // Compact Chinese shorthand like "周一三五" or "周六日"
+        let stripped = p
+            .trim_start_matches('每')
+            .trim_start_matches("星期")
+            .trim_start_matches("礼拜")
+            .trim_start_matches('周');
+        if stripped.chars().count() >= 2
+            && stripped
+                .chars()
+                .all(|ch| matches!(ch, '一' | '二' | '三' | '四' | '五' | '六' | '日' | '天'))
+        {
+            for ch in stripped.chars() {
+                let mut buf = [0u8; 4];
+                if let Some(d) = parse_single_weekday_token(ch.encode_utf8(&mut buf)) {
+                    flags[d as usize] = true;
+                    any = true;
+                }
+            }
+            continue;
+        }
+        // Unknown token invalidates the whole specification so bogus strings never silently pass
+        return None;
+    }
+
+    if any {
+        Some(flags)
+    } else {
+        None
+    }
+}
+
+/// Normalize a weekday specification (1=Mon..7=Sun) into canonical `"1,2,3,4,5"` form.
+pub fn normalize_weather_weekdays(raw: &str) -> Option<String> {
+    let flags = parse_weekday_flags(raw)?;
+    let mut parts = Vec::with_capacity(7);
+    for d in 1..=7u8 {
+        if flags[d as usize] {
+            parts.push(d.to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Parse explicit weekday tokens for `/weather` CLI command (excludes `"每天"` / `"每日"` / `"daily"`
+/// so those remain mode tokens unless written as `"全周"` / `"工作日"` / `"仅周末"` / `"周一三五"`).
+pub fn parse_weather_cmd_weekdays(tok: &str) -> Option<String> {
+    let low = tok.trim().to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "daily" | "all" | "everyday" | "每天" | "每日" | "天天" | "全部"
+    ) {
+        return None;
+    }
+    normalize_weather_weekdays(tok)
+}
+
+/// Check if a subscription's `weekdays` allows pushing on `weekday`.
+/// Empty or malformed values default to `true` (every day) for backward compatibility.
+pub fn weather_weekdays_contains(weekdays: &str, weekday: chrono::Weekday) -> bool {
+    let Some(flags) = parse_weekday_flags(weekdays) else {
+        return true;
+    };
+    let idx = weekday.number_from_monday() as usize;
+    flags.get(idx).copied().unwrap_or(true)
+}
+
+pub fn weather_weekdays_label(weekdays: &str) -> String {
+    const NAMES: [&str; 8] = ["", "一", "二", "三", "四", "五", "六", "日"];
+    let Some(flags) = parse_weekday_flags(weekdays) else {
+        return "每天".to_string();
+    };
+    let days: Vec<usize> = (1..=7).filter(|&d| flags[d]).collect();
+    match days.as_slice() {
+        [] | [1, 2, 3, 4, 5, 6, 7] => "每天".to_string(),
+        [1, 2, 3, 4, 5] => "工作日".to_string(),
+        [6, 7] => "仅周末".to_string(),
+        _ if days.len() == 6 => {
+            let missing = (1..=7).find(|&d| !flags[d]).unwrap_or(7);
+            format!("除周{}外每天", NAMES[missing])
+        }
+        _ if days.len() >= 3 && (days[days.len() - 1] - days[0] + 1 == days.len()) => {
+            format!("周{}至周{}", NAMES[days[0]], NAMES[days[days.len() - 1]])
+        }
+        _ => {
+            let joined: Vec<&str> = days.iter().map(|&d| NAMES[d]).collect();
+            format!("周{}", joined.join("、"))
+        }
+    }
+}
+
+/// Normalize `paused_until`: empty / `"none"` / `"clear"` -> `Some("")`, valid `"YYYY-MM-DD"` -> `Some(date)`.
+pub fn normalize_paused_until(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "none" | "null" | "clear" | "off" | "无" | "取消" | "恢复"
+        )
+    {
+        return Some(String::new());
+    }
+    let dt = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+    Some(dt.format("%Y-%m-%d").to_string())
+}
+
+/// Concise human-readable summary of a weather subscription's active policy.
+pub fn format_weather_policy_summary(sub: &WeatherSubscription, today_str: &str) -> String {
+    if !sub.enabled {
+        return format!("{} 天气提醒已关闭", sub.location_name);
+    }
+    let days_lbl = weather_weekdays_label(&sub.weekdays);
+    let mode_lbl = if sub.mode == "daily" {
+        if days_lbl == "每天" {
+            "每天提醒"
+        } else {
+            "定时播报"
+        }
+    } else {
+        "仅雨雪提醒"
+    };
+    let schedule = if sub.mode == "daily" && days_lbl == "每天" {
+        format!("{} · 每天 {}", mode_lbl, sub.notify_time)
+    } else {
+        format!("{} · {} {}", mode_lbl, days_lbl, sub.notify_time)
+    };
+    let pause_part = if !sub.paused_until.is_empty()
+        && (today_str.is_empty() || sub.paused_until.as_str() >= today_str)
+    {
+        format!(" · 暂停至 {}（含当天）", sub.paused_until)
+    } else {
+        String::new()
+    };
+    format!("{} · {schedule}{pause_part}", sub.location_name)
 }
 
 pub fn normalize_weather_mode(raw: &str) -> Option<&'static str> {

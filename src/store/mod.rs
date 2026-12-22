@@ -388,6 +388,8 @@ impl Store {
                 longitude REAL NOT NULL,
                 mode TEXT NOT NULL DEFAULT 'rain_snow',
                 notify_time TEXT NOT NULL DEFAULT '07:30',
+                weekdays TEXT NOT NULL DEFAULT '1,2,3,4,5,6,7',
+                paused_until TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_notified_date TEXT NOT NULL DEFAULT '',
                 last_checked_date TEXT NOT NULL DEFAULT '',
@@ -484,6 +486,18 @@ impl Store {
             ("last_quota_json", "ALTER TABLE llm_providers ADD COLUMN last_quota_json TEXT NOT NULL DEFAULT ''"),
         ];
         Self::apply_additive_migrations(conn, "llm_providers", prov_migrations)?;
+
+        let weather_migrations: &[(&str, &str)] = &[
+            (
+                "weekdays",
+                "ALTER TABLE weather_subscriptions ADD COLUMN weekdays TEXT NOT NULL DEFAULT '1,2,3,4,5,6,7'",
+            ),
+            (
+                "paused_until",
+                "ALTER TABLE weather_subscriptions ADD COLUMN paused_until TEXT NOT NULL DEFAULT ''",
+            ),
+        ];
+        Self::apply_additive_migrations(conn, "weather_subscriptions", weather_migrations)?;
 
         // Native SQLite FTS5 trigram index for L3 on-demand history recall
         let fts_enabled = match conn.execute_batch(

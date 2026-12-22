@@ -313,6 +313,10 @@ export interface WeatherSubItem {
   longitude: number;
   mode: 'daily' | 'rain_snow';
   notify_time: string;
+  weekdays: string;
+  weekdays_label?: string;
+  paused_until: string;
+  paused_active?: boolean;
   enabled: boolean;
   last_notified_date: string;
   last_checked_date: string;

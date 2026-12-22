@@ -25,9 +25,10 @@ use crate::media::{
 use crate::models::{truncate_chars, Product, PushTarget, TargetType};
 use crate::qq::crypto::constant_time_equals;
 use crate::service::MonitorService;
+use crate::store::weather::WeatherSubPatch;
 use crate::weather::{
-    format_weather_reply, normalize_notify_time, normalize_weather_mode, summarize_day,
-    weather_mode_label,
+    format_weather_policy_summary, format_weather_reply, normalize_notify_time,
+    normalize_weather_mode, parse_weather_cmd_weekdays, summarize_day,
 };
 
 const CHUNK_MAX_LEN: usize = 950;
@@ -103,7 +104,7 @@ pub const HELP_TEXT: &str = concat!(
     "• /model [名称或模型ID] — 查看或切换当前模型\n",
     "• /save [标签] — 收藏表情包到斗图库（带图或发图后 3 分钟内发）\n",
     "• /draw <描述> — AI 画图（带图或发图后 3 分钟内发 /edit 可改图）\n",
-    "• /weather <地址> [每天|仅雨雪] [HH:MM] — 开启/查询天气提醒\n",
+    "• /weather <地址> [每天|仅雨雪] [工作日|仅周末] [HH:MM] — 开启/查询天气提醒（也可直接聊天口语调整）\n",
     "• /checkin [on|off|状态] — 开启/关闭基于日记的克制主动惦记\n",
     "• /nick <昵称> — 群聊中设置自己的专属称呼（群聊认人）\n",
     "• /clear — 清空当前对话记忆（开启新对话）\n",
@@ -1531,36 +1532,39 @@ impl CommandHandler {
             let Some(sub) = existing else {
                 return "还没绑定过城市呢，直接发 /weather 城市名（如 /weather 烟台莱山区）就能开启。".to_string();
             };
-            let _ = self.service.store.update_weather_subscription(
-                session_key,
-                None,
-                None,
-                Some(true),
-                None,
-                None,
-                None,
-                None,
-            );
+            let updated = self
+                .service
+                .store
+                .patch_weather_subscription(
+                    session_key,
+                    &WeatherSubPatch {
+                        enabled: Some(true),
+                        paused_until: Some(""),
+                        ..Default::default()
+                    },
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(sub);
             let local_now = Utc::now().with_timezone(&get_zone(tz_name));
-            if local_now.format("%H:%M").to_string() >= sub.notify_time {
-                let today_str = local_now.format("%Y-%m-%d").to_string();
+            let today_str = local_now.format("%Y-%m-%d").to_string();
+            if local_now.format("%H:%M").to_string() >= updated.notify_time {
                 let _ = self.service.store.mark_weather_checked(
                     session_key,
                     &today_str,
                     None,
-                    &sub.last_summary,
+                    &updated.last_summary,
                 );
             }
             return format!(
-                "好嘞，{} 的天气提醒已重新开启（{}，每天 {}）。",
-                sub.location_name,
-                weather_mode_label(&sub.mode),
-                sub.notify_time
+                "好嘞，天气提醒已重新开启：{}。",
+                format_weather_policy_summary(&updated, &today_str)
             );
         }
 
-        // Parse arbitrary combo of [location] + [mode] + [time]
+        // Parse arbitrary combo of [location] + [mode] + [weekdays] + [time]
         let mut parsed_mode: Option<&'static str> = None;
+        let mut parsed_weekdays: Option<String> = None;
         let mut parsed_time: Option<String> = None;
         let mut loc_parts: Vec<String> = Vec::new();
         for tok in clean.split(|c: char| c.is_whitespace() || c == '+') {
@@ -1571,6 +1575,12 @@ impl CommandHandler {
             if parsed_mode.is_none() {
                 if let Some(m) = normalize_weather_mode(t) {
                     parsed_mode = Some(m);
+                    continue;
+                }
+            }
+            if parsed_weekdays.is_none() {
+                if let Some(wd) = parse_weather_cmd_weekdays(t) {
+                    parsed_weekdays = Some(wd);
                     continue;
                 }
             }
@@ -1588,19 +1598,19 @@ impl CommandHandler {
             let Some(sub) = existing else {
                 return "请先告诉我城市或区名哦，例如：/weather 深圳南山区 每天 07:30".to_string();
             };
-            if let Ok(Some(updated)) = self.service.store.update_weather_subscription(
+            if let Ok(Some(updated)) = self.service.store.patch_weather_subscription(
                 session_key,
-                parsed_mode,
-                parsed_time.as_deref(),
-                Some(true),
-                None,
-                None,
-                None,
-                None,
+                &WeatherSubPatch {
+                    mode: parsed_mode,
+                    notify_time: parsed_time.as_deref(),
+                    weekdays: parsed_weekdays.as_deref(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
             ) {
                 let local_now = Utc::now().with_timezone(&get_zone(tz_name));
+                let today_str = local_now.format("%Y-%m-%d").to_string();
                 if local_now.format("%H:%M").to_string() >= updated.notify_time {
-                    let today_str = local_now.format("%Y-%m-%d").to_string();
                     let _ = self.service.store.mark_weather_checked(
                         session_key,
                         &today_str,
@@ -1609,10 +1619,8 @@ impl CommandHandler {
                     );
                 }
                 return format!(
-                    "已更新 {} 天气提醒：{} · 每天 {}。",
-                    updated.location_name,
-                    weather_mode_label(&updated.mode),
-                    updated.notify_time
+                    "已更新天气提醒：{}。",
+                    format_weather_policy_summary(&updated, &today_str)
                 );
             }
             return format!("更新 {} 天气提醒失败。", sub.location_name);
@@ -1640,7 +1648,7 @@ impl CommandHandler {
             .or_else(|| existing.as_ref().map(|e| e.notify_time.clone()))
             .unwrap_or_else(|| "07:30".to_string());
 
-        let sub = match self.service.store.upsert_weather_subscription(
+        let mut sub = match self.service.store.upsert_weather_subscription(
             session_key,
             target.target_type.as_str(),
             &target.target_id,
@@ -1655,6 +1663,17 @@ impl CommandHandler {
             Ok(s) => s,
             Err(e) => return format!("保存天气订阅失败：{e}"),
         };
+        if let Some(ref wd) = parsed_weekdays {
+            if let Ok(Some(patched)) = self.service.store.patch_weather_subscription(
+                session_key,
+                &WeatherSubPatch {
+                    weekdays: Some(wd.as_str()),
+                    ..Default::default()
+                },
+            ) {
+                sub = patched;
+            }
+        }
 
         // Prevent duplicate push today if setup happens after notify_time
         let local_now = Utc::now().with_timezone(&get_zone(tz_name));
