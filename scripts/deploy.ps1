@@ -21,6 +21,15 @@ function Convert-ToWslPath([string]$winPath) {
     throw "Unsupported Windows path for WSL conversion: $winPath"
 }
 
+function Format-BashSingleQuoted([string]$val) {
+    return "'" + ($val -replace "'", "'""'""'") + "'"
+}
+
+function Convert-ToUtf8LfBase64([string]$scriptText) {
+    $lf = $scriptText -replace "`r`n", "`n"
+    return [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($lf))
+}
+
 $wslRepo = Convert-ToWslPath $repoRoot
 $localGz = Join-Path ([System.IO.Path]::GetTempPath()) ("tinyrobots-deploy-{0}.bin.gz" -f [guid]::NewGuid().ToString("N").Substring(0, 8))
 $wslGz = Convert-ToWslPath $localGz
@@ -50,11 +59,8 @@ try {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     Write-Host "[2/3] Compiling static Linux musl binary in WSL2 ($WslDistro)..." -ForegroundColor Cyan
 
-    $wslBuildScript = @'
+    $wslBuildBody = @'
 set -euo pipefail
-REPO_DIR="$1"
-OUT_GZ="$2"
-
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v cargo >/dev/null 2>&1; then
   echo "ERROR: cargo not found in WSL ($HOME/.cargo/bin). Install rustup first." >&2
@@ -87,7 +93,8 @@ gzip -c -6 "$BIN" > "$OUT_GZ"
 ls -lh "$OUT_GZ"
 '@
 
-    ($wslBuildScript -replace "`r`n", "`n") | wsl -d $WslDistro -- bash -s -- $wslRepo $wslGz
+    $wslFull = "REPO_DIR=$(Format-BashSingleQuoted $wslRepo)`nOUT_GZ=$(Format-BashSingleQuoted $wslGz)`n$wslBuildBody"
+    (Convert-ToUtf8LfBase64 $wslFull) | wsl -d $WslDistro -- sh -c 'base64 -d | bash'
     if ($LASTEXITCODE -ne 0) { throw "WSL musl build failed (exit $LASTEXITCODE)" }
     if (-not (Test-Path $localGz)) { throw "Compressed binary not found at $localGz" }
     Write-Host ("      Rust musl binary built & compressed in {0:N1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
@@ -101,12 +108,8 @@ ls -lh "$OUT_GZ"
     if ($LASTEXITCODE -ne 0) { throw "scp upload to $RemoteHost failed (exit $LASTEXITCODE)" }
 
     $skipGitFlag = if ($SkipGitPull) { "1" } else { "0" }
-    $remoteScript = @'
+    $remoteBody = @'
 set -euo pipefail
-REMOTE_DIR="$1"
-REMOTE_GZ="$2"
-SKIP_GIT="$3"
-
 STAGE="$(mktemp -d /tmp/tinyrobots-prebuilt.XXXXXX)"
 cleanup() {
   rm -rf "$STAGE" "$REMOTE_GZ"
@@ -135,7 +138,8 @@ docker logs --tail 8 tinyrobots
 docker image prune -f >/dev/null 2>&1 || true
 '@
 
-    ($remoteScript -replace "`r`n", "`n") | ssh -o ConnectTimeout=10 $RemoteHost bash -s -- $RemoteDir $remoteGz $skipGitFlag
+    $remoteFull = "REMOTE_DIR=$(Format-BashSingleQuoted $RemoteDir)`nREMOTE_GZ=$(Format-BashSingleQuoted $remoteGz)`nSKIP_GIT=$(Format-BashSingleQuoted $skipGitFlag)`n$remoteBody"
+    (Convert-ToUtf8LfBase64 $remoteFull) | ssh -o ConnectTimeout=10 $RemoteHost "base64 -d | bash"
     if ($LASTEXITCODE -ne 0) { throw "Remote deploy on $RemoteHost failed (exit $LASTEXITCODE)" }
 
     Write-Host ("      Upload + restart finished in {0:N1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
