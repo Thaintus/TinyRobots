@@ -533,6 +533,10 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
         // Monitor Overview & Weather Subscriptions
         .route("/api/monitor/overview", get(monitor::monitor_overview))
         .route(
+            "/api/monitor/sources/order",
+            put(monitor::save_monitor_sources_order),
+        )
+        .route(
             "/api/monitor/sources/{source_name}",
             patch(monitor::toggle_monitor_source),
         )

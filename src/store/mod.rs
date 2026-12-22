@@ -581,6 +581,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_meta(&self, key: &str) -> StoreResult<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM app_meta WHERE key = ?", params![key])?;
+        Ok(())
+    }
+
     pub fn get_or_create_meta(
         &self,
         key: &str,

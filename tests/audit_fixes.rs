@@ -1343,3 +1343,146 @@ async fn test_natural_language_weather_policy_weekdays_pause_and_scheduler() {
     assert_eq!(sub3.weekdays, "1,2,3,4,5,6,7");
     assert_eq!(sub3.paused_until, "");
 }
+
+#[tokio::test]
+async fn test_monitor_source_order_persistence_and_reset() {
+    use tinyrobots::config::SourceConfig;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_config(&tmp);
+    cfg.sources = vec![
+        SourceConfig {
+            name: "src_a".into(),
+            label: "Source A".into(),
+            source_type: "rss".into(),
+            tier: Tier::Official,
+            enabled: true,
+            interval_seconds: 60,
+            url: "https://example.invalid/a".into(),
+            options: Default::default(),
+        },
+        SourceConfig {
+            name: "src_b".into(),
+            label: "Source B".into(),
+            source_type: "rss".into(),
+            tier: Tier::Community,
+            enabled: false,
+            interval_seconds: 120,
+            url: "https://example.invalid/b".into(),
+            options: Default::default(),
+        },
+        SourceConfig {
+            name: "src_c".into(),
+            label: "Source C".into(),
+            source_type: "rss".into(),
+            tier: Tier::Official,
+            enabled: true,
+            interval_seconds: 180,
+            url: "https://example.invalid/c".into(),
+            options: Default::default(),
+        },
+    ];
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let qq = Arc::new(tinyrobots::qq::client::QQBotClient::new(
+        cfg.qq.clone(),
+        cfg.app.timezone.clone(),
+    ));
+    let weather = Arc::new(WeatherClient::new(http.clone()));
+    let remote_memes = Arc::new(RemoteMemeClient::new(http.clone()));
+    let llm = Arc::new(LLMClient::for_tests(http.clone(), http.clone()));
+    let chat = Arc::new(ChatService::new(
+        store.clone(),
+        llm,
+        Some(remote_memes.clone()),
+        "Asia/Shanghai",
+    ));
+    let svc = Arc::new(MonitorService::with_components(
+        cfg,
+        store.clone(),
+        http.clone(),
+        qq,
+        weather,
+        remote_memes,
+        chat,
+    ));
+    let base = spawn_server(create_web_app(svc, false)).await;
+
+    // 1. Unauthenticated PUT rejected with 401
+    let unauth = http
+        .put(format!("{base}/api/monitor/sources/order"))
+        .json(&json!({"order": ["src_c", "src_a", "src_b"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Default overview order matches config order
+    let ov0: Value = http
+        .get(format!("{base}/api/monitor/overview"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names0: Vec<&str> = ov0["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names0, vec!["src_a", "src_b", "src_c"]);
+    assert_eq!(ov0["source_order_custom"], Value::Bool(false));
+
+    // 3. Save custom order (including duplicates & unknown names -> sanitized + missing appended)
+    let put_res: Value = http
+        .put(format!("{base}/api/monitor/sources/order"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({"order": ["unknown_x", "src_c", "src_c", "src_a"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_res["ok"], Value::Bool(true));
+    assert_eq!(put_res["source_order_custom"], Value::Bool(true));
+    assert_eq!(put_res["order"], json!(["src_c", "src_a", "src_b"]));
+
+    // 4. Subsequent overview reflects persisted custom order
+    let ov1: Value = http
+        .get(format!("{base}/api/monitor/overview"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names1: Vec<&str> = ov1["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names1, vec!["src_c", "src_a", "src_b"]);
+    assert_eq!(ov1["source_order_custom"], Value::Bool(true));
+
+    // 5. Empty order resets back to default config order
+    let reset_res: Value = http
+        .put(format!("{base}/api/monitor/sources/order"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({"order": []}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_res["ok"], Value::Bool(true));
+    assert_eq!(reset_res["source_order_custom"], Value::Bool(false));
+    assert_eq!(reset_res["order"], json!(["src_a", "src_b", "src_c"]));
+    assert!(store.get_source_order().unwrap().is_empty());
+}

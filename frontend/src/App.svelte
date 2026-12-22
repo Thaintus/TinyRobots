@@ -156,6 +156,31 @@
     dailyState = next;
   }
 
+  function applyMonitorSourcesOrder(order: string[], custom: boolean) {
+    if (!overview) return;
+    const byName = new Map(overview.sources.map((s) => [s.name, s]));
+    const seen = new Set<string>();
+    const nextSources = [];
+    for (const name of order) {
+      const item = byName.get(name);
+      if (item && !seen.has(name)) {
+        seen.add(name);
+        nextSources.push(item);
+      }
+    }
+    for (const item of overview.sources) {
+      if (!seen.has(item.name)) {
+        seen.add(item.name);
+        nextSources.push(item);
+      }
+    }
+    overview = {
+      ...overview,
+      sources: nextSources,
+      source_order_custom: custom,
+    };
+  }
+
   async function refreshAll() {
     if (!authenticated) return;
     refreshing = true;
@@ -504,7 +529,11 @@
       {#if visitedTabs.monitor}
         <div class:hidden={activeTab !== 'monitor'}>
           {#if overview}
-            <MonitorTab {overview} onrefresh={refreshMonitor} />
+            <MonitorTab
+              {overview}
+              onrefresh={refreshMonitor}
+              onsourcesReordered={applyMonitorSourcesOrder}
+            />
           {:else}
             <div class="rounded-2xl border border-slate-800 bg-[#0d1629]/80 p-10 text-center text-xs text-slate-400">
               <p>{refreshing ? '正在加载监控概览…' : loadError || '未能加载监控概览'}</p>

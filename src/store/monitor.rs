@@ -209,6 +209,27 @@ impl Store {
         Ok(())
     }
 
+    // -------------------- Source Display Order --------------------
+
+    pub fn get_source_order(&self) -> StoreResult<Vec<String>> {
+        let Some(raw) = self.get_meta("monitor_sources_order")? else {
+            return Ok(Vec::new());
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default())
+    }
+
+    pub fn set_source_order(&self, order: &[String]) -> StoreResult<()> {
+        if order.is_empty() {
+            return self.delete_meta("monitor_sources_order");
+        }
+        let serialized = serde_json::to_string(order).unwrap_or_else(|_| "[]".to_string());
+        self.set_meta("monitor_sources_order", &serialized)
+    }
+
     // -------------------- Seen Events & Cross-Source Deduplication --------------------
 
     pub fn has_fingerprint(&self, fingerprint: &str) -> StoreResult<bool> {

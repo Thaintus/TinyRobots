@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { flip } from 'svelte/animate';
   import CustomSelect from './ui/CustomSelect.svelte';
   import Modal from './ui/Modal.svelte';
   import Switch from './ui/Switch.svelte';
   import {
     deleteWeatherSub,
+    saveMonitorSourcesOrder,
     testMonitorSource,
     testWeatherSub,
     toggleMonitorSource,
@@ -13,14 +15,21 @@
   } from '../lib/api';
   import { safeExternalUrl, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
-  import type { MonitorOverview, SourceTestResult, WeatherSubItem } from '../lib/types';
+  import type {
+    MonitorOverview,
+    MonitorSource,
+    SourceTestResult,
+    WeatherSubItem,
+  } from '../lib/types';
 
   let {
     overview,
     onrefresh,
+    onsourcesReordered,
   }: {
     overview: MonitorOverview;
     onrefresh: () => Promise<void> | void;
+    onsourcesReordered?: (order: string[], custom: boolean) => void;
   } = $props();
 
   let checking = $state(false);
@@ -28,6 +37,413 @@
   let testingSourceName = $state<string | null>(null);
   let sourceBusy = $state<Record<string, boolean>>({});
   let sourceTestModal = $state<SourceTestResult | null>(null);
+
+  // Long-press drag-and-drop reorder state for monitor sources
+  const LONG_PRESS_MS = 280;
+  const MOVE_CANCEL_PX = 8;
+  const SWAP_HYSTERESIS_PX = 16;
+
+  let sourceGridEl = $state<HTMLDivElement | null>(null);
+  let pendingOrder = $state<string[] | null>(null);
+  let orderSaving = $state(false);
+  let pressingName = $state<string | null>(null);
+  let draggingName = $state<string | null>(null);
+  let dragCardPos = $state({ x: 0, y: 0, width: 0, height: 0 });
+
+  let saveSeq = 0;
+  let pressTimer: ReturnType<typeof setTimeout> | null = null;
+  let activePointerId: number | null = null;
+  let activeCardEl: HTMLElement | null = null;
+  let pressStartX = 0;
+  let pressStartY = 0;
+  let pointerClientX = 0;
+  let pointerClientY = 0;
+  let grabOffsetX = 0;
+  let grabOffsetY = 0;
+  let preDragOrder: string[] = [];
+  let lastSwappedFromIdx: number | null = null;
+  let lastSwapX = 0;
+  let lastSwapY = 0;
+  let autoScrollRaf: number | null = null;
+  let suppressClickUntil = 0;
+  let windowListenersAttached = false;
+  let touchBlockerAttached = false;
+
+  const displayedSources = $derived.by(() => {
+    const list = overview.sources;
+    if (!pendingOrder || pendingOrder.length === 0) return list;
+    const byName = new Map(list.map((s) => [s.name, s]));
+    const out: MonitorSource[] = [];
+    const seen = new Set<string>();
+    for (const name of pendingOrder) {
+      const item = byName.get(name);
+      if (item && !seen.has(name)) {
+        seen.add(name);
+        out.push(item);
+      }
+    }
+    for (const item of list) {
+      if (!seen.has(item.name)) {
+        seen.add(item.name);
+        out.push(item);
+      }
+    }
+    return out;
+  });
+
+  const draggingSource = $derived(
+    draggingName ? displayedSources.find((s) => s.name === draggingName) ?? null : null
+  );
+
+  const isCustomOrder = $derived(Boolean(overview.source_order_custom));
+
+  function isInteractiveTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest('button, a, input, select, textarea, [role="switch"], [data-no-drag]')
+    );
+  }
+
+  function preventTouchScroll(e: TouchEvent) {
+    if (draggingName !== null && e.cancelable) {
+      e.preventDefault();
+    }
+  }
+
+  function stopAutoScroll() {
+    if (autoScrollRaf !== null) {
+      cancelAnimationFrame(autoScrollRaf);
+      autoScrollRaf = null;
+    }
+  }
+
+  function detachWindowListeners() {
+    if (windowListenersAttached) {
+      window.removeEventListener('pointermove', handleWindowPointerMove);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerCancel);
+      window.removeEventListener('keydown', handleWindowKeyDown);
+      window.removeEventListener('blur', handleWindowBlur);
+      windowListenersAttached = false;
+    }
+    if (touchBlockerAttached) {
+      window.removeEventListener('touchmove', preventTouchScroll);
+      touchBlockerAttached = false;
+    }
+  }
+
+  function attachWindowListeners() {
+    if (windowListenersAttached) return;
+    window.addEventListener('pointermove', handleWindowPointerMove);
+    window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerCancel);
+    window.addEventListener('keydown', handleWindowKeyDown);
+    window.addEventListener('blur', handleWindowBlur);
+    windowListenersAttached = true;
+  }
+
+  function teardownDragSession() {
+    if (pressTimer !== null) {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+    stopAutoScroll();
+    detachWindowListeners();
+    if (sourceGridEl && activePointerId !== null) {
+      try {
+        if (sourceGridEl.hasPointerCapture(activePointerId)) {
+          sourceGridEl.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // ignore synthetic or detached pointer capture errors
+      }
+    }
+    if (typeof document !== 'undefined') {
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    }
+    pressingName = null;
+    draggingName = null;
+    activePointerId = null;
+    activeCardEl = null;
+    lastSwappedFromIdx = null;
+  }
+
+  function updateDropTarget() {
+    if (!draggingName || !pendingOrder || !sourceGridEl) return;
+    const currentIdx = pendingOrder.indexOf(draggingName);
+    if (currentIdx === -1) return;
+
+    const gridRect = sourceGridEl.getBoundingClientRect();
+    const px = pointerClientX - gridRect.left;
+    const py = pointerClientY - gridRect.top;
+    const slots = sourceGridEl.children;
+    let targetIdx = -1;
+
+    for (let i = 0; i < slots.length; i++) {
+      if (i === currentIdx) continue;
+      const el = slots[i] as HTMLElement;
+      const left = el.offsetLeft;
+      const top = el.offsetTop;
+      if (px >= left && px <= left + el.offsetWidth && py >= top && py <= top + el.offsetHeight) {
+        targetIdx = i;
+        break;
+      }
+    }
+
+    // Allow dropping into empty trailing cells on an incomplete last row
+    if (
+      targetIdx === -1 &&
+      slots.length > 0 &&
+      px >= 0 &&
+      px <= sourceGridEl.clientWidth &&
+      py >= 0 &&
+      py <= sourceGridEl.clientHeight
+    ) {
+      const lastEl = slots[slots.length - 1] as HTMLElement;
+      if (py >= lastEl.offsetTop && px > lastEl.offsetLeft + lastEl.offsetWidth) {
+        targetIdx = slots.length - 1;
+      }
+    }
+
+    if (targetIdx === -1 || targetIdx === currentIdx) return;
+
+    if (targetIdx === lastSwappedFromIdx) {
+      const movedSinceSwap = Math.hypot(pointerClientX - lastSwapX, pointerClientY - lastSwapY);
+      if (movedSinceSwap < SWAP_HYSTERESIS_PX) return;
+    }
+
+    const next = [...pendingOrder];
+    const [moved] = next.splice(currentIdx, 1);
+    next.splice(targetIdx, 0, moved);
+    pendingOrder = next;
+    lastSwappedFromIdx = currentIdx;
+    lastSwapX = pointerClientX;
+    lastSwapY = pointerClientY;
+  }
+
+  function runAutoScrollStep() {
+    if (!draggingName) {
+      autoScrollRaf = null;
+      return;
+    }
+    const topZone = 96;
+    const bottomZone = 76;
+    const vh = window.innerHeight;
+    let dy = 0;
+    if (pointerClientY < topZone) {
+      dy = -Math.ceil(((topZone - pointerClientY) / topZone) * 12);
+    } else if (pointerClientY > vh - bottomZone) {
+      dy = Math.ceil(((pointerClientY - (vh - bottomZone)) / bottomZone) * 12);
+    }
+    if (dy !== 0) {
+      window.scrollBy(0, dy);
+      updateDropTarget();
+      autoScrollRaf = requestAnimationFrame(runAutoScrollStep);
+    } else {
+      autoScrollRaf = null;
+    }
+  }
+
+  function maybeStartAutoScroll() {
+    if (!draggingName || autoScrollRaf !== null) return;
+    const vh = window.innerHeight;
+    if (pointerClientY < 96 || pointerClientY > vh - 76) {
+      autoScrollRaf = requestAnimationFrame(runAutoScrollStep);
+    }
+  }
+
+  function activateDrag(sourceName: string) {
+    pressTimer = null;
+    if (pressingName !== sourceName || !activeCardEl) return;
+    const rect = activeCardEl.getBoundingClientRect();
+    grabOffsetX = pointerClientX - rect.left;
+    grabOffsetY = pointerClientY - rect.top;
+    dragCardPos = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    window.getSelection?.()?.removeAllRanges();
+    preDragOrder = displayedSources.map((s) => s.name);
+    pendingOrder = [...preDragOrder];
+    lastSwappedFromIdx = null;
+    pressingName = null;
+    draggingName = sourceName;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'grabbing';
+    if (!touchBlockerAttached) {
+      window.addEventListener('touchmove', preventTouchScroll, { passive: false });
+      touchBlockerAttached = true;
+    }
+    try {
+      if (sourceGridEl && activePointerId !== null) {
+        sourceGridEl.setPointerCapture(activePointerId);
+      }
+    } catch {
+      // ignore if pointer capture is unsupported
+    }
+    try {
+      navigator.vibrate?.(15);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleCardPointerDown(e: PointerEvent, sourceName: string, cardEl: HTMLElement) {
+    if (displayedSources.length < 2) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (draggingName !== null || pressingName !== null) return;
+    if (isInteractiveTarget(e.target)) return;
+
+    activePointerId = e.pointerId;
+    activeCardEl = cardEl;
+    pressStartX = e.clientX;
+    pressStartY = e.clientY;
+    pointerClientX = e.clientX;
+    pointerClientY = e.clientY;
+    pressingName = sourceName;
+    attachWindowListeners();
+    pressTimer = setTimeout(() => activateDrag(sourceName), LONG_PRESS_MS);
+  }
+
+  function longPressCard(node: HTMLElement, sourceName: string) {
+    let currentName = sourceName;
+    const onDown = (e: PointerEvent) => handleCardPointerDown(e, currentName, node);
+    const onCtx = (e: MouseEvent) => handleCardContextMenu(e);
+    node.addEventListener('pointerdown', onDown);
+    node.addEventListener('contextmenu', onCtx);
+    return {
+      update(nextName: string) {
+        currentName = nextName;
+      },
+      destroy() {
+        node.removeEventListener('pointerdown', onDown);
+        node.removeEventListener('contextmenu', onCtx);
+      },
+    };
+  }
+
+  function handleWindowPointerMove(e: PointerEvent) {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    pointerClientX = e.clientX;
+    pointerClientY = e.clientY;
+
+    if (pressingName !== null && draggingName === null) {
+      const dist = Math.hypot(e.clientX - pressStartX, e.clientY - pressStartY);
+      if (dist > MOVE_CANCEL_PX) {
+        teardownDragSession();
+      }
+      return;
+    }
+
+    if (draggingName !== null) {
+      dragCardPos = {
+        ...dragCardPos,
+        x: e.clientX - grabOffsetX,
+        y: e.clientY - grabOffsetY,
+      };
+      updateDropTarget();
+      maybeStartAutoScroll();
+    }
+  }
+
+  function finishDrag(commit: boolean) {
+    const wasDragging = draggingName !== null;
+    const finalOrder = pendingOrder ? [...pendingOrder] : null;
+    const origOrder = [...preDragOrder];
+    teardownDragSession();
+
+    if (!wasDragging) return;
+    suppressClickUntil = performance.now() + 260;
+
+    if (!commit || !finalOrder) {
+      pendingOrder = null;
+      return;
+    }
+
+    const changed =
+      finalOrder.length === origOrder.length &&
+      finalOrder.some((name, idx) => name !== origOrder[idx]);
+    if (!changed) {
+      pendingOrder = null;
+      return;
+    }
+
+    void persistSourceOrder(finalOrder, false);
+  }
+
+  function handleWindowPointerUp(e: PointerEvent) {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    finishDrag(true);
+  }
+
+  function handleWindowPointerCancel(e: PointerEvent) {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    finishDrag(false);
+  }
+
+  function handleWindowKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && (draggingName !== null || pressingName !== null)) {
+      e.preventDefault();
+      finishDrag(false);
+    }
+  }
+
+  function handleWindowBlur() {
+    if (draggingName !== null || pressingName !== null) {
+      finishDrag(false);
+    }
+  }
+
+  function handleGridClickCapture(e: MouseEvent) {
+    if (performance.now() < suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  function handleCardContextMenu(e: MouseEvent) {
+    if (pressingName !== null || draggingName !== null) {
+      e.preventDefault();
+    }
+  }
+
+  async function persistSourceOrder(nextOrder: string[], isReset: boolean) {
+    const seq = ++saveSeq;
+    orderSaving = true;
+    try {
+      const res = await saveMonitorSourcesOrder(isReset ? [] : nextOrder);
+      if (seq !== saveSeq) return;
+      if (onsourcesReordered) {
+        onsourcesReordered(res.order, res.source_order_custom);
+        pendingOrder = null;
+      } else {
+        await onrefresh();
+        if (seq === saveSeq) pendingOrder = null;
+      }
+      toast.success(isReset ? '已恢复默认排序' : '数据源排序已保存');
+    } catch (err) {
+      if (seq !== saveSeq) return;
+      pendingOrder = null;
+      toast.error(err instanceof Error ? err.message : '保存排序失败');
+    } finally {
+      if (seq === saveSeq) orderSaving = false;
+    }
+  }
+
+  function handleResetSourceOrder() {
+    if (orderSaving || draggingName !== null) return;
+    pendingOrder = null;
+    void persistSourceOrder([], true);
+  }
+
+  $effect(() => {
+    return () => {
+      teardownDragSession();
+    };
+  });
 
   // Weather edit & preview state
   const WEEKDAY_ITEMS = [
@@ -210,6 +626,99 @@
   }
 </script>
 
+{#snippet sourceCardBody(s: MonitorSource, isOverlay: boolean)}
+  <div>
+    <div class="flex items-start justify-between gap-2">
+      <div class="min-w-0">
+        <div class="flex items-center gap-1.5">
+          <span class="truncate font-semibold text-slate-100">{s.label}</span>
+          <span
+            class="shrink-0 rounded px-1.5 py-0.5 text-[10px] {s.tier === 'official'
+              ? 'bg-emerald-500/15 text-emerald-300'
+              : 'bg-sky-500/15 text-sky-300'}"
+          >
+            {s.tier === 'official' ? '权威' : '社区'}
+          </span>
+        </div>
+        <div class="mt-0.5 font-mono text-[10px] text-slate-500">
+          {s.name} · {s.type} · 每 {s.interval_seconds}s
+        </div>
+      </div>
+      {#if isOverlay}
+        <span
+          class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border {s.enabled
+            ? 'border-emerald-400/50 bg-emerald-500'
+            : 'border-slate-600/80 bg-slate-800'}"
+        >
+          <span
+            class="inline-block h-3.5 w-3.5 rounded-full bg-white shadow {s.enabled
+              ? 'translate-x-[18px]'
+              : 'translate-x-[3px]'}"
+          ></span>
+        </span>
+      {:else}
+        <Switch
+          checked={s.enabled}
+          disabled={Boolean(sourceBusy[s.name])}
+          label={`切换数据源 ${s.name}`}
+          onchange={(v) => handleToggleSource(s.name, v)}
+        />
+      {/if}
+    </div>
+
+    <div class="mt-2 space-y-0.5 text-[11px] text-slate-400">
+      <div>最近检查：{s.last_checked_at || '尚未检查'}</div>
+      <div>
+        抓取 {s.last_raw_count} 条 · 累计命中 {s.total_seen} · {s.last_duration_ms}ms
+      </div>
+      {#if s.last_error}
+        <div class="mt-1 rounded-md border border-rose-500/25 bg-rose-950/30 px-2 py-1 text-rose-300 break-words">
+          {#if s.last_error.includes('Schema')}
+            <span class="mr-1 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-semibold text-amber-300">Schema 异常</span>
+          {/if}
+          异常({s.consecutive_errors}): {s.last_error}
+        </div>
+      {/if}
+    </div>
+  </div>
+
+  <div class="mt-2.5 flex items-center justify-between border-t border-slate-800/80 pt-2">
+    <span
+      class="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-slate-500"
+      title="长按卡片可拖拽调整顺序"
+    >
+      <svg
+        class="h-3 w-3 shrink-0 text-slate-600 transition-colors group-hover:text-slate-400"
+        viewBox="0 0 12 12"
+        fill="currentColor"
+        aria-hidden="true"
+      >
+        <circle cx="3.5" cy="2.5" r="1" />
+        <circle cx="8.5" cy="2.5" r="1" />
+        <circle cx="3.5" cy="6" r="1" />
+        <circle cx="8.5" cy="6" r="1" />
+        <circle cx="3.5" cy="9.5" r="1" />
+        <circle cx="8.5" cy="9.5" r="1" />
+      </svg>
+      <span class="truncate">{s.overridden ? '已手动覆盖' : '默认配置'}</span>
+    </span>
+    {#if isOverlay}
+      <span class="rounded border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-sky-300">
+        单源测试
+      </span>
+    {:else}
+      <button
+        type="button"
+        disabled={testingSourceName === s.name}
+        onclick={() => handleTestSource(s.name)}
+        class="rounded border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-sky-300 hover:bg-slate-700 disabled:opacity-50"
+      >
+        {testingSourceName === s.name ? '探测中…' : '单源测试'}
+      </button>
+    {/if}
+  </div>
+{/snippet}
+
 <div class="space-y-5">
   <!-- Control & Targets Bar -->
   <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
@@ -346,74 +855,87 @@
 
   <!-- Monitoring Sources -->
   <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
-    <div class="mb-3">
-      <h2 class="text-sm font-semibold text-slate-100">监控数据源 ({overview.sources.length})</h2>
-      <p class="text-xs text-slate-400">支持运行时动态启停（写入 SQLite 持久化覆盖）与只读单源实时探测</p>
+    <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <h2 class="text-sm font-semibold text-slate-100">监控数据源 ({displayedSources.length})</h2>
+        <p class="text-xs text-slate-400">
+          支持运行时动态启停（写入 SQLite 持久化覆盖）、单源实时探测，长按卡片可拖拽调整顺序
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        {#if draggingName}
+          <span class="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+            拖动调整顺序 · 松手保存 · Esc 取消
+          </span>
+        {:else if orderSaving}
+          <span class="text-[11px] text-slate-400">保存排序中…</span>
+        {:else if isCustomOrder}
+          <button
+            type="button"
+            onclick={handleResetSourceOrder}
+            class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+          >
+            恢复默认排序
+          </button>
+        {/if}
+      </div>
     </div>
 
-    <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-      {#each overview.sources as s (s.name)}
-        <div
-          class="flex flex-col justify-between rounded-xl border p-3 text-xs {s.enabled
-            ? 'border-slate-800 bg-[#09101f]'
-            : 'border-slate-800/60 bg-[#09101f]/50 opacity-70'}"
-        >
-          <div>
-            <div class="flex items-start justify-between gap-2">
-              <div class="min-w-0">
-                <div class="flex items-center gap-1.5">
-                  <span class="truncate font-semibold text-slate-100">{s.label}</span>
-                  <span
-                    class="shrink-0 rounded px-1.5 py-0.5 text-[10px] {s.tier === 'official'
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-sky-500/15 text-sky-300'}"
-                  >
-                    {s.tier === 'official' ? '权威' : '社区'}
-                  </span>
-                </div>
-                <div class="mt-0.5 font-mono text-[10px] text-slate-500">
-                  {s.name} · {s.type} · 每 {s.interval_seconds}s
-                </div>
+    <div
+      bind:this={sourceGridEl}
+      onclickcapture={handleGridClickCapture}
+      class="relative grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+    >
+      {#each displayedSources as s (s.name)}
+        {@const isDragged = draggingName === s.name}
+        {@const isPressing = pressingName === s.name}
+        <div animate:flip={{ duration: 180 }} class="relative h-full">
+          <div
+            use:longPressCard={s.name}
+            class="group relative flex h-full flex-col justify-between overflow-hidden rounded-xl border p-3 text-xs transition-all duration-150 {isDragged
+              ? 'border-dashed border-emerald-500/55 bg-emerald-500/[0.06]'
+              : isPressing
+                ? 'scale-[0.985] select-none border-emerald-500/60 bg-[#0d172c] ring-1 ring-emerald-500/35'
+                : s.enabled
+                  ? 'border-slate-800 bg-[#09101f] hover:border-slate-700/90'
+                  : 'border-slate-800/60 bg-[#09101f]/50 opacity-70 hover:border-slate-700/70'}"
+          >
+            {#if isDragged}
+              <div
+                class="pointer-events-none flex h-full flex-col justify-between opacity-0"
+                aria-hidden="true"
+              >
+                {@render sourceCardBody(s, true)}
               </div>
-              <Switch
-                checked={s.enabled}
-                disabled={Boolean(sourceBusy[s.name])}
-                label={`切换数据源 ${s.name}`}
-                onchange={(v) => handleToggleSource(s.name, v)}
-              />
-            </div>
-
-            <div class="mt-2 space-y-0.5 text-[11px] text-slate-400">
-              <div>最近检查：{s.last_checked_at || '尚未检查'}</div>
-              <div>
-                抓取 {s.last_raw_count} 条 · 累计命中 {s.total_seen} · {s.last_duration_ms}ms
+              <div
+                class="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] font-medium text-emerald-300/70"
+              >
+                松手放置到此处
               </div>
-              {#if s.last_error}
-                <div class="mt-1 rounded-md border border-rose-500/25 bg-rose-950/30 px-2 py-1 text-rose-300 break-words">
-                  {#if s.last_error.includes('Schema')}
-                    <span class="mr-1 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-semibold text-amber-300">Schema 异常</span>
-                  {/if}
-                  异常({s.consecutive_errors}): {s.last_error}
-                </div>
-              {/if}
-            </div>
-          </div>
+            {:else}
+              {@render sourceCardBody(s, false)}
+            {/if}
 
-          <div class="mt-2.5 flex items-center justify-between border-t border-slate-800/80 pt-2">
-            <span class="truncate text-[10px] text-slate-500">{s.overridden ? '已手动覆盖' : '默认配置'}</span>
-            <button
-              type="button"
-              disabled={testingSourceName === s.name}
-              onclick={() => handleTestSource(s.name)}
-              class="rounded border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-sky-300 hover:bg-slate-700 disabled:opacity-50"
-            >
-              {testingSourceName === s.name ? '探测中…' : '单源测试'}
-            </button>
+            {#if isPressing}
+              <div
+                class="hold-progress-bar pointer-events-none absolute inset-x-0 bottom-0 h-0.5 origin-left bg-emerald-400"
+              ></div>
+            {/if}
           </div>
         </div>
       {/each}
     </div>
   </section>
+
+  {#if draggingSource}
+    <div
+      aria-hidden="true"
+      class="pointer-events-none fixed left-0 top-0 z-50 flex flex-col justify-between rounded-xl border border-emerald-400/70 bg-[#0d182e]/95 p-3 text-xs shadow-2xl shadow-emerald-950/75 ring-2 ring-emerald-400/35 backdrop-blur-sm"
+      style="width: {dragCardPos.width}px; min-height: {dragCardPos.height}px; transform: translate3d({dragCardPos.x}px, {dragCardPos.y}px, 0) scale(1.03); will-change: transform;"
+    >
+      {@render sourceCardBody(draggingSource, true)}
+    </div>
+  {/if}
 
   <!-- Latest Reset Events -->
   <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">

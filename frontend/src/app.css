@@ -53,3 +53,16 @@ input[type="range"] {
   content-visibility: auto;
   contain-intrinsic-size: auto 72px;
 }
+
+@keyframes hold-progress-fill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.hold-progress-bar {
+  animation: hold-progress-fill 280ms linear forwards;
+}

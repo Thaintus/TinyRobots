@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::info;
 
+use crate::config::SourceConfig;
 use crate::formatter::{format_local_time, get_zone};
 use crate::models::{event_kind_label, PushTarget, TargetType, WeatherSubscription};
 use crate::store::weather::WeatherSubPatch;
@@ -21,6 +22,45 @@ use crate::web::{require_auth, ApiError, ApiResult, WebState};
 #[derive(Debug, Deserialize)]
 pub struct SourceToggleRequest {
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SourceOrderRequest {
+    #[serde(default)]
+    pub order: Vec<String>,
+}
+
+fn order_configured_sources<'a>(
+    sources: &'a [SourceConfig],
+    saved_order: &[String],
+) -> (Vec<&'a SourceConfig>, bool) {
+    if saved_order.is_empty() {
+        return (sources.iter().collect(), false);
+    }
+    let by_name: HashMap<&str, &'a SourceConfig> =
+        sources.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
+    let mut ordered: Vec<&'a SourceConfig> = Vec::with_capacity(sources.len());
+
+    for raw in saved_order {
+        let name = raw.trim();
+        if let Some(&src) = by_name.get(name) {
+            if seen.insert(src.name.as_str()) {
+                ordered.push(src);
+            }
+        }
+    }
+    for src in sources {
+        if seen.insert(src.name.as_str()) {
+            ordered.push(src);
+        }
+    }
+
+    let is_custom = ordered
+        .iter()
+        .map(|s| s.name.as_str())
+        .ne(sources.iter().map(|s| s.name.as_str()));
+    (ordered, is_custom)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -96,11 +136,12 @@ pub async fn monitor_overview(
         let active_provider = svc.store.get_active_provider().ok().flatten();
         let chat_settings = svc.store.get_chat_settings().unwrap_or_default();
         let overrides = svc.store.get_source_overrides().unwrap_or_default();
+        let saved_order = svc.store.get_source_order().unwrap_or_default();
+        let (ordered_sources, source_order_custom) =
+            order_configured_sources(&svc.config.sources, &saved_order);
 
-        let sources_out: Vec<Value> = svc
-            .config
-            .sources
-            .iter()
+        let sources_out: Vec<Value> = ordered_sources
+            .into_iter()
             .map(|src| {
                 let st = states.get(&src.name);
                 let eff_enabled = overrides.get(&src.name).copied().unwrap_or(src.enabled);
@@ -198,6 +239,7 @@ pub async fn monitor_overview(
             "chat_enabled": chat_settings.enabled,
             "active_provider": active_provider.map(|p| p.to_public_value()),
             "sources": sources_out,
+            "source_order_custom": source_order_custom,
             "latest_events": latest_events,
             "weather_subscriptions": weather_subs,
         })
@@ -238,6 +280,43 @@ pub async fn toggle_monitor_source(
         "enabled": body.enabled,
         "default_enabled": src.enabled,
         "overridden": body.enabled != src.enabled,
+    })))
+}
+
+pub async fn save_monitor_sources_order(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<SourceOrderRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    if body.order.len() > 256 {
+        return Err(ApiError::bad_request("数据源排序列表过长"));
+    }
+    let svc = state.service.clone();
+    let req_order = body.order;
+    let (canonical, is_custom) = tokio::task::spawn_blocking(move || {
+        let (ordered, is_custom) = order_configured_sources(&svc.config.sources, &req_order);
+        let canonical: Vec<String> = ordered.into_iter().map(|s| s.name.clone()).collect();
+        if is_custom {
+            svc.store.set_source_order(&canonical)?;
+        } else {
+            svc.store.set_source_order(&[])?;
+        }
+        Ok::<_, crate::store::StoreError>((canonical, is_custom))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    info!(
+        "Updated monitor source display order via web console (custom={}, count={})",
+        is_custom,
+        canonical.len()
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "order": canonical,
+        "source_order_custom": is_custom,
     })))
 }
 

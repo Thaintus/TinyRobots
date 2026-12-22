@@ -335,6 +335,7 @@ export interface MonitorOverview {
   chat_enabled: boolean;
   active_provider: ProviderPublic | null;
   sources: MonitorSource[];
+  source_order_custom?: boolean;
   latest_events: ResetEventItem[];
   weather_subscriptions: WeatherSubItem[];
 }

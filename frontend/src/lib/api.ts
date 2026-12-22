@@ -401,6 +401,12 @@ export const importRemoteMemes = (
 export const fetchMonitorOverview = () =>
   apiRequest<MonitorOverview>('/api/monitor/overview');
 
+export const saveMonitorSourcesOrder = (order: string[]) =>
+  apiRequest<{ ok: boolean; order: string[]; source_order_custom: boolean }>(
+    '/api/monitor/sources/order',
+    { method: 'PUT', body: JSON.stringify({ order }) }
+  );
+
 export const toggleMonitorSource = (name: string, enabled: boolean) =>
   apiRequest<{ ok: boolean; name: string; enabled: boolean }>(
     `/api/monitor/sources/${encodeURIComponent(name)}`,
