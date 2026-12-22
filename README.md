@@ -176,7 +176,7 @@ WEB_SSL_KEYFILE=/app/certs/privkey.pem
 <details>
 <summary><b>展开查看：低配 VPS（如 1C / 1G）极速部署方案</b></summary>
 
-项目默认已将 Release 配置调优为 `lto = false`、`codegen-units = 16`、`opt-level = "s"` 以避免小内存 VPS 触发 Swap 抖动；若希望每次部署仅耗时 **20~40 秒**，推荐直接用本机多核环境交叉编译静态 `x86_64-unknown-linux-musl` 二进制并上传封装：
+Release 默认开启了 `lto = "thin"`、`codegen-units = 1` 与 `opt-level = "s"` 以获得最小体积与最低常驻内存；若在 1 GB 内存以下的 VPS 上直接跑多阶段 Docker 构建较慢，推荐直接用本机多核环境交叉编译静态 `x86_64-unknown-linux-musl` 二进制并上传封装：
 
 ```powershell
 # Windows（前置：WSL2 Ubuntu 安装 rustup + x86_64-unknown-linux-musl 与 musl-tools）
@@ -295,7 +295,7 @@ cargo build --release
 
 ```text
 TinyRobots/
-├── Cargo.toml                # Rust 依赖与 release 平衡配置（opt-level=s + strip + codegen-units=16）
+├── Cargo.toml                # Rust 依赖与 release 极致体积优化（lto=thin + codegen-units=1 + opt-level=s + strip）
 ├── Dockerfile                # 三阶段静态构建（node:22-alpine -> rust:alpine -> alpine:3.21）
 ├── Dockerfile.prebuilt       # 预编译静态二进制极速封装镜像（配合 scripts/deploy.ps1）
 ├── scripts/deploy.ps1        # 本机 WSL2 交叉编译 + 一键秒级部署脚本
