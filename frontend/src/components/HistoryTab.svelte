@@ -283,14 +283,14 @@
 
 <!-- Unified Master-Detail Split-Pane Workspace (side-by-side from md / 768px) -->
 <section
-  class="grid grid-cols-1 overflow-hidden rounded-2xl border border-slate-800/90 bg-[#0d1629]/90 shadow-lg shadow-black/20 md:h-[calc(100vh-11.2rem)] md:min-h-[540px] md:max-h-[860px] md:grid-cols-[260px_minmax(0,1fr)] lg:grid-cols-[300px_minmax(0,1fr)]"
+  class="ui-panel grid grid-cols-1 overflow-hidden md:h-[calc(100vh-11.2rem)] md:min-h-[540px] md:max-h-[860px] md:grid-cols-[268px_minmax(0,1fr)] lg:grid-cols-[304px_minmax(0,1fr)]"
 >
   <!-- Left Sidebar: Sessions -->
-  <aside class="flex min-h-0 flex-col border-b border-slate-800/80 bg-[#0a1222]/70 md:border-b-0 md:border-r">
-    <div class="flex items-center justify-between gap-2 border-b border-slate-800/80 px-3 py-2.5">
+  <aside class="flex min-h-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-recessed)] md:border-b-0 md:border-r">
+    <div class="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
       <div class="min-w-0">
-        <h2 class="text-xs font-semibold text-slate-100">会话列表</h2>
-        <p class="text-[10px] text-slate-500">
+        <h2 class="text-xs font-semibold text-[var(--text-primary)]">会话列表</h2>
+        <p class="text-[10px] text-[var(--text-faint)]">
           {sessions.length} 个会话 · {totalMessages} 条消息
         </p>
       </div>
@@ -298,32 +298,34 @@
         type="button"
         onclick={() => void refreshHistory()}
         title="刷新会话与聊天记录"
-        class="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-800/70 px-2 py-1 text-[11px] text-slate-300 transition hover:bg-slate-700 hover:text-white"
+        class="ui-btn-secondary px-2 py-1 text-[11px]"
       >
-        <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" stroke-linecap="round" stroke-linejoin="round" />
-          <path d="M21 3v5h-5" stroke-linecap="round" stroke-linejoin="round" />
+        <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+          <path d="M21 3v5h-5" />
         </svg>
-        刷新
+        <span>刷新</span>
       </button>
     </div>
 
-    <div class="border-b border-slate-800/70 p-2">
+    <div class="border-b border-[var(--border-subtle)] p-2">
       <div class="relative">
         <input
           type="text"
           bind:value={sessionFilter}
           placeholder="筛选会话 / OpenID / 备注…"
-          class="w-full rounded-lg border border-slate-800 bg-[#080f1d] py-1.5 pl-2.5 pr-7 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/60 focus:outline-none"
+          class="ui-input w-full bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-7 text-xs"
         />
         {#if sessionFilter}
           <button
             type="button"
             onclick={() => (sessionFilter = '')}
             aria-label="清空会话筛选"
-            class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded px-1 text-xs text-slate-500 hover:text-slate-200"
+            class="ui-btn-ghost absolute right-1 top-1/2 -translate-y-1/2 rounded p-0.5"
           >
-            ×
+            <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+            </svg>
           </button>
         {/if}
       </div>
@@ -333,22 +335,20 @@
       <button
         type="button"
         onclick={() => selectSession('')}
-        class="w-full rounded-xl border px-2.5 py-2 text-left transition {selectedSessionKey === ''
-          ? 'border-emerald-500/45 bg-emerald-500/12'
-          : 'border-transparent bg-transparent hover:border-slate-800 hover:bg-[#0d172b]/80'}"
+        class="w-full cursor-pointer rounded-xl border px-2.5 py-2 text-left transition-colors duration-150 {selectedSessionKey === ''
+          ? 'border-[var(--accent-border)] bg-[var(--bg-active-row)]'
+          : 'border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface)]'}"
       >
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5">
-            <span class="rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-              全部
-            </span>
-            <span class="text-xs font-semibold text-slate-100">全部会话</span>
+            <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[10px]">全部</span>
+            <span class="text-xs font-semibold text-[var(--text-primary)]">全部会话</span>
           </div>
-          <span class="rounded-full bg-slate-800/90 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+          <span class="ui-badge ui-badge-neutral rounded-full px-2 py-0.5 text-[10px]">
             {totalMessages}
           </span>
         </div>
-        <p class="mt-1 truncate text-[11px] text-slate-400">按时间合并查看所有对话流</p>
+        <p class="mt-1 truncate text-[11px] text-[var(--text-muted)]">按时间合并查看所有对话流</p>
       </button>
 
       {#each filteredSessions as s (s.session_key)}
@@ -357,35 +357,35 @@
         <button
           type="button"
           onclick={() => selectSession(s.session_key)}
-          class="w-full rounded-xl border px-2.5 py-2 text-left transition {isSelected
-            ? 'border-emerald-500/45 bg-emerald-500/12'
-            : 'border-transparent bg-transparent hover:border-slate-800 hover:bg-[#0d172b]/80'}"
+          class="w-full cursor-pointer rounded-xl border px-2.5 py-2 text-left transition-colors duration-150 {isSelected
+            ? 'border-[var(--accent-border)] bg-[var(--bg-active-row)]'
+            : 'border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface)]'}"
         >
           <div class="flex items-center justify-between gap-1.5">
             <div class="flex min-w-0 items-center gap-1.5">
-              <span class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none {badge.cls}">
+              <span class="ui-badge shrink-0 px-1.5 py-0.5 text-[10px] leading-none {badge.cls}">
                 {badge.label}
               </span>
-              <span class="truncate text-xs font-semibold text-slate-100">
+              <span class="truncate text-xs font-semibold text-[var(--text-primary)]">
                 {s.label || shortId(s.target_id)}
               </span>
             </div>
-            <span class="shrink-0 text-[10px] tabular-nums text-slate-500">
+            <span class="shrink-0 text-[10px] tabular-nums text-[var(--text-faint)]">
               {s.last_message_local.slice(5, 16)}
             </span>
           </div>
-          <p class="mt-1 truncate text-[11px] text-slate-400">
+          <p class="mt-1 truncate text-[11px] text-[var(--text-muted)]">
             {s.last_role === 'assistant' ? '坤坤: ' : ''}{s.last_preview}
           </p>
-          <div class="mt-1.5 flex items-center justify-between gap-1 text-[10px] text-slate-500">
+          <div class="mt-1.5 flex items-center justify-between gap-1 text-[10px] text-[var(--text-faint)]">
             <span>问 {s.user_count} · 答 {s.assistant_count}</span>
             <div class="flex items-center gap-1">
               {#if s.memory_count > 0}
-                <span class="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none text-emerald-300">
+                <span class="ui-badge ui-badge-emerald rounded-full px-1.5 py-0.5 text-[10px] leading-none">
                   记 {s.memory_count}
                 </span>
               {/if}
-              <span class="rounded-full bg-slate-800/90 px-1.5 py-0.5 text-[10px] leading-none text-slate-300">
+              <span class="ui-badge ui-badge-neutral rounded-full px-1.5 py-0.5 text-[10px] leading-none">
                 {s.message_count}
               </span>
             </div>
@@ -396,15 +396,15 @@
   </aside>
 
   <!-- Right Main Panel -->
-  <div class="relative flex min-h-[460px] min-w-0 flex-col md:min-h-0">
+  <div class="relative flex min-h-[460px] min-w-0 flex-col bg-[var(--bg-surface)] md:min-h-0">
     <!-- Integrated Chat Header & Toolbar -->
-    <div class="shrink-0 space-y-2 border-b border-slate-800/80 bg-[#0c1528]/90 px-3.5 py-2.5">
+    <div class="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-4 py-2.5">
       <!-- Row 1: Session Title + Actions -->
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 flex-wrap items-center gap-2">
           {#if activeSession}
             {@const badge = sessionTypeBadge(activeSession.session_type)}
-            <span class="shrink-0 rounded border px-1.5 py-0.5 text-[10px] {badge.cls}">{badge.label}</span>
+            <span class="ui-badge shrink-0 px-1.5 py-0.5 text-[10px] {badge.cls}">{badge.label}</span>
             {#if editingLabel}
               <input
                 type="text"
@@ -418,31 +418,31 @@
                   }
                 }}
                 placeholder="输入好友备注名"
-                class="w-36 rounded-md border border-emerald-500/60 bg-[#080f1d] px-2 py-0.5 text-xs text-slate-100 focus:outline-none"
+                class="ui-input w-36 px-2 py-0.5 text-xs"
               />
               <button
                 type="button"
                 onclick={handleSaveLabel}
-                class="rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950"
+                class="ui-btn-primary px-2.5 py-0.5 text-[11px]"
               >
                 保存
               </button>
               <button
                 type="button"
                 onclick={() => (editingLabel = false)}
-                class="text-[11px] text-slate-400 hover:text-slate-200"
+                class="ui-btn-ghost px-1.5 py-0.5 text-[11px]"
               >
                 取消
               </button>
             {:else}
-              <span class="truncate text-sm font-semibold text-slate-100">
+              <span class="truncate text-sm font-semibold text-[var(--text-primary)]">
                 {activeSession.label || shortId(activeSession.target_id)}
               </span>
               <button
                 type="button"
                 onclick={() => handleCopyId(activeSession.session_key)}
                 title={`点击复制完整 ID：${activeSession.session_key}`}
-                class="rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 transition hover:bg-slate-700 hover:text-sky-300"
+                class="ui-badge ui-badge-neutral cursor-pointer px-1.5 py-0.5 font-mono text-[10px] transition-colors hover:border-[var(--tone-sky-border)] hover:text-[var(--tone-sky-text)]"
               >
                 {shortId(activeSession.target_id)}
               </button>
@@ -452,15 +452,15 @@
                   labelDraft = activeSession.label;
                   editingLabel = true;
                 }}
-                class="text-[11px] text-slate-400 hover:text-emerald-300"
+                class="cursor-pointer text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--accent-text)]"
               >
                 改备注
               </button>
             {/if}
           {:else}
-            <span class="text-sm font-semibold text-slate-100">全部会话消息</span>
+            <span class="text-sm font-semibold text-[var(--text-primary)]">全部会话消息</span>
           {/if}
-          <span class="text-[11px] text-slate-500">
+          <span class="text-[11px] text-[var(--text-faint)]">
             {messages.length} / {msgTotal} 条
           </span>
         </div>
@@ -468,7 +468,7 @@
         <button
           type="button"
           onclick={handleClearSession}
-          class="shrink-0 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 transition hover:bg-rose-500/20"
+          class="ui-btn-danger shrink-0 px-2.5 py-1 text-[11px]"
         >
           {activeSession ? '清空此会话' : '清空全部'}
         </button>
@@ -478,7 +478,7 @@
       <div class="flex flex-wrap items-center gap-2">
         <div class="relative min-w-[160px] flex-1">
           <svg
-            class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+            class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-faint)]"
             viewBox="0 0 20 20"
             fill="currentColor"
             aria-hidden="true"
@@ -499,7 +499,7 @@
               }
             }}
             placeholder="搜索聊天内容（回车查找）…"
-            class="w-full rounded-lg border border-slate-800 bg-[#080f1d] py-1 pl-8 pr-14 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/60 focus:outline-none"
+            class="ui-input w-full py-1.5 pl-8 pr-14 text-xs"
           />
           {#if searchQuery}
             <button
@@ -509,21 +509,27 @@
                 void loadMessages(false);
               }}
               aria-label="清空搜索"
-              class="absolute right-10 top-1/2 -translate-y-1/2 rounded px-1 text-xs text-slate-500 hover:text-slate-200"
+              class="ui-btn-ghost absolute right-10 top-1/2 -translate-y-1/2 rounded p-0.5"
             >
-              ×
+              <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+              </svg>
             </button>
           {/if}
           <button
             type="button"
             onclick={() => void loadMessages(false)}
-            class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700 hover:text-white"
+            class="ui-btn-secondary absolute right-1 top-1/2 -translate-y-1/2 px-2 py-0.5 text-[10px]"
           >
             搜
           </button>
         </div>
 
-        <div class="inline-flex rounded-lg border border-slate-800 bg-[#080f1d] p-0.5" role="group" aria-label="按发言角色筛选">
+        <div
+          class="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-0.5"
+          role="group"
+          aria-label="按发言角色筛选"
+        >
           {#each ROLE_FILTERS as opt (opt.value)}
             <button
               type="button"
@@ -532,9 +538,9 @@
                 roleFilter = opt.value;
                 void loadMessages(false);
               }}
-              class="rounded-md px-2.5 py-1 text-[11px] font-medium transition {roleFilter === opt.value
-                ? 'bg-emerald-500/20 text-emerald-300'
-                : 'text-slate-400 hover:text-slate-200'}"
+              class="cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium transition-all duration-150 {roleFilter === opt.value
+                ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs ring-1 ring-[var(--accent-border)]'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
             >
               {opt.label}
             </button>
@@ -546,7 +552,7 @@
     <!-- Collapsible Memory Drawer (single session; compact 1-line bar by default) -->
     {#if activeSession}
       {@const skey = activeSession?.session_key ?? ''}
-      <div class="shrink-0 border-b border-slate-800/80 px-3 py-2">
+      <div class="shrink-0 border-b border-[var(--border-subtle)] px-3.5 py-2">
         {#key skey}
           <MemoryDrawer
             sessionKey={skey}
@@ -569,15 +575,22 @@
             type="button"
             disabled={loadingMsgs}
             onclick={() => loadMessages(true)}
-            class="rounded-full border border-slate-700/80 bg-slate-800/80 px-3.5 py-1 text-[11px] text-slate-300 transition hover:border-slate-600 hover:bg-slate-700 disabled:opacity-50"
+            class="ui-btn-secondary rounded-full px-3.5 py-1 text-[11px]"
           >
-            {loadingMsgs ? '正在加载更早消息…' : '↑ 加载更早的消息'}
+            <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path
+                fill-rule="evenodd"
+                d="M10 17a.75.75 0 01-.75-.75V5.612L5.29 9.77a.75.75 0 01-1.08-1.04l5.25-5.5a.75.75 0 011.08 0l5.25 5.5a.75.75 0 11-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0110 17z"
+                clip-rule="evenodd"
+              />
+            </svg>
+            <span>{loadingMsgs ? '正在加载更早消息…' : '加载更早的消息'}</span>
           </button>
         </div>
       {/if}
 
       {#if messages.length === 0}
-        <div class="py-20 text-center text-xs text-slate-500">
+        <div class="py-20 text-center text-xs text-[var(--text-muted)]">
           {loadingMsgs ? '正在加载聊天记录…' : '暂无匹配的聊天记录'}
         </div>
       {:else}
@@ -586,20 +599,20 @@
           {@const day = m.date_local || msgDateDay(m.created_local)}
           {@const prevDay = i > 0 ? messages[i - 1].date_local || msgDateDay(messages[i - 1].created_local) : ''}
           {#if day && day !== prevDay}
-            <div class="my-2 flex items-center justify-center">
-              <span class="rounded-full border border-slate-800/90 bg-[#080f1d]/90 px-3 py-0.5 text-[10px] font-medium tabular-nums text-slate-400">
+            <div class="my-2.5 flex items-center justify-center">
+              <span class="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-recessed)] px-3 py-0.5 text-[10px] font-medium tabular-nums text-[var(--text-muted)]">
                 {day}
               </span>
             </div>
           {/if}
           <div class="cv-msg-row flex flex-col {m.role === 'user' ? 'items-end' : 'items-start'}">
             {#if !activeSession}
-              <div class="mb-1 flex items-center gap-1.5 text-[10px] text-slate-500">
+              <div class="mb-1 flex items-center gap-1.5 text-[10px] text-[var(--text-faint)]">
                 <button
                   type="button"
                   onclick={() => selectSession(m.session_key)}
                   title="点击只看此会话"
-                  class="rounded bg-slate-800/80 px-1.5 py-0.5 font-medium text-slate-300 transition hover:bg-emerald-500/20 hover:text-emerald-300"
+                  class="ui-badge ui-badge-neutral cursor-pointer px-1.5 py-0.5 font-medium transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                 >
                   {m.label || shortId(m.target_id)}
                 </button>
@@ -607,9 +620,12 @@
               </div>
             {/if}
             <div
-              class="max-w-[84%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-[13px] leading-relaxed {m.role === 'user'
-                ? 'rounded-br-md bg-emerald-500 text-slate-950'
-                : 'rounded-bl-md border border-slate-700/70 bg-[#14223b] text-slate-100'}"
+              class="max-w-[84%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-[13.5px] leading-relaxed {m.role === 'user'
+                ? 'rounded-br-md'
+                : 'rounded-bl-md border border-[var(--border-subtle)]'}"
+              style={m.role === 'user'
+                ? 'background-color: var(--accent); color: var(--accent-fg);'
+                : 'background-color: var(--bg-bubble-bot); color: var(--text-primary);'}
             >
               {m.content}
               {#each memeIds as mid (mid)}
@@ -618,12 +634,12 @@
                   alt={`表情包 #${mid}`}
                   loading="lazy"
                   decoding="async"
-                  class="mt-2 max-h-40 rounded-lg border border-slate-700/70"
+                  class="mt-2 max-h-40 rounded-lg border border-[var(--border-subtle)]"
                 />
               {/each}
             </div>
             {#if activeSession || m.model}
-              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 px-1 text-[10px] tabular-nums text-slate-500">
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 px-1 text-[10px] tabular-nums text-[var(--text-faint)]">
                 {#if activeSession}
                   <span>{m.created_local || m.time_local}</span>
                 {/if}
@@ -644,9 +660,17 @@
       <button
         type="button"
         onclick={() => scrollToBottom(true)}
-        class="absolute bottom-4 right-4 z-10 inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-[#0b1528]/95 px-3 py-1.5 text-xs font-medium text-emerald-300 shadow-lg shadow-black/40 backdrop-blur transition hover:bg-emerald-500/20"
+        class="ui-btn-accent-soft absolute bottom-4 right-4 z-10 rounded-full bg-[var(--bg-elevated)] px-3 py-1.5 text-xs backdrop-blur-md"
+        style="box-shadow: var(--shadow-float);"
       >
-        ↓ 回到最新
+        <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <path
+            fill-rule="evenodd"
+            d="M10 3a.75.75 0 01.75.75v10.638l3.96-4.158a.75.75 0 111.08 1.04l-5.25 5.5a.75.75 0 01-1.08 0l-5.25-5.5a.75.75 0 111.08-1.04l3.96 4.158V3.75A.75.75 0 0110 3z"
+            clip-rule="evenodd"
+          />
+        </svg>
+        <span>回到最新</span>
       </button>
     {/if}
   </div>

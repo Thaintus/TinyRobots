@@ -177,7 +177,6 @@
     if (arr.length === 0) return;
 
     uploading = true;
-    // Upload in chunks of 2 so 10×4MB files stay well below the 28 MiB body cap & halve JS heap peak
     const tagStr = uploadTags.trim();
     let createdCnt = 0;
     let dupCnt = 0;
@@ -444,57 +443,67 @@
 
 <div class="space-y-4">
   <!-- Header & Remote Config Bar -->
-  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
+  <section class="ui-panel p-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-wrap items-center gap-2">
+      <div
+        class="inline-flex flex-wrap gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-1"
+        role="tablist"
+        aria-label="表情包来源切换"
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={subTab === 'local'}
           onclick={() => (subTab = 'local')}
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition {subTab === 'local'
-            ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+          class="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium transition-all duration-150 {subTab === 'local'
+            ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs ring-1 ring-[var(--accent-border)]'
+            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
         >
           本地库 ({stats?.total_count ?? memes.length})
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={subTab === 'memecub'}
           onclick={() => (subTab = 'memecub')}
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition {subTab === 'memecub'
-            ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+          class="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium transition-all duration-150 {subTab === 'memecub'
+            ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs ring-1 ring-[var(--accent-border)]'
+            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
         >
           MemeCub 搜图
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={subTab === 'bqb'}
           onclick={() => {
             subTab = 'bqb';
             void ensureBqbCategories(false);
           }}
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition {subTab === 'bqb'
-            ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'}"
+          class="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium transition-all duration-150 {subTab === 'bqb'
+            ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs ring-1 ring-[var(--accent-border)]'
+            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
         >
           ChineseBQB 逛库
         </button>
       </div>
 
       {#if stats}
-        <div class="text-xs text-slate-400">
-          已启用 {stats.enabled_count} / {stats.total_count} 张（上限 {stats.max_count}） · 占用
+        <div class="text-xs text-[var(--text-muted)]">
+          已启用 <strong class="font-semibold text-[var(--text-primary)]">{stats.enabled_count}</strong> / {stats.total_count} 张（上限 {stats.max_count}） · 占用
           {formatBytes(stats.total_bytes)} / {formatBytes(stats.max_bytes)}
         </div>
       {/if}
     </div>
 
-    <div class="mt-3 flex flex-wrap items-center gap-3 border-t border-slate-800/80 pt-3 text-xs">
+    <div class="mt-3 flex flex-wrap items-center gap-3 border-t border-[var(--border-subtle)] pt-3 text-xs">
       <div class="flex items-center gap-1.5">
         <Switch bind:checked={onlineSearch} label="聊时在线搜图" />
-        <span class="text-slate-300">聊时在线直搜</span>
+        <span class="text-[var(--text-secondary)]">聊时在线直搜</span>
       </div>
       <div class="flex items-center gap-1.5">
         <Switch bind:checked={autoSaveOnline} label="在线搜到自动入库" />
-        <span class="text-slate-300">自动入本地库</span>
+        <span class="text-[var(--text-secondary)]">自动入本地库</span>
       </div>
       <input
         type="password"
@@ -503,10 +512,10 @@
         placeholder={settings.has_memecub_api_key
           ? `MemeCub Key (${settings.memecub_api_key_masked})`
           : '可选 MemeCub API Key'}
-        class="w-52 rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-1 font-mono text-xs text-slate-100 placeholder-slate-500"
+        class="ui-input w-52 px-2.5 py-1 font-mono text-xs"
       />
       {#if settings.has_memecub_api_key}
-        <label class="flex cursor-pointer items-center gap-1 text-slate-400">
+        <label class="flex cursor-pointer items-center gap-1 text-[var(--text-muted)]">
           <input type="checkbox" bind:checked={clearKey} />
           清空
         </label>
@@ -515,12 +524,12 @@
         type="button"
         disabled={savingRemoteCfg}
         onclick={handleSaveRemoteConfig}
-        class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+        class="ui-btn-accent-soft px-3 py-1 text-xs"
       >
         {savingRemoteCfg ? '保存中…' : '保存图源配置'}
       </button>
       {#if mcCooldown > 0}
-        <span class="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
+        <span class="ui-badge ui-badge-amber px-2 py-0.5 text-[11px]">
           MemeCub 冷却中 {mcCooldown}s
         </span>
       {/if}
@@ -541,28 +550,37 @@
         dragging = false;
         if (e.dataTransfer?.files) void handleFiles(e.dataTransfer.files);
       }}
-      class="rounded-2xl border-2 border-dashed p-4 transition {dragging
-        ? 'border-emerald-400 bg-emerald-950/30'
-        : 'border-slate-700/80 bg-[#0d1629]/70'}"
+      class="rounded-2xl border-2 border-dashed p-4 transition-colors duration-150 {dragging
+        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
+        : 'border-[var(--border-default)] bg-[var(--bg-surface)]'}"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="text-xs text-slate-300">
-          拖拽图片到此处、直接 <kbd class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">Ctrl+V</kbd> 粘贴，或点击选择（单次最多 10 张，单张 ≤ 4MB，SHA-256 自动去重）
+        <div class="flex items-center gap-2.5 text-xs text-[var(--text-secondary)]">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-recessed)] text-[var(--text-muted)]">
+            <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" x2="12" y1="3" y2="15" />
+            </svg>
+          </div>
+          <span>
+            拖拽图片到此处、直接
+            <kbd class="rounded border border-[var(--border-default)] bg-[var(--bg-recessed)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)]">Ctrl+V</kbd>
+            粘贴，或点击选择（单次最多 10 张，单张 ≤ 4MB，SHA-256 自动去重）
+          </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <input
             type="text"
             bind:value={uploadTags}
             placeholder="可选标签（逗号分隔）"
-            class="w-40 rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-1 text-xs text-slate-100"
+            class="ui-input w-40 px-2.5 py-1.5 text-xs"
           />
-          <label class="flex cursor-pointer items-center gap-1 text-xs text-slate-300">
+          <label class="flex cursor-pointer items-center gap-1 text-xs text-[var(--text-secondary)]">
             <input type="checkbox" bind:checked={uploadAutoTag} />
             AI 自动打标
           </label>
-          <label
-            class="cursor-pointer rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-          >
+          <label class="ui-btn-primary px-3.5 py-1.5 text-xs">
             {uploading ? '上传中…' : '选择图片上传'}
             <input
               type="file"
@@ -581,17 +599,31 @@
       </div>
     </section>
 
-    <div class="flex items-center justify-between gap-2">
-      <input
-        type="text"
-        bind:value={localFilter}
-        placeholder="按 #ID / 标签 / 文件名筛选本地表情包…"
-        class="w-72 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500"
-      />
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="relative w-full max-w-xs">
+        <svg
+          class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-faint)]"
+          viewBox="0 0 20 20"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path
+            fill-rule="evenodd"
+            d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z"
+            clip-rule="evenodd"
+          />
+        </svg>
+        <input
+          type="text"
+          bind:value={localFilter}
+          placeholder="按 #ID / 标签 / 文件名筛选本地表情包…"
+          class="ui-input w-full py-1.5 pl-8 pr-3 text-xs"
+        />
+      </div>
       <button
         type="button"
         onclick={loadLocal}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+        class="ui-btn-secondary px-3 py-1.5 text-xs"
       >
         刷新列表
       </button>
@@ -600,11 +632,11 @@
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
       {#each filteredLocal as m (m.id)}
         <article
-          class="cv-meme-card flex flex-col overflow-hidden rounded-xl border bg-[#0d1629] transition {m.enabled
-            ? 'border-slate-800'
-            : 'border-slate-800/60 opacity-60'}"
+          class="ui-panel cv-meme-card flex flex-col overflow-hidden transition-opacity duration-150 {m.enabled
+            ? ''
+            : 'opacity-60'}"
         >
-          <div class="relative flex h-36 items-center justify-center bg-[#070c18] p-2">
+          <div class="relative flex h-36 items-center justify-center bg-[var(--bg-media)] p-2">
             <img
               src={m.url}
               alt={m.tags || m.filename}
@@ -612,10 +644,10 @@
               decoding="async"
               class="max-h-full max-w-full rounded object-contain"
             />
-            <span class="absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+            <span class="absolute left-1.5 top-1.5 rounded-md bg-slate-950/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-xs">
               #{m.id}
             </span>
-            <span class="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-slate-300">
+            <span class="absolute right-1.5 top-1.5 rounded-md bg-slate-950/75 px-1.5 py-0.5 text-[10px] text-slate-100 backdrop-blur-xs">
               用 {m.use_count}
             </span>
           </div>
@@ -625,16 +657,20 @@
                 <input
                   type="text"
                   bind:value={editingTags}
-                  class="w-full rounded border border-emerald-500/60 bg-[#09101f] px-2 py-1 text-xs text-slate-100"
+                  class="ui-input w-full px-2 py-1 text-xs"
                 />
                 <div class="flex justify-end gap-1.5">
-                  <button type="button" onclick={() => (editingId = null)} class="text-[11px] text-slate-400">
+                  <button
+                    type="button"
+                    onclick={() => (editingId = null)}
+                    class="ui-btn-ghost px-1.5 py-0.5 text-[11px]"
+                  >
                     取消
                   </button>
                   <button
                     type="button"
                     onclick={() => handleSaveTags(m)}
-                    class="rounded bg-emerald-500 px-2 py-0.5 text-[11px] font-semibold text-slate-950"
+                    class="ui-btn-primary px-2 py-0.5 text-[11px]"
                   >
                     保存
                   </button>
@@ -647,14 +683,14 @@
                   editingId = m.id;
                   editingTags = m.tags;
                 }}
-                class="line-clamp-2 text-left text-[11px] text-slate-200 hover:text-emerald-300"
+                class="line-clamp-2 cursor-pointer text-left text-[11px] leading-snug text-[var(--text-secondary)] transition-colors hover:text-[var(--accent-text)]"
                 title="点击编辑标签"
               >
                 {m.tags || '（无标签，点击添加）'}
               </button>
             {/if}
 
-            <div class="flex items-center justify-between gap-1 border-t border-slate-800/80 pt-2">
+            <div class="flex items-center justify-between gap-1 border-t border-[var(--border-subtle)] pt-2">
               <Switch
                 checked={m.enabled}
                 disabled={Boolean(busyMap[m.id])}
@@ -666,7 +702,7 @@
                   type="button"
                   disabled={Boolean(busyMap[m.id])}
                   onclick={() => handleAutoTag(m)}
-                  class="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700 disabled:opacity-50"
+                  class="ui-btn-sky-soft px-1.5 py-0.5 text-[10px]"
                 >
                   AI打标
                 </button>
@@ -674,7 +710,7 @@
                   type="button"
                   disabled={Boolean(busyMap[m.id])}
                   onclick={() => handleDelete(m)}
-                  class="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                  class="ui-btn-danger px-1.5 py-0.5 text-[10px]"
                 >
                   删
                 </button>
@@ -691,7 +727,7 @@
         type="text"
         bind:value={mcQuery}
         placeholder="输入中文情绪关键词，如 无语、摆烂猫、笑死…"
-        class="min-w-[14rem] flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 text-xs text-slate-100"
+        class="ui-input min-w-[14rem] flex-1 px-3 py-2 text-xs"
       />
       <div class="w-28">
         <CustomSelect
@@ -709,7 +745,7 @@
       <button
         type="submit"
         disabled={mcLoading}
-        class="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+        class="ui-btn-primary px-4 py-2 text-xs"
       >
         {mcLoading ? '搜索中…' : '搜索 MemeCub'}
       </button>
@@ -717,7 +753,7 @@
         <button
           type="button"
           onclick={() => (selectedUrls = {})}
-          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700"
+          class="ui-btn-secondary px-3 py-2 text-xs"
         >
           清空已选
         </button>
@@ -725,7 +761,7 @@
           type="button"
           disabled={importing}
           onclick={handleBatchImport}
-          class="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+          class="ui-btn-sky-soft px-4 py-2 text-xs"
         >
           {importing ? '导入中…' : `一键入库 (${selectedCount})`}
         </button>
@@ -738,16 +774,22 @@
         <button
           type="button"
           onclick={() => toggleSelectRemote(it)}
-          class="flex flex-col overflow-hidden rounded-xl border text-left transition {checked
-            ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400'
-            : 'border-slate-800 bg-[#0d1629] hover:border-slate-600'}"
+          class="flex cursor-pointer flex-col overflow-hidden rounded-xl border text-left transition-all duration-150 {checked
+            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent-border)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'}"
         >
-          <div class="flex h-32 items-center justify-center bg-[#070c18] p-2">
-            <img src={it.preview_url} alt={it.title} loading="lazy" decoding="async" class="max-h-full max-w-full object-contain" />
+          <div class="flex h-32 items-center justify-center bg-[var(--bg-media)] p-2">
+            <img
+              src={it.preview_url}
+              alt={it.title}
+              loading="lazy"
+              decoding="async"
+              class="max-h-full max-w-full object-contain"
+            />
           </div>
-          <div class="p-2 text-[11px] text-slate-300">
-            <div class="truncate font-medium">{it.title || it.filename}</div>
-            <div class="truncate text-[10px] text-slate-500">{it.tags}</div>
+          <div class="p-2 text-[11px] text-[var(--text-secondary)]">
+            <div class="truncate font-medium text-[var(--text-primary)]">{it.title || it.filename}</div>
+            <div class="truncate text-[10px] text-[var(--text-faint)]">{it.tags}</div>
           </div>
         </button>
       {/each}
@@ -760,9 +802,9 @@
           <button
             type="button"
             onclick={() => loadBqbCategory(c.name, false)}
-            class="rounded-lg border px-2.5 py-1 text-xs transition {bqbSelectedCat === c.name
-              ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-              : 'border-slate-800 bg-[#0d1629] text-slate-300 hover:border-slate-600'}"
+            class="cursor-pointer rounded-lg border px-2.5 py-1 text-xs transition-colors duration-150 {bqbSelectedCat === c.name
+              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'}"
           >
             {c.label}
           </button>
@@ -780,13 +822,13 @@
             }
           }}
           placeholder="在当前分类内筛选关键词…"
-          class="w-56 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-1.5 text-xs text-slate-100"
+          class="ui-input w-56 px-3 py-1.5 text-xs"
         />
         <button
           type="button"
           disabled={bqbLoading || !bqbSelectedCat}
           onclick={() => loadBqbCategory(bqbSelectedCat, false, 0)}
-          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 disabled:opacity-50"
+          class="ui-btn-secondary px-3 py-1.5 text-xs"
         >
           筛选
         </button>
@@ -794,17 +836,17 @@
           type="button"
           disabled={bqbLoading || !bqbSelectedCat}
           onclick={() => loadBqbCategory(bqbSelectedCat, true, 0)}
-          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 disabled:opacity-50"
+          class="ui-btn-secondary px-3 py-1.5 text-xs"
         >
           随机一批
         </button>
         {#if bqbTotal > 24}
-          <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
+          <div class="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
             <button
               type="button"
               disabled={bqbLoading || bqbOffset <= 0}
               onclick={() => loadBqbCategory(bqbSelectedCat, false, Math.max(0, bqbOffset - 24))}
-              class="rounded border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 disabled:opacity-40"
+              class="ui-btn-secondary px-2 py-1 text-[11px]"
             >
               上一页
             </button>
@@ -813,7 +855,7 @@
               type="button"
               disabled={bqbLoading || bqbOffset + 24 >= bqbTotal}
               onclick={() => loadBqbCategory(bqbSelectedCat, false, bqbOffset + 24)}
-              class="rounded border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 disabled:opacity-40"
+              class="ui-btn-secondary px-2 py-1 text-[11px]"
             >
               下一页
             </button>
@@ -824,7 +866,7 @@
             <button
               type="button"
               onclick={() => (selectedUrls = {})}
-              class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+              class="ui-btn-secondary px-3 py-1.5 text-xs"
             >
               清空已选
             </button>
@@ -832,7 +874,7 @@
               type="button"
               disabled={importing}
               onclick={handleBatchImport}
-              class="rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-50"
+              class="ui-btn-sky-soft px-4 py-1.5 text-xs"
             >
               {importing ? '导入中…' : `一键入库 (${selectedCount})`}
             </button>
@@ -846,14 +888,20 @@
           <button
             type="button"
             onclick={() => toggleSelectRemote(it)}
-            class="flex flex-col overflow-hidden rounded-xl border text-left transition {checked
-              ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400'
-              : 'border-slate-800 bg-[#0d1629] hover:border-slate-600'}"
+            class="flex cursor-pointer flex-col overflow-hidden rounded-xl border text-left transition-all duration-150 {checked
+              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent-border)]'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'}"
           >
-            <div class="flex h-32 items-center justify-center bg-[#070c18] p-2">
-              <img src={it.preview_url} alt={it.title} loading="lazy" decoding="async" class="max-h-full max-w-full object-contain" />
+            <div class="flex h-32 items-center justify-center bg-[var(--bg-media)] p-2">
+              <img
+                src={it.preview_url}
+                alt={it.title}
+                loading="lazy"
+                decoding="async"
+                class="max-h-full max-w-full object-contain"
+              />
             </div>
-            <div class="p-2 text-[11px] text-slate-300">
+            <div class="p-2 text-[11px] text-[var(--text-secondary)]">
               <div class="truncate">{it.title || it.filename}</div>
             </div>
           </button>

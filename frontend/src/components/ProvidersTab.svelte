@@ -150,18 +150,25 @@
 
 <div class="space-y-5">
   <!-- Quick Preset Strip -->
-  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/80 p-4">
+  <section class="ui-panel p-4">
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-sm font-semibold text-slate-100">快速添加常用供应商</h2>
-        <p class="text-xs text-slate-400">支持 OpenAI / Responses / Anthropic / Gemini 四大协议与任意中转站</p>
+        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          快速添加常用供应商
+        </h2>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+          支持 OpenAI / Responses / Anthropic / Gemini 四大协议与任意中转站
+        </p>
       </div>
       <button
         type="button"
         onclick={() => openNewFromPreset(null)}
-        class="rounded-lg bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 ring-1 ring-emerald-500/40 transition hover:bg-emerald-500/25"
+        class="ui-btn-accent-soft px-3 py-1.5 text-xs"
       >
-        + 自定义供应商
+        <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
+        </svg>
+        <span>自定义供应商</span>
       </button>
     </div>
     <div class="flex flex-wrap gap-2">
@@ -170,10 +177,10 @@
           type="button"
           title={preset.hint}
           onclick={() => openNewFromPreset(preset)}
-          class="flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-[#09101f] px-3 py-1.5 text-xs text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+          class="group inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-3 py-1.5 text-xs text-[var(--text-secondary)] transition-colors duration-150 hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
         >
           <span class="font-medium">{preset.name}</span>
-          <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+          <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[10px]">
             {protocolLabel(preset.protocol)}
           </span>
         </button>
@@ -185,49 +192,55 @@
   <section>
     <div class="mb-3 flex items-center justify-between">
       <div>
-        <h2 class="text-sm font-semibold text-slate-100">已保存的供应商 ({providers.length})</h2>
-        <p class="text-xs text-slate-400">API Key 仅保存在服务器 SQLite 数据库中，页面仅展示脱敏片段</p>
+        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          已保存的供应商 ({providers.length})
+        </h2>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+          API Key 仅保存在服务器 SQLite 数据库中，页面仅展示脱敏片段
+        </p>
       </div>
     </div>
 
     {#if providers.length === 0}
-      <div class="rounded-2xl border border-dashed border-slate-700/80 bg-[#0d1629]/50 p-10 text-center">
-        <p class="text-sm text-slate-300">尚未添加任何模型供应商</p>
-        <p class="mt-1 text-xs text-slate-500">点击上方任意预设模板或「+ 自定义供应商」即可开始配置</p>
+      <div class="ui-panel border-dashed p-10 text-center">
+        <p class="text-sm font-medium text-[var(--text-secondary)]">尚未添加任何模型供应商</p>
+        <p class="mt-1 text-xs text-[var(--text-muted)]">
+          点击上方任意预设模板或「自定义供应商」即可开始配置
+        </p>
       </div>
     {:else}
       <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
         {#each providers as p (p.id)}
           {@const usage = p.usage}
           <article
-            class="flex flex-col justify-between rounded-2xl border p-4 transition {p.is_active
-              ? 'border-emerald-500/50 bg-[#0f1c2e] shadow-lg shadow-emerald-950/30'
-              : 'border-slate-800/90 bg-[#0d1629]/90 hover:border-slate-700'}"
+            class="ui-panel flex flex-col justify-between p-4 transition-colors duration-150"
+            style={p.is_active ? 'border-color: var(--accent-border);' : ''}
           >
-            <div class="space-y-3.5">
+            <div class="space-y-4">
               <!-- Card Header -->
               <div class="flex items-start justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="text-base font-semibold text-slate-100">{p.name}</h3>
-                  <span class="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                  <h3 class="text-base font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                    {p.name}
+                  </h3>
+                  <span class="ui-badge ui-badge-sky px-2 py-0.5 text-[11px]">
                     {protocolLabel(p.protocol)}
                   </span>
                   {#if p.use_proxy}
-                    <span class="rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] text-violet-300">
-                      代理
-                    </span>
+                    <span class="ui-badge ui-badge-violet px-2 py-0.5 text-[11px]">代理</span>
                   {/if}
                 </div>
                 {#if p.is_active}
-                  <span class="shrink-0 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-                    ● 使用中
+                  <span class="ui-badge ui-badge-emerald shrink-0 rounded-full px-2.5 py-0.5 text-xs">
+                    <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent-text)]"></span>
+                    <span>使用中</span>
                   </span>
                 {:else}
                   <button
                     type="button"
                     disabled={busyMap[`act-${p.id}`]}
                     onclick={() => handleActivate(p)}
-                    class="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                    class="ui-btn-secondary shrink-0 px-2.5 py-1 text-xs"
                   >
                     设为当前
                   </button>
@@ -235,17 +248,19 @@
               </div>
 
               <!-- Meta info -->
-              <dl class="grid grid-cols-[4.5rem_1fr] gap-x-2 gap-y-1 text-xs">
-                <dt class="text-slate-400">接口</dt>
-                <dd class="truncate font-mono text-slate-300">{p.base_url}</dd>
-                <dt class="text-slate-400">默认模型</dt>
-                <dd class="truncate font-mono text-emerald-300">{p.model}</dd>
-                <dt class="text-slate-400">API Key</dt>
-                <dd class="font-mono text-slate-400">{p.has_api_key ? p.api_key_masked : '（未设置）'}</dd>
+              <dl class="grid grid-cols-[4.5rem_1fr] gap-x-2.5 gap-y-1.5 text-xs">
+                <dt class="text-[var(--text-muted)]">接口</dt>
+                <dd class="truncate font-mono text-[var(--text-secondary)]">{p.base_url}</dd>
+                <dt class="text-[var(--text-muted)]">默认模型</dt>
+                <dd class="truncate font-mono font-medium text-[var(--accent-text)]">{p.model}</dd>
+                <dt class="text-[var(--text-muted)]">API Key</dt>
+                <dd class="font-mono text-[var(--text-muted)]">
+                  {p.has_api_key ? p.api_key_masked : '（未设置）'}
+                </dd>
               </dl>
 
               <!-- Thinking & Quick Model Switcher -->
-              <div class="rounded-xl border border-slate-800/90 bg-[#09101f] p-3">
+              <div class="space-y-2.5 border-t border-[var(--border-subtle)] pt-3.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex items-center gap-2">
                     <Switch
@@ -254,7 +269,7 @@
                       label="切换思考开关"
                       onchange={(v) => handleThinkingToggle(p, v)}
                     />
-                    <span class="text-xs font-medium text-slate-200">开启思考</span>
+                    <span class="text-xs font-medium text-[var(--text-secondary)]">开启思考</span>
                     <div class="w-32">
                       <CustomSelect
                         size="sm"
@@ -265,29 +280,30 @@
                       />
                     </div>
                   </div>
-                  <span class="rounded-md border border-slate-700/70 bg-slate-800/70 px-2 py-0.5 text-[11px] text-slate-300">
+                  <span class="ui-badge ui-badge-neutral px-2 py-0.5 text-[11px]">
                     当前：{p.effective_thinking === 'off' ? '已关闭' : p.effective_thinking}
                   </span>
                 </div>
 
                 {#if p.models.length > 0}
-                  <div class="mt-2.5 flex flex-wrap gap-1.5">
+                  <div class="flex flex-wrap gap-1.5">
                     {#each p.models as m (m)}
+                      {@const isCurrentModel = p.is_active && p.model === m}
                       <div
-                        class="flex items-center gap-1 rounded-lg border px-1.5 py-0.5 {p.is_active && p.model === m
-                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                          : 'border-slate-700/80 bg-[#0d1629] text-slate-300'}"
+                        class="flex items-center gap-1 rounded-lg border px-1.5 py-0.5 transition-colors {isCurrentModel
+                          ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-recessed)] text-[var(--text-secondary)]'}"
                       >
                         <button
                           type="button"
                           disabled={busyMap[`act-${p.id}`]}
                           onclick={() => handleActivate(p, m)}
-                          class="px-1 font-mono text-[11px] hover:text-emerald-300 disabled:opacity-50"
+                          class="cursor-pointer px-1 font-mono text-[11px] font-medium transition-colors hover:text-[var(--accent-text)] disabled:opacity-50"
                           title="点击切换为当前模型"
                         >
                           {m}
                         </button>
-                        <div class="w-16">
+                        <div class="w-[4.75rem]">
                           <CustomSelect
                             size="sm"
                             options={MODEL_THINKING_OPTIONS}
@@ -302,43 +318,45 @@
                 {/if}
               </div>
 
-              <!-- Usage & Quota Card -->
-              <div class="rounded-xl border border-slate-800/90 bg-[#09101f] p-3">
-                <div class="mb-2 flex items-center justify-between">
-                  <span class="text-xs font-medium text-slate-300">已用额度 / 本机 Token</span>
+              <!-- Usage & Quota Section (flat recessed strip, no nested-card clutter) -->
+              <div class="space-y-2.5 border-t border-[var(--border-subtle)] pt-3.5">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-medium text-[var(--text-secondary)]">已用额度 / 本机 Token</span>
                   <button
                     type="button"
                     onclick={() => handleClearUsage(p)}
-                    class="text-[11px] text-slate-400 hover:text-rose-300"
+                    class="cursor-pointer text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--tone-rose-text)]"
                   >
                     清零统计
                   </button>
                 </div>
-                <div class="grid grid-cols-3 gap-2">
-                  <div class="rounded-lg border border-slate-800/80 bg-[#0d1629] p-2">
-                    <div class="text-[11px] text-slate-400">今日</div>
-                    <div class="mt-0.5 text-sm font-semibold text-slate-100">
+
+                <div class="ui-well grid grid-cols-3 divide-x divide-[var(--border-subtle)]">
+                  <div class="px-3 py-2">
+                    <div class="text-[11px] text-[var(--text-muted)]">今日</div>
+                    <div class="mt-0.5 text-sm font-semibold text-[var(--text-primary)]">
                       {formatCompactTokens(usage?.today.total_tokens)}
                     </div>
-                    <div class="text-[10px] text-slate-500">{usage?.today.calls ?? 0} 次</div>
+                    <div class="text-[10px] text-[var(--text-faint)]">{usage?.today.calls ?? 0} 次</div>
                   </div>
-                  <div class="rounded-lg border border-slate-800/80 bg-[#0d1629] p-2">
-                    <div class="text-[11px] text-slate-400">本月</div>
-                    <div class="mt-0.5 text-sm font-semibold text-slate-100">
+                  <div class="px-3 py-2">
+                    <div class="text-[11px] text-[var(--text-muted)]">本月</div>
+                    <div class="mt-0.5 text-sm font-semibold text-[var(--text-primary)]">
                       {formatCompactTokens(usage?.month.total_tokens)}
                     </div>
-                    <div class="text-[10px] text-slate-500">{usage?.month.calls ?? 0} 次</div>
+                    <div class="text-[10px] text-[var(--text-faint)]">{usage?.month.calls ?? 0} 次</div>
                   </div>
-                  <div class="rounded-lg border border-slate-800/80 bg-[#0d1629] p-2">
-                    <div class="text-[11px] text-slate-400">累计</div>
-                    <div class="mt-0.5 text-sm font-semibold text-slate-100">
+                  <div class="px-3 py-2">
+                    <div class="text-[11px] text-[var(--text-muted)]">累计</div>
+                    <div class="mt-0.5 text-sm font-semibold text-[var(--text-primary)]">
                       {formatCompactTokens(usage?.total.total_tokens)}
                     </div>
-                    <div class="text-[10px] text-slate-500">{usage?.total.calls ?? 0} 次</div>
+                    <div class="text-[10px] text-[var(--text-faint)]">{usage?.total.calls ?? 0} 次</div>
                   </div>
                 </div>
+
                 {#if usage && usage.total.total_tokens > 0}
-                  <div class="mt-1.5 text-[11px] text-slate-500">
+                  <div class="text-[11px] text-[var(--text-muted)]">
                     输入 {formatCompactTokens(usage.total.prompt_tokens)} · 输出 {formatCompactTokens(usage.total.completion_tokens)}
                     {#if usage.total.reasoning_tokens > 0}
                       · 思考 {formatCompactTokens(usage.total.reasoning_tokens)}
@@ -347,15 +365,23 @@
                 {/if}
 
                 {#if p.last_quota}
-                  <div class="mt-2 rounded-lg border border-slate-800 bg-[#0d1629] px-2.5 py-2 text-xs">
+                  <div class="ui-well px-3 py-2 text-xs">
                     <div class="flex items-center justify-between gap-2">
-                      <span class={p.last_quota.supported ? 'font-medium text-emerald-300' : 'font-medium text-slate-200'}>
+                      <span
+                        class="font-medium {p.last_quota.supported
+                          ? 'text-[var(--accent-text)]'
+                          : 'text-[var(--text-primary)]'}"
+                      >
                         {p.last_quota.summary}
                       </span>
-                      <span class="shrink-0 text-[10px] text-slate-500">{p.last_quota.checked_at}</span>
+                      <span class="shrink-0 text-[10px] text-[var(--text-faint)]">
+                        {p.last_quota.checked_at}
+                      </span>
                     </div>
                     {#if p.last_quota.detail}
-                      <p class="mt-1 text-[11px] leading-relaxed text-slate-400">{p.last_quota.detail}</p>
+                      <p class="mt-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                        {p.last_quota.detail}
+                      </p>
                     {/if}
                   </div>
                 {/if}
@@ -364,16 +390,30 @@
                   <button
                     type="button"
                     onclick={() => (expandedUsage = { ...expandedUsage, [p.id]: !expandedUsage[p.id] })}
-                    class="mt-2 text-[11px] text-slate-400 hover:text-slate-200"
+                    class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
                   >
-                    {expandedUsage[p.id] ? '▼' : '▸'} 按模型用量明细 ({usage.by_model.length})
+                    <svg
+                      class="h-3.5 w-3.5 transition-transform duration-150 {expandedUsage[p.id]
+                        ? 'rotate-90'
+                        : ''}"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      aria-hidden="true"
+                    >
+                      <path
+                        fill-rule="evenodd"
+                        d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+                        clip-rule="evenodd"
+                      />
+                    </svg>
+                    <span>按模型用量明细 ({usage.by_model.length})</span>
                   </button>
                   {#if expandedUsage[p.id]}
-                    <div class="mt-1.5 space-y-1 border-t border-slate-800 pt-1.5">
+                    <div class="space-y-1 border-t border-[var(--border-subtle)] pt-1.5">
                       {#each usage.by_model as bm (bm.model)}
-                        <div class="flex items-center justify-between text-[11px] text-slate-300">
+                        <div class="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
                           <span class="truncate font-mono">{bm.model}</span>
-                          <span class="shrink-0 text-slate-400">
+                          <span class="shrink-0 text-[var(--text-muted)]">
                             {formatCompactTokens(bm.total_tokens)} ({bm.calls} 次)
                           </span>
                         </div>
@@ -385,12 +425,12 @@
             </div>
 
             <!-- Action Footer -->
-            <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
+            <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-3">
               <button
                 type="button"
                 disabled={busyMap[`test-${p.id}`]}
                 onclick={() => handleQuickTest(p)}
-                class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                class="ui-btn-secondary px-3 py-1.5 text-xs"
               >
                 {busyMap[`test-${p.id}`] ? '测试中…' : '测试连接'}
               </button>
@@ -398,14 +438,14 @@
                 type="button"
                 disabled={busyMap[`quota-${p.id}`]}
                 onclick={() => handleQuota(p)}
-                class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                class="ui-btn-secondary px-3 py-1.5 text-xs"
               >
                 {busyMap[`quota-${p.id}`] ? '查询中…' : '查额度'}
               </button>
               <button
                 type="button"
                 onclick={() => openEdit(p)}
-                class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                class="ui-btn-secondary px-3 py-1.5 text-xs"
               >
                 编辑
               </button>
@@ -413,7 +453,7 @@
                 type="button"
                 disabled={busyMap[`del-${p.id}`]}
                 onclick={() => handleDelete(p)}
-                class="ml-auto rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                class="ui-btn-danger ml-auto px-3 py-1.5 text-xs"
               >
                 删除
               </button>

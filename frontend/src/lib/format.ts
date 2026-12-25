@@ -39,32 +39,32 @@ export function protocolLabel(protocol: Protocol | string): string {
 export function sessionTypeBadge(stype: string): { label: string; cls: string } {
   switch (stype) {
     case 'c2c':
-      return { label: '私聊', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' };
+      return { label: '私聊', cls: 'ui-badge-emerald' };
     case 'group':
-      return { label: '群聊', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
+      return { label: '群聊', cls: 'ui-badge-sky' };
     case 'channel':
-      return { label: '频道', cls: 'bg-violet-500/15 text-violet-300 border-violet-500/30' };
+      return { label: '频道', cls: 'ui-badge-violet' };
     case 'web':
-      return { label: '演练', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+      return { label: '演练', cls: 'ui-badge-amber' };
     default:
-      return { label: '其他', cls: 'bg-slate-700/50 text-slate-300 border-slate-600/50' };
+      return { label: '其他', cls: 'ui-badge-neutral' };
   }
 }
 
 export function affinityBadgeClass(tier: string): string {
   switch (tier) {
     case 'cold':
-      return 'bg-rose-500/15 text-rose-300 border-rose-500/30';
+      return 'ui-badge-rose';
     case 'guarded':
-      return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+      return 'ui-badge-amber';
     case 'warming':
-      return 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30';
+      return 'ui-badge-cyan';
     case 'warm':
-      return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+      return 'ui-badge-emerald';
     case 'close':
-      return 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/30';
+      return 'ui-badge-fuchsia';
     default:
-      return 'bg-slate-700/50 text-slate-300 border-slate-600/40';
+      return 'ui-badge-neutral';
   }
 }
 

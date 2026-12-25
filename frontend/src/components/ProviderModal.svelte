@@ -330,17 +330,19 @@
   <div class="space-y-4">
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
       <div>
-        <label for="prov-name" class="mb-1.5 block text-xs font-medium text-slate-300">供应商名称</label>
+        <label for="prov-name" class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+          供应商名称
+        </label>
         <input
           id="prov-name"
           type="text"
           bind:value={name}
           placeholder="如 OpenAI / DeepSeek / 中转站"
-          class="w-full rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+          class="ui-input w-full px-3 py-2 text-sm"
         />
       </div>
       <div>
-        <span class="mb-1.5 block text-xs font-medium text-slate-300">接口协议</span>
+        <span class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">接口协议</span>
         <CustomSelect
           options={protocolOptions}
           value={protocol}
@@ -350,22 +352,24 @@
     </div>
 
     <div>
-      <label for="prov-url" class="mb-1.5 block text-xs font-medium text-slate-300">Base URL</label>
+      <label for="prov-url" class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+        Base URL
+      </label>
       <input
         id="prov-url"
         type="text"
         bind:value={baseUrl}
         placeholder={baseUrlPlaceholder}
-        class="w-full rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+        class="ui-input w-full px-3 py-2 font-mono text-sm"
       />
     </div>
 
     <div>
       <div class="mb-1.5 flex items-center justify-between">
-        <label for="prov-key" class="text-xs font-medium text-slate-300">API Key</label>
+        <label for="prov-key" class="text-xs font-medium text-[var(--text-secondary)]">API Key</label>
         {#if editing?.has_api_key}
-          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-slate-400">
-            <input type="checkbox" bind:checked={clearApiKey} class="rounded border-slate-600" />
+          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-muted)]">
+            <input type="checkbox" bind:checked={clearApiKey} />
             清空已存 Key（当前：{editing.api_key_masked}）
           </label>
         {/if}
@@ -377,12 +381,12 @@
           bind:value={apiKey}
           disabled={clearApiKey}
           placeholder={editing?.has_api_key ? '留空则保持原 API Key 不变' : 'sk-...（本地 Ollama 可留空）'}
-          class="flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none disabled:opacity-50"
+          class="ui-input flex-1 px-3 py-2 font-mono text-sm"
         />
         <button
           type="button"
           onclick={() => (showKey = !showKey)}
-          class="rounded-lg border border-slate-700/80 bg-slate-800/60 px-3 text-xs text-slate-300 hover:bg-slate-700/70"
+          class="ui-btn-secondary px-3 text-xs"
         >
           {showKey ? '隐藏' : '显示'}
         </button>
@@ -390,27 +394,31 @@
     </div>
 
     <div>
-      <label for="prov-model" class="mb-1.5 block text-xs font-medium text-slate-300">默认模型 ID</label>
+      <label for="prov-model" class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+        默认模型 ID
+      </label>
       <div class="flex gap-2">
         <input
           id="prov-model"
           type="text"
           bind:value={model}
           placeholder="例如 gpt-5.4 / gemini-2.5-flash"
-          class="flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+          class="ui-input flex-1 px-3 py-2 font-mono text-sm"
         />
         <button
           type="button"
           disabled={fetchingModels}
           onclick={handleFetchModels}
-          class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 text-xs font-medium text-sky-300 transition hover:bg-sky-500/20 disabled:opacity-50"
+          class="ui-btn-sky-soft px-3.5 text-xs"
         >
           {fetchingModels ? '拉取中…' : '拉取模型'}
         </button>
       </div>
       {#if fetchedModels.length > 0}
-        <div class="mt-2 max-h-32 overflow-y-auto rounded-lg border border-slate-800 bg-[#09101f] p-2">
-          <div class="mb-1 text-[11px] text-slate-400">点击设为默认并加入快捷列表（共 {fetchedModels.length} 个）：</div>
+        <div class="ui-well mt-2 max-h-32 overflow-y-auto p-2.5">
+          <div class="mb-1.5 text-[11px] text-[var(--text-muted)]">
+            点击设为默认并加入快捷列表（共 {fetchedModels.length} 个）：
+          </div>
           <div class="flex flex-wrap gap-1.5">
             {#each fetchedModels.slice(0, 80) as fm (fm)}
               <button
@@ -419,7 +427,7 @@
                   model = fm;
                   addModelToList(fm);
                 }}
-                class="rounded-md border border-slate-700/80 bg-slate-800/70 px-2 py-0.5 font-mono text-[11px] text-slate-200 hover:border-emerald-500/60 hover:text-emerald-300"
+                class="cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
               >
                 {fm}
               </button>
@@ -430,7 +438,7 @@
     </div>
 
     <div>
-      <label for="prov-models" class="mb-1.5 block text-xs font-medium text-slate-300">
+      <label for="prov-models" class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
         常用快捷模型列表（逗号或换行分隔，支持卡片一键切换与 QQ /model 切换）
       </label>
       <textarea
@@ -438,19 +446,19 @@
         rows="2"
         bind:value={modelsText}
         placeholder="gpt-5.4, gpt-4.1-mini, o4-mini"
-        class="w-full rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+        class="ui-input w-full px-3 py-2 font-mono text-xs"
       ></textarea>
     </div>
 
     <!-- Thinking config -->
-    <div class="rounded-xl border border-slate-800 bg-[#0a1222] p-3.5">
+    <div class="ui-well p-3.5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2.5">
           <Switch bind:checked={thinkingEnabled} label="开启思考 Thinking" />
-          <span class="text-sm font-medium text-slate-200">开启思考 (Thinking)</span>
+          <span class="text-sm font-medium text-[var(--text-primary)]">开启思考 (Thinking)</span>
         </div>
         <div class="flex items-center gap-2">
-          <span class="text-xs text-slate-400">默认强度</span>
+          <span class="text-xs text-[var(--text-muted)]">默认强度</span>
           <div class="w-36">
             <CustomSelect
               size="sm"
@@ -463,14 +471,16 @@
       </div>
 
       {#if parsedModelsList.length > 0}
-        <div class="mt-3 space-y-1.5 border-t border-slate-800/80 pt-3">
-          <div class="text-[11px] text-slate-400">各模型独立思考强度（不支持的参数值将自动兼容降级）</div>
+        <div class="mt-3 space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
+          <div class="text-[11px] text-[var(--text-muted)]">
+            各模型独立思考强度（不支持的参数值将自动兼容降级）
+          </div>
           {#each parsedModelsList as m (m)}
-            <div class="flex items-center justify-between gap-2 rounded-lg bg-[#0d1629] px-3 py-1.5">
-              <span class="truncate font-mono text-xs text-slate-200">
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
+              <span class="truncate font-mono text-xs text-[var(--text-secondary)]">
                 {m}
                 {#if m === model.trim()}
-                  <span class="ml-1 text-[10px] text-emerald-400">(默认)</span>
+                  <span class="ml-1 text-[10px] font-sans font-medium text-[var(--accent-text)]">(默认)</span>
                 {/if}
               </span>
               <div class="w-24 shrink-0">
@@ -489,28 +499,42 @@
     </div>
 
     <!-- Advanced options -->
-    <div class="rounded-xl border border-slate-800 bg-[#0a1222] px-3.5 py-2.5">
+    <div class="ui-well px-3.5 py-2.5">
       <button
         type="button"
         onclick={() => (showAdvanced = !showAdvanced)}
-        class="flex w-full items-center justify-between text-xs font-medium text-slate-300"
+        class="flex w-full cursor-pointer items-center justify-between text-xs font-medium text-[var(--text-secondary)]"
       >
         <span>高级选项（代理与自定义请求头）</span>
-        <span class="text-slate-500">{showAdvanced ? '收起 ▲' : '展开 ▼'}</span>
+        <span class="inline-flex items-center gap-1 text-[var(--text-muted)]">
+          <span>{showAdvanced ? '收起' : '展开'}</span>
+          <svg
+            class="h-3.5 w-3.5 transition-transform duration-150 {showAdvanced ? 'rotate-180' : ''}"
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              fill-rule="evenodd"
+              d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+              clip-rule="evenodd"
+            />
+          </svg>
+        </span>
       </button>
       {#if showAdvanced}
-        <div class="mt-3 space-y-3 border-t border-slate-800/80 pt-3">
+        <div class="mt-3 space-y-3 border-t border-[var(--border-subtle)] pt-3">
           <div class="flex items-center justify-between">
             <div>
-              <div class="text-xs font-medium text-slate-200">通过全局代理访问此供应商</div>
-              <div class="text-[11px] text-slate-400">
+              <div class="text-xs font-medium text-[var(--text-primary)]">通过全局代理访问此供应商</div>
+              <div class="text-[11px] text-[var(--text-muted)]">
                 {proxyConfigured ? '已检测到全局代理，开启后将走代理池' : '当前未配置 HTTP_PROXY / config.app.proxy'}
               </div>
             </div>
             <Switch bind:checked={useProxy} label="使用代理" />
           </div>
           <div>
-            <label for="prov-headers" class="mb-1 block text-xs text-slate-300">
+            <label for="prov-headers" class="mb-1 block text-xs text-[var(--text-secondary)]">
               自定义 HTTP 请求头（JSON 对象，可选）
             </label>
             <textarea
@@ -518,7 +542,7 @@
               rows="2"
               bind:value={headersJson}
               placeholder={'{"HTTP-Referer": "https://example.com"}'}
-              class="w-full rounded-lg border border-slate-700/80 bg-[#09101f] px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
+              class="ui-input w-full px-3 py-2 font-mono text-xs"
             ></textarea>
           </div>
         </div>
@@ -528,8 +552,8 @@
     {#if testOutput}
       <div
         class="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed {testOutput.startsWith('成功')
-          ? 'border-emerald-500/40 bg-emerald-950/40 text-emerald-200'
-          : 'border-rose-500/40 bg-rose-950/40 text-rose-200'}"
+          ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+          : 'border-[var(--tone-rose-border)] bg-[var(--tone-rose-bg)] text-[var(--tone-rose-text)]'}"
       >
         {testOutput}
       </div>
@@ -541,7 +565,7 @@
       type="button"
       disabled={testing || saving}
       onclick={handleTest}
-      class="mr-auto rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+      class="ui-btn-secondary mr-auto px-3.5 py-2 text-xs"
     >
       {testing ? '测试中…' : '测试连接'}
     </button>
@@ -549,7 +573,7 @@
       type="button"
       disabled={saving}
       onclick={() => handleSave(false)}
-      class="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+      class="ui-btn-secondary px-3.5 py-2 text-xs"
     >
       仅保存
     </button>
@@ -557,7 +581,7 @@
       type="button"
       disabled={saving}
       onclick={() => handleSave(true)}
-      class="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+      class="ui-btn-primary px-4 py-2 text-xs"
     >
       {saving ? '保存中…' : '保存并设为当前'}
     </button>

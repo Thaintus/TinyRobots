@@ -631,27 +631,26 @@
     <div class="flex items-start justify-between gap-2">
       <div class="min-w-0">
         <div class="flex items-center gap-1.5">
-          <span class="truncate font-semibold text-slate-100">{s.label}</span>
+          <span class="truncate font-semibold text-[var(--text-primary)]">{s.label}</span>
           <span
-            class="shrink-0 rounded px-1.5 py-0.5 text-[10px] {s.tier === 'official'
-              ? 'bg-emerald-500/15 text-emerald-300'
-              : 'bg-sky-500/15 text-sky-300'}"
+            class="ui-badge shrink-0 px-1.5 py-0.5 text-[10px] {s.tier === 'official'
+              ? 'ui-badge-emerald'
+              : 'ui-badge-sky'}"
           >
             {s.tier === 'official' ? '权威' : '社区'}
           </span>
         </div>
-        <div class="mt-0.5 font-mono text-[10px] text-slate-500">
+        <div class="mt-0.5 font-mono text-[10px] text-[var(--text-faint)]">
           {s.name} · {s.type} · 每 {s.interval_seconds}s
         </div>
       </div>
       {#if isOverlay}
         <span
-          class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border {s.enabled
-            ? 'border-emerald-400/50 bg-emerald-500'
-            : 'border-slate-600/80 bg-slate-800'}"
+          class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border"
+          style="background-color: {s.enabled ? 'var(--accent)' : 'var(--switch-off-bg)'}; border-color: {s.enabled ? 'var(--accent-border)' : 'var(--switch-off-border)'};"
         >
           <span
-            class="inline-block h-3.5 w-3.5 rounded-full bg-white shadow {s.enabled
+            class="inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm {s.enabled
               ? 'translate-x-[18px]'
               : 'translate-x-[3px]'}"
           ></span>
@@ -666,15 +665,15 @@
       {/if}
     </div>
 
-    <div class="mt-2 space-y-0.5 text-[11px] text-slate-400">
+    <div class="mt-2 space-y-0.5 text-[11px] text-[var(--text-muted)]">
       <div>最近检查：{s.last_checked_at || '尚未检查'}</div>
       <div>
         抓取 {s.last_raw_count} 条 · 累计命中 {s.total_seen} · {s.last_duration_ms}ms
       </div>
       {#if s.last_error}
-        <div class="mt-1 rounded-md border border-rose-500/25 bg-rose-950/30 px-2 py-1 text-rose-300 break-words">
+        <div class="mt-1.5 rounded-md border border-[var(--tone-rose-border)] bg-[var(--tone-rose-bg)] px-2 py-1 text-[var(--tone-rose-text)] break-words">
           {#if s.last_error.includes('Schema')}
-            <span class="mr-1 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-semibold text-amber-300">Schema 异常</span>
+            <span class="ui-badge ui-badge-amber mr-1 px-1 py-0.5 text-[10px] font-semibold">Schema 异常</span>
           {/if}
           异常({s.consecutive_errors}): {s.last_error}
         </div>
@@ -682,13 +681,13 @@
     </div>
   </div>
 
-  <div class="mt-2.5 flex items-center justify-between border-t border-slate-800/80 pt-2">
+  <div class="mt-2.5 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
     <span
-      class="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-slate-500"
+      class="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-[var(--text-faint)]"
       title="长按卡片可拖拽调整顺序"
     >
       <svg
-        class="h-3 w-3 shrink-0 text-slate-600 transition-colors group-hover:text-slate-400"
+        class="h-3 w-3 shrink-0 opacity-60 transition-opacity group-hover:opacity-100"
         viewBox="0 0 12 12"
         fill="currentColor"
         aria-hidden="true"
@@ -703,15 +702,13 @@
       <span class="truncate">{s.overridden ? '已手动覆盖' : '默认配置'}</span>
     </span>
     {#if isOverlay}
-      <span class="rounded border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-sky-300">
-        单源测试
-      </span>
+      <span class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]">单源测试</span>
     {:else}
       <button
         type="button"
         disabled={testingSourceName === s.name}
         onclick={() => handleTestSource(s.name)}
-        class="rounded border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-sky-300 hover:bg-slate-700 disabled:opacity-50"
+        class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]"
       >
         {testingSourceName === s.name ? '探测中…' : '单源测试'}
       </button>
@@ -721,32 +718,36 @@
 
 <div class="space-y-5">
   <!-- Control & Targets Bar -->
-  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
+  <section class="ui-panel p-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="space-y-1">
+      <div class="space-y-1.5">
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="text-sm font-semibold text-slate-100">监控运行状态与推送目标</h2>
-          <span class="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+          <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+            监控运行状态与推送目标
+          </h2>
+          <span class="ui-badge ui-badge-emerald rounded-full px-2 py-0.5 text-[11px]">
             模式：{overview.qq_mode}
           </span>
           {#if overview.qq_dry_run}
-            <span class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
+            <span class="ui-badge ui-badge-amber rounded-full px-2 py-0.5 text-[11px]">
               Dry-Run（不真实发 QQ）
             </span>
           {/if}
-          <span class="text-xs text-slate-400">待重试队列：{overview.pending_pushes}</span>
+          <span class="text-xs text-[var(--text-muted)]">待重试队列：{overview.pending_pushes}</span>
           {#each eventCountEntries as [st, cnt] (st)}
-            <span class="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
+            <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[10px]">
               {st}: {cnt}
             </span>
           {/each}
         </div>
-        <div class="flex flex-wrap gap-1.5 pt-1">
+        <div class="flex flex-wrap gap-1.5 pt-0.5">
           {#if overview.targets.length === 0}
-            <span class="text-xs text-slate-500">暂无 QQ 订阅目标（在 QQ 发 /subscribe 自动登记）</span>
+            <span class="text-xs text-[var(--text-faint)]">
+              暂无 QQ 订阅目标（在 QQ 发 /subscribe 自动登记）
+            </span>
           {:else}
             {#each overview.targets as t (`${t.target_type}:${t.target_id}`)}
-              <span class="rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-0.5 text-[11px] text-slate-300">
+              <span class="ui-well px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
                 {t.target_type} · {t.label || shortId(t.target_id)} ({t.origin})
               </span>
             {/each}
@@ -759,7 +760,7 @@
           type="button"
           disabled={checking}
           onclick={handleCheckNow}
-          class="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          class="ui-btn-primary px-3.5 py-1.5 text-xs"
         >
           {checking ? '检查中…' : '立即全量检查'}
         </button>
@@ -767,7 +768,7 @@
           type="button"
           disabled={pushing}
           onclick={handleTestPush}
-          class="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          class="ui-btn-secondary px-3.5 py-1.5 text-xs"
         >
           {pushing ? '发送中…' : '发送测试通知'}
         </button>
@@ -776,42 +777,44 @@
   </section>
 
   <!-- Weather Subscriptions -->
-  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
+  <section class="ui-panel p-4">
     <div class="mb-3 flex items-center justify-between">
       <div>
-        <h2 class="text-sm font-semibold text-slate-100">
+        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
           区级天气定时提醒 ({overview.weather_subscriptions.length})
         </h2>
-        <p class="text-xs text-slate-400">QQ 发送 /weather 地区 或在聊天中直接口语调整（如“周末别发天气了”“改成8点发”），也可在此管理</p>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+          QQ 发送 /weather 地区 或在聊天中直接口语调整（如“周末别发天气了”“改成8点发”），也可在此管理
+        </p>
       </div>
     </div>
     {#if overview.weather_subscriptions.length === 0}
-      <p class="py-4 text-center text-xs text-slate-500">暂无天气订阅记录</p>
+      <p class="py-4 text-center text-xs text-[var(--text-faint)]">暂无天气订阅记录</p>
     {:else}
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#each overview.weather_subscriptions as w (w.session_key)}
-          <div class="rounded-xl border border-slate-800 bg-[#09101f] p-3 text-xs">
+          <div class="ui-card p-3 text-xs">
             <div class="flex items-start justify-between gap-2">
-              <div>
+              <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="font-semibold text-slate-100">{w.location_name}</span>
-                  <span class="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
+                  <span class="font-semibold text-[var(--text-primary)]">{w.location_name}</span>
+                  <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[10px]">
                     {w.mode === 'daily' ? '定时播报' : '仅雨雪'} · {w.weekdays_label || '每天'} {w.notify_time}
                   </span>
                   {#if w.paused_active && w.paused_until}
-                    <span class="rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                    <span class="ui-badge ui-badge-amber px-1.5 py-0.5 text-[10px]">
                       暂停至 {w.paused_until}
                     </span>
                   {/if}
                   {#if !w.enabled}
-                    <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">已停用</span>
+                    <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[10px]">已停用</span>
                   {/if}
                 </div>
-                <div class="mt-1 text-[11px] text-slate-400">
+                <div class="mt-1 text-[11px] text-[var(--text-muted)]">
                   对象：{w.label || shortId(w.target_id)} · 上次推送：{w.last_notified_date || '无'}
                 </div>
                 {#if w.last_summary}
-                  <div class="mt-1 text-[11px] text-slate-300">{w.last_summary}</div>
+                  <div class="mt-1 text-[11px] text-[var(--text-secondary)]">{w.last_summary}</div>
                 {/if}
               </div>
               <div class="flex shrink-0 items-center gap-1.5">
@@ -819,7 +822,7 @@
                   type="button"
                   disabled={wTestingKey !== null}
                   onclick={() => handleTestWeather(w, false)}
-                  class="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                  class="ui-btn-sky-soft px-2 py-1 text-[11px]"
                 >
                   {wTestingKey === `${w.session_key}:preview` ? '加载中…' : '预览'}
                 </button>
@@ -827,21 +830,21 @@
                   type="button"
                   disabled={wTestingKey !== null}
                   onclick={() => handleTestWeather(w, true)}
-                  class="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                  class="ui-btn-accent-soft px-2 py-1 text-[11px]"
                 >
                   {wTestingKey === `${w.session_key}:send` ? '发送中…' : '测试推送'}
                 </button>
                 <button
                   type="button"
                   onclick={() => openWeatherEdit(w)}
-                  class="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                  class="ui-btn-secondary px-2 py-1 text-[11px]"
                 >
                   编辑
                 </button>
                 <button
                   type="button"
                   onclick={() => handleDeleteWeather(w)}
-                  class="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300"
+                  class="ui-btn-danger px-2 py-1 text-[11px]"
                 >
                   删
                 </button>
@@ -854,26 +857,28 @@
   </section>
 
   <!-- Monitoring Sources -->
-  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
+  <section class="ui-panel p-4">
     <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
       <div>
-        <h2 class="text-sm font-semibold text-slate-100">监控数据源 ({displayedSources.length})</h2>
-        <p class="text-xs text-slate-400">
+        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          监控数据源 ({displayedSources.length})
+        </h2>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
           支持运行时动态启停（写入 SQLite 持久化覆盖）、单源实时探测，长按卡片可拖拽调整顺序
         </p>
       </div>
       <div class="flex items-center gap-2">
         {#if draggingName}
-          <span class="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+          <span class="ui-badge ui-badge-emerald rounded-full px-2.5 py-0.5 text-[11px]">
             拖动调整顺序 · 松手保存 · Esc 取消
           </span>
         {:else if orderSaving}
-          <span class="text-[11px] text-slate-400">保存排序中…</span>
+          <span class="text-[11px] text-[var(--text-muted)]">保存排序中…</span>
         {:else if isCustomOrder}
           <button
             type="button"
             onclick={handleResetSourceOrder}
-            class="rounded-lg border border-slate-700/80 bg-slate-800/70 px-2.5 py-1 text-[11px] text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+            class="ui-btn-secondary px-2.5 py-1 text-[11px]"
           >
             恢复默认排序
           </button>
@@ -893,12 +898,12 @@
           <div
             use:longPressCard={s.name}
             class="group relative flex h-full flex-col justify-between overflow-hidden rounded-xl border p-3 text-xs transition-all duration-150 {isDragged
-              ? 'border-dashed border-emerald-500/55 bg-emerald-500/[0.06]'
+              ? 'border-dashed border-[var(--accent-border)] bg-[var(--accent-soft)]'
               : isPressing
-                ? 'scale-[0.985] select-none border-emerald-500/60 bg-[#0d172c] ring-1 ring-emerald-500/35'
+                ? 'scale-[0.985] select-none border-[var(--accent-border)] bg-[var(--bg-surface)] ring-1 ring-[var(--accent-border)]'
                 : s.enabled
-                  ? 'border-slate-800 bg-[#09101f] hover:border-slate-700/90'
-                  : 'border-slate-800/60 bg-[#09101f]/50 opacity-70 hover:border-slate-700/70'}"
+                  ? 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] hover:border-[var(--border-strong)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-recessed)] opacity-70 hover:border-[var(--border-default)]'}"
           >
             {#if isDragged}
               <div
@@ -907,9 +912,7 @@
               >
                 {@render sourceCardBody(s, true)}
               </div>
-              <div
-                class="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] font-medium text-emerald-300/70"
-              >
+              <div class="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] font-medium text-[var(--accent-text)]">
                 松手放置到此处
               </div>
             {:else}
@@ -918,7 +921,8 @@
 
             {#if isPressing}
               <div
-                class="hold-progress-bar pointer-events-none absolute inset-x-0 bottom-0 h-0.5 origin-left bg-emerald-400"
+                class="hold-progress-bar pointer-events-none absolute inset-x-0 bottom-0 h-0.5 origin-left"
+                style="background-color: var(--accent);"
               ></div>
             {/if}
           </div>
@@ -930,57 +934,66 @@
   {#if draggingSource}
     <div
       aria-hidden="true"
-      class="pointer-events-none fixed left-0 top-0 z-50 flex flex-col justify-between rounded-xl border border-emerald-400/70 bg-[#0d182e]/95 p-3 text-xs shadow-2xl shadow-emerald-950/75 ring-2 ring-emerald-400/35 backdrop-blur-sm"
-      style="width: {dragCardPos.width}px; min-height: {dragCardPos.height}px; transform: translate3d({dragCardPos.x}px, {dragCardPos.y}px, 0) scale(1.03); will-change: transform;"
+      class="pointer-events-none fixed left-0 top-0 z-50 flex flex-col justify-between rounded-xl border border-[var(--accent-border)] bg-[var(--bg-elevated)] p-3 text-xs ring-2 ring-[var(--accent-border)] backdrop-blur-sm"
+      style="width: {dragCardPos.width}px; min-height: {dragCardPos.height}px; transform: translate3d({dragCardPos.x}px, {dragCardPos.y}px, 0) scale(1.03); will-change: transform; box-shadow: var(--shadow-float);"
     >
       {@render sourceCardBody(draggingSource, true)}
     </div>
   {/if}
 
   <!-- Latest Reset Events -->
-  <section class="rounded-2xl border border-slate-800/80 bg-[#0d1629]/90 p-4">
-    <h2 class="mb-3 text-sm font-semibold text-slate-100">
+  <section class="ui-panel p-4">
+    <h2 class="mb-3 text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
       近期重置事件记录 ({overview.latest_events.length})
     </h2>
     {#if overview.latest_events.length === 0}
-      <p class="py-6 text-center text-xs text-slate-500">暂无记录到的重置公告</p>
+      <p class="py-6 text-center text-xs text-[var(--text-faint)]">暂无记录到的重置公告</p>
     {:else}
       <div class="space-y-2">
         {#each overview.latest_events as ev (ev.fingerprint)}
           {@const extUrl = safeExternalUrl(ev.url)}
-          <div class="rounded-xl border border-slate-800 bg-[#09101f] p-3 text-xs">
+          <div class="ui-card p-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
-                <span class="rounded bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-300">
+                <span class="ui-badge ui-badge-emerald px-1.5 py-0.5">
                   {ev.product_label}
                 </span>
-                <span class="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">
+                <span class="ui-badge ui-badge-neutral px-1.5 py-0.5">
                   {ev.tier === 'official' ? '权威' : '社区'} · {ev.kind_label}
                 </span>
                 {#if ev.scope}
-                  <span class="text-slate-400">范围：{ev.scope}</span>
+                  <span class="text-[var(--text-muted)]">范围：{ev.scope}</span>
                 {/if}
                 {#if ev.author}
-                  <span class="font-mono text-[11px] text-slate-400">{ev.author}</span>
+                  <span class="font-mono text-[11px] text-[var(--text-muted)]">{ev.author}</span>
                 {/if}
               </div>
-              <div class="flex items-center gap-2 text-[11px] text-slate-500">
+              <div class="flex items-center gap-2 text-[11px] text-[var(--text-faint)]">
                 <span>{ev.published_at} · {ev.source_label}</span>
                 {#if extUrl}
                   <a
                     href={extUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="text-sky-400 hover:text-sky-300 hover:underline"
+                    class="inline-flex items-center gap-0.5 font-medium text-[var(--tone-sky-text)] hover:underline"
                   >
-                    原帖 ↗
+                    <span>原帖</span>
+                    <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                      <path
+                        fill-rule="evenodd"
+                        d="M5.22 14.78a.75.75 0 001.06 0l7.22-7.22v5.69a.75.75 0 001.5 0v-7.5a.75.75 0 00-.75-.75h-7.5a.75.75 0 000 1.5h5.69l-7.22 7.22a.75.75 0 000 1.06z"
+                        clip-rule="evenodd"
+                      />
+                    </svg>
                   </a>
                 {/if}
               </div>
             </div>
-            <p class="mt-1.5 font-medium text-slate-100">{ev.title}</p>
+            <p class="mt-1.5 font-medium text-[var(--text-primary)]">{ev.title}</p>
             {#if ev.summary}
-              <p class="mt-1 line-clamp-2 text-[11px] text-slate-400">{ev.summary}</p>
+              <p class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                {ev.summary}
+              </p>
             {/if}
           </div>
         {/each}
@@ -1000,34 +1013,36 @@
     <div class="space-y-3 text-xs">
       <div class="flex flex-wrap items-center gap-2">
         <span
-          class="rounded-full px-2.5 py-0.5 font-medium {sourceTestModal.ok
-            ? 'bg-emerald-500/15 text-emerald-300'
-            : 'bg-rose-500/15 text-rose-300'}"
+          class="ui-badge rounded-full px-2.5 py-0.5 {sourceTestModal.ok
+            ? 'ui-badge-emerald'
+            : 'ui-badge-rose'}"
         >
           {sourceTestModal.ok ? '探测正常' : '探测失败'}
         </span>
-        <span class="text-slate-400">耗时 {sourceTestModal.duration_ms}ms</span>
-        <span class="text-slate-400">原始 {sourceTestModal.raw_count} 条 · 命中 {sourceTestModal.matched_count} 条</span>
+        <span class="text-[var(--text-muted)]">耗时 {sourceTestModal.duration_ms}ms</span>
+        <span class="text-[var(--text-muted)]">
+          原始 {sourceTestModal.raw_count} 条 · 命中 {sourceTestModal.matched_count} 条
+        </span>
       </div>
       {#if sourceTestModal.error}
-        <div class="rounded-lg border border-rose-500/30 bg-rose-950/40 p-2.5 text-rose-200">
+        <div class="rounded-lg border border-[var(--tone-rose-border)] bg-[var(--tone-rose-bg)] p-2.5 text-[var(--tone-rose-text)]">
           {sourceTestModal.error}
         </div>
       {/if}
       {#if sourceTestModal.samples.length > 0}
         <div class="space-y-2">
-          <div class="text-slate-400">最新命中样例：</div>
+          <div class="text-[var(--text-muted)]">最新命中样例：</div>
           {#each sourceTestModal.samples as sm, i (i)}
-            <div class="rounded-lg border border-slate-800 bg-[#09101f] p-2.5">
-              <div class="text-[11px] text-emerald-300">
+            <div class="ui-well p-2.5">
+              <div class="text-[11px] font-medium text-[var(--accent-text)]">
                 [{sm.product_label} · {sm.kind_label} · {sm.confidence}] {sm.published_at}
               </div>
-              <div class="mt-1 text-slate-100">{sm.title}</div>
+              <div class="mt-1 text-[var(--text-primary)]">{sm.title}</div>
             </div>
           {/each}
         </div>
       {:else if sourceTestModal.ok}
-        <p class="text-slate-400">当前无命中重置关键词的条目（源本身连接正常）。</p>
+        <p class="text-[var(--text-muted)]">当前无命中重置关键词的条目（源本身连接正常）。</p>
       {/if}
     </div>
   {/if}
@@ -1044,14 +1059,14 @@
     <div class="space-y-3 text-xs">
       <div class="flex items-center gap-2">
         <span
-          class="rounded-full px-2.5 py-0.5 font-medium {weatherPreviewModal.isRainSnow
-            ? 'bg-sky-500/15 text-sky-300'
-            : 'bg-emerald-500/15 text-emerald-300'}"
+          class="ui-badge rounded-full px-2.5 py-0.5 {weatherPreviewModal.isRainSnow
+            ? 'ui-badge-sky'
+            : 'ui-badge-emerald'}"
         >
           {weatherPreviewModal.isRainSnow ? '有雨雪（会触发仅雨雪模式）' : '无雨雪'}
         </span>
       </div>
-      <div class="whitespace-pre-wrap rounded-xl border border-slate-800 bg-[#09101f] p-3.5 text-sm leading-relaxed text-slate-100">
+      <div class="ui-well whitespace-pre-wrap p-3.5 text-sm leading-relaxed text-[var(--text-primary)]">
         {weatherPreviewModal.message}
       </div>
     </div>
@@ -1067,18 +1082,20 @@
 >
   <div class="space-y-3.5 text-xs">
     <div>
-      <label for="w-loc" class="mb-1 block text-slate-300">城市 / 区县名称</label>
+      <label for="w-loc" class="mb-1 block font-medium text-[var(--text-secondary)]">
+        城市 / 区县名称
+      </label>
       <input
         id="w-loc"
         type="text"
         bind:value={wLocation}
         placeholder="例如 烟台莱山区 / 杭州余杭区"
-        class="w-full rounded-lg border border-slate-700 bg-[#09101f] px-3 py-2 text-sm text-slate-100"
+        class="ui-input w-full px-3 py-2 text-sm"
       />
     </div>
     <div class="grid grid-cols-2 gap-3">
       <div>
-        <span class="mb-1 block text-slate-300">提醒模式</span>
+        <span class="mb-1 block font-medium text-[var(--text-secondary)]">提醒模式</span>
         <CustomSelect
           options={[
             { value: 'daily', label: '每天提醒' },
@@ -1089,40 +1106,42 @@
         />
       </div>
       <div>
-        <label for="w-time" class="mb-1 block text-slate-300">推送时间 (HH:MM)</label>
+        <label for="w-time" class="mb-1 block font-medium text-[var(--text-secondary)]">
+          推送时间 (HH:MM)
+        </label>
         <input
           id="w-time"
           type="text"
           bind:value={wTime}
           placeholder="07:30"
-          class="w-full rounded-lg border border-slate-700 bg-[#09101f] px-3 py-2 font-mono text-sm text-slate-100"
+          class="ui-input w-full px-3 py-2 font-mono text-sm"
         />
       </div>
     </div>
     <div>
       <div class="mb-1.5 flex items-center justify-between">
-        <span class="text-slate-300">推送星期</span>
+        <span class="font-medium text-[var(--text-secondary)]">推送星期</span>
         <div class="flex items-center gap-1.5 text-[11px]">
           <button
             type="button"
             onclick={() => (wDays = [1, 2, 3, 4, 5, 6, 7])}
-            class="text-slate-400 hover:text-emerald-300"
+            class="cursor-pointer text-[var(--text-muted)] hover:text-[var(--accent-text)]"
           >
             每天
           </button>
-          <span class="text-slate-700">·</span>
+          <span class="text-[var(--border-strong)]">·</span>
           <button
             type="button"
             onclick={() => (wDays = [1, 2, 3, 4, 5])}
-            class="text-slate-400 hover:text-emerald-300"
+            class="cursor-pointer text-[var(--text-muted)] hover:text-[var(--accent-text)]"
           >
             工作日
           </button>
-          <span class="text-slate-700">·</span>
+          <span class="text-[var(--border-strong)]">·</span>
           <button
             type="button"
             onclick={() => (wDays = [6, 7])}
-            class="text-slate-400 hover:text-emerald-300"
+            class="cursor-pointer text-[var(--text-muted)] hover:text-[var(--accent-text)]"
           >
             仅周末
           </button>
@@ -1134,9 +1153,9 @@
           <button
             type="button"
             onclick={() => toggleWeekday(item.day)}
-            class="rounded-lg border py-1.5 text-center text-xs font-medium transition {active
-              ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'
-              : 'border-slate-800 bg-[#09101f] text-slate-500 hover:border-slate-700 hover:text-slate-300'}"
+            class="cursor-pointer rounded-lg border py-1.5 text-center text-xs font-medium transition-colors duration-150 {active
+              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-recessed)] text-[var(--text-muted)] hover:border-[var(--border-default)] hover:text-[var(--text-primary)]'}"
           >
             周{item.label}
           </button>
@@ -1145,12 +1164,14 @@
     </div>
     <div>
       <div class="mb-1 flex items-center justify-between">
-        <label for="w-pause" class="text-slate-300">临时暂停至（含当天，留空不暂停）</label>
+        <label for="w-pause" class="font-medium text-[var(--text-secondary)]">
+          临时暂停至（含当天，留空不暂停）
+        </label>
         {#if wPausedUntil}
           <button
             type="button"
             onclick={() => (wPausedUntil = '')}
-            class="text-[11px] text-amber-300 hover:underline"
+            class="cursor-pointer text-[11px] text-[var(--tone-amber-text)] hover:underline"
           >
             清除暂停
           </button>
@@ -1160,11 +1181,11 @@
         id="w-pause"
         type="date"
         bind:value={wPausedUntil}
-        class="w-full rounded-lg border border-slate-700 bg-[#09101f] px-3 py-1.5 font-mono text-sm text-slate-100"
+        class="ui-input w-full px-3 py-1.5 font-mono text-sm"
       />
     </div>
-    <div class="flex items-center justify-between rounded-lg border border-slate-800 bg-[#09101f] px-3 py-2">
-      <span class="text-slate-300">启用天气定时推送</span>
+    <div class="ui-well flex items-center justify-between px-3 py-2">
+      <span class="text-[var(--text-secondary)]">启用天气定时推送</span>
       <Switch bind:checked={wEnabled} label="启用天气订阅" />
     </div>
   </div>
@@ -1172,7 +1193,7 @@
     <button
       type="button"
       onclick={() => (editingWeather = null)}
-      class="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs text-slate-300"
+      class="ui-btn-secondary px-3.5 py-1.5 text-xs"
     >
       取消
     </button>
@@ -1180,7 +1201,7 @@
       type="button"
       disabled={wSaving}
       onclick={handleSaveWeather}
-      class="rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-50"
+      class="ui-btn-primary px-4 py-1.5 text-xs"
     >
       {wSaving ? '保存中…' : '保存订阅'}
     </button>

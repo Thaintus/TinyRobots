@@ -151,7 +151,6 @@
         (m) => m.kind === res.memory.kind && !m.archived
       ).length;
       toast.success('已写入记忆');
-      // When adding or converting a memory into a kind already at the 20/kind cap, backend evicts/archives the oldest row -> reload cleanly
       if (entersKindCap && activeKindCount >= 20) {
         await load();
         onchanged?.();
@@ -179,7 +178,6 @@
       const res = await patchMemory(m.id, patch);
       editingMemId = null;
       toast.success('已更新记忆');
-      // If backend deduplicated into another existing row (id changed), reload cleanly so keyed {#each} never duplicates
       if (res.memory.id !== m.id) {
         await load();
         onchanged?.();
@@ -341,7 +339,7 @@
   }
 </script>
 
-<div class="rounded-xl border border-slate-800/90 bg-[#0a1324] text-xs">
+<div class="ui-well text-xs">
   <!-- Compact Always-Visible Summary Strip -->
   <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
     <div class="flex flex-wrap items-center gap-1.5">
@@ -349,10 +347,12 @@
         type="button"
         onclick={() => (expanded = !expanded)}
         aria-expanded={expanded}
-        class="inline-flex items-center gap-1.5 font-semibold text-slate-200 transition hover:text-emerald-300"
+        class="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[var(--text-primary)] transition-colors hover:text-[var(--accent-text)]"
       >
         <svg
-          class="h-3.5 w-3.5 text-slate-400 transition-transform {expanded ? 'rotate-90 text-emerald-400' : ''}"
+          class="h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 {expanded
+            ? 'rotate-90 text-[var(--accent-text)]'
+            : ''}"
           viewBox="0 0 20 20"
           fill="currentColor"
           aria-hidden="true"
@@ -365,11 +365,11 @@
         </svg>
         <span>熟人记忆</span>
       </button>
-      <span class="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+      <span class="ui-badge ui-badge-neutral rounded-full px-2 py-0.5 text-[11px]">
         {memories.length}
       </span>
       {#if familiarity}
-        <span class="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+        <span class="ui-badge ui-badge-emerald rounded-full px-2 py-0.5 text-[11px]">
           {familiarity.label} ({familiarity.active_days}天 · {familiarity.total_user_turns}轮)
         </span>
         <button
@@ -386,7 +386,7 @@
               editingAffinity = !editingAffinity;
             }
           }}
-          class="rounded-full border px-2 py-0.5 text-[11px] transition hover:brightness-110 {affinityBadgeClass(
+          class="ui-badge cursor-pointer rounded-full px-2 py-0.5 text-[11px] transition hover:brightness-105 {affinityBadgeClass(
             familiarity.affinity_tier
           )}"
           title="点击手动调整好感度 (-50 ~ 100)"
@@ -394,17 +394,21 @@
           {familiarity.affinity_label} · {familiarity.affinity}
         </button>
         {#if loading}
-          <span class="text-[10px] text-slate-500">同步中…</span>
+          <span class="text-[10px] text-[var(--text-faint)]">同步中…</span>
         {:else if familiarity.uncurated_count > 0}
-          <span class="text-[11px] text-amber-300">待归纳 {familiarity.uncurated_count}</span>
+          <span class="text-[11px] font-medium text-[var(--tone-amber-text)]">
+            待归纳 {familiarity.uncurated_count}
+          </span>
         {:else}
-          <span class="text-[11px] text-slate-500">已同步</span>
+          <span class="text-[11px] text-[var(--text-faint)]">已同步</span>
         {/if}
         <div
-          class="inline-flex items-center gap-1.5 rounded-full border border-slate-700/70 bg-slate-900/80 px-2 py-0.5"
-          title={familiarity.last_checkin_local ? `上次主动惦记：${familiarity.last_checkin_local}` : '开启后会对到期未完成的待跟进日记克制问候'}
+          class="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5"
+          title={familiarity.last_checkin_local
+            ? `上次主动惦记：${familiarity.last_checkin_local}`
+            : '开启后会对到期未完成的待跟进日记克制问候'}
         >
-          <span class="text-[10px] text-slate-300">主动惦记</span>
+          <span class="text-[10px] text-[var(--text-secondary)]">主动惦记</span>
           <Switch
             checked={Boolean(familiarity.checkin_enabled)}
             disabled={checkinSaving}
@@ -420,7 +424,7 @@
         type="button"
         disabled={curating}
         onclick={handleCurate}
-        class="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 disabled:opacity-50"
+        class="ui-btn-secondary px-2 py-1 text-[11px]"
       >
         {curating ? '归纳中…' : '立即归纳'}
       </button>
@@ -429,18 +433,20 @@
           type="button"
           disabled={compacting}
           onclick={handleCompact}
-          class="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-200 hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
+          class="ui-btn-secondary px-2 py-1 text-[11px]"
         >
-          {compacting ? '压缩中…' : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
+          {compacting
+            ? '压缩中…'
+            : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
         </button>
         <button
           type="button"
           onclick={handleCopyMarkdown}
-          class="rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+          class="ui-btn-secondary px-2 py-1 text-[11px]"
         >
           复制 MD
         </button>
-        <label class="ml-0.5 flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
+        <label class="ml-0.5 flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-muted)]">
           <input type="checkbox" bind:checked={includeArchived} />
           含归档
         </label>
@@ -448,7 +454,7 @@
           <button
             type="button"
             onclick={handleClearAll}
-            class="rounded-lg px-2 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10"
+            class="ui-btn-danger px-2 py-1 text-[11px]"
           >
             清空
           </button>
@@ -458,9 +464,7 @@
         type="button"
         onclick={() => (expanded = !expanded)}
         aria-expanded={expanded}
-        class="rounded-lg border px-2.5 py-1 text-[11px] font-medium transition {expanded
-          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-          : 'border-slate-700/80 bg-slate-800/60 text-slate-300 hover:border-slate-600 hover:text-slate-100'}"
+        class="{expanded ? 'ui-btn-accent-soft' : 'ui-btn-secondary'} px-2.5 py-1 text-[11px]"
       >
         {expanded ? '收起档案' : '展开档案'}
       </button>
@@ -468,342 +472,361 @@
   </div>
 
   {#if expanded}
-    <div class="max-h-72 space-y-3 overflow-y-auto border-t border-slate-800/80 p-3">
-
-  <!-- Affinity Slider Editor -->
-  {#if editingAffinity}
-    <div class="flex flex-wrap items-center gap-3 rounded-lg border border-slate-700/70 bg-[#0d1629] px-3 py-2">
-      <span class="text-slate-300">好感度：</span>
-      <input type="range" min="-50" max="100" bind:value={affinityDraft} class="w-40" />
-      <span class="rounded-full border px-2 py-0.5 text-[11px] {affinityBadgeClass(liveAffPreview.tier)}">
-        {liveAffPreview.label} · {affinityDraft}
-      </span>
-      <button
-        type="button"
-        onclick={() => handleSaveNotes({ affinity: affinityDraft })}
-        class="rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950"
-      >
-        保存
-      </button>
-      <button
-        type="button"
-        onclick={() => (editingAffinity = false)}
-        class="text-[11px] text-slate-400 hover:text-slate-200"
-      >
-        取消
-      </button>
-    </div>
-  {/if}
-
-  <!-- Quick Add Memory -->
-  <form onsubmit={handleAdd} class="flex flex-wrap items-center gap-2">
-    <div class="w-24">
-      <CustomSelect
-        size="sm"
-        options={[
-          { value: 'fact', label: 'L1 画像' },
-          { value: 'episode', label: 'L2 日记' },
-        ]}
-        value={newKind}
-        onchange={(v) => (newKind = v as 'fact' | 'episode')}
-      />
-    </div>
-    <input
-      type="text"
-      bind:value={newFact}
-      placeholder="手动补充记忆（点击已有词条可编辑）"
-      class="min-w-[12rem] flex-1 rounded-lg border border-slate-700/80 bg-[#09101f] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/70 focus:outline-none"
-    />
-    {#if newKind === 'episode'}
-      <label class="flex cursor-pointer items-center gap-1 text-[11px] text-slate-300">
-        <input type="checkbox" bind:checked={newFollowUp} />
-        待跟进
-      </label>
-    {/if}
-    <button
-      type="submit"
-      disabled={!newFact.trim()}
-      class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
-    >
-      + 记住
-    </button>
-  </form>
-
-  <!-- L1 Facts Chips -->
-  {#if facts.length > 0}
-    <div class="flex flex-wrap items-center gap-1.5">
-      <span class="text-[11px] text-slate-400">画像：</span>
-      {#each facts as m (m.id)}
-        {#if editingMemId === m.id}
-          <div class="flex items-center gap-1">
-            <input
-              type="text"
-              bind:value={editingMemText}
-              class="w-44 rounded-md border border-emerald-500/60 bg-[#09101f] px-2 py-0.5 text-xs text-slate-100"
-            />
-            <button
-              type="button"
-              onclick={() => handleSaveEdit(m)}
-              class="rounded bg-emerald-500 px-1.5 py-0.5 text-[11px] font-medium text-slate-950"
-            >
-              存
-            </button>
-            <button
-              type="button"
-              onclick={() => (editingMemId = null)}
-              class="text-slate-400 hover:text-slate-200"
-            >
-              ✕
-            </button>
-          </div>
-        {:else}
-          <span
-            class="inline-flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-slate-200 {m.archived
-              ? 'opacity-50'
-              : ''}"
-          >
-            <button
-              type="button"
-              onclick={() => {
-                editingMemId = m.id;
-                editingMemText = m.fact;
-              }}
-              class="hover:text-emerald-300"
-            >
-              {m.fact}
-            </button>
-            <button
-              type="button"
-              disabled={!!busyIds[m.id]}
-              onclick={() => handleToggleArchived(m)}
-              title={m.archived ? '恢复为活跃画像' : '归档此条画像'}
-              class="text-[10px] text-slate-400 hover:text-amber-300 disabled:opacity-40"
-            >
-              {m.archived ? '恢复' : '档'}
-            </button>
-            <button
-              type="button"
-              disabled={!!busyIds[m.id]}
-              onclick={() => handleDeleteMem(m.id)}
-              aria-label="删除记忆"
-              class="text-slate-400 hover:text-rose-400 disabled:opacity-40"
-            >
-              ×
-            </button>
+    <div class="max-h-72 space-y-3 overflow-y-auto border-t border-[var(--border-subtle)] p-3">
+      <!-- Affinity Slider Editor -->
+      {#if editingAffinity}
+        <div class="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+          <span class="text-[var(--text-secondary)]">好感度：</span>
+          <input type="range" min="-50" max="100" bind:value={affinityDraft} class="w-40" />
+          <span class="ui-badge rounded-full px-2 py-0.5 text-[11px] {affinityBadgeClass(liveAffPreview.tier)}">
+            {liveAffPreview.label} · {affinityDraft}
           </span>
-        {/if}
-      {/each}
-    </div>
-  {/if}
-
-  <!-- L2 Episodes -->
-  {#if episodes.length > 0}
-    <div class="flex flex-wrap items-center gap-1.5">
-      <span class="text-[11px] text-slate-400">日记：</span>
-      {#each episodes as m (m.id)}
-        {#if editingMemId === m.id}
-          <div class="flex flex-wrap items-center gap-1">
-            <input
-              type="text"
-              bind:value={editingMemDate}
-              placeholder="YYYY-MM-DD"
-              class="w-24 rounded-md border border-sky-500/50 bg-[#09101f] px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
-            />
-            <input
-              type="text"
-              bind:value={editingMemText}
-              class="w-48 rounded-md border border-emerald-500/60 bg-[#09101f] px-2 py-0.5 text-xs text-slate-100"
-            />
-            <button
-              type="button"
-              onclick={() => handleSaveEdit(m)}
-              class="rounded bg-emerald-500 px-1.5 py-0.5 text-[11px] font-medium text-slate-950"
-            >
-              存
-            </button>
-            <button
-              type="button"
-              onclick={() => (editingMemId = null)}
-              class="text-slate-400 hover:text-slate-200"
-            >
-              ✕
-            </button>
-          </div>
-        {:else}
-          <span
-            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] {m.follow_up
-              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-              : 'border-sky-500/30 bg-sky-500/10 text-sky-200'} {m.archived ? 'opacity-50' : ''}"
+          <button
+            type="button"
+            onclick={() => handleSaveNotes({ affinity: affinityDraft })}
+            class="ui-btn-primary px-2.5 py-1 text-[11px]"
           >
-            {#if m.event_date}
-              <span class="opacity-70">[{m.event_date.length === 10 ? m.event_date.slice(5) : m.event_date}]</span>
-            {/if}
-            <button
-              type="button"
-              onclick={() => {
-                editingMemId = m.id;
-                editingMemText = m.fact;
-                editingMemDate = m.event_date;
-              }}
-              class="hover:underline"
-              title="点击编辑日记内容与日期"
-            >
-              {m.fact}
-            </button>
-            {#if !m.archived}
-              <button
-                type="button"
-                disabled={!!busyIds[m.id]}
-                onclick={() => handleToggleFollowUp(m)}
-                title={m.follow_up ? '取消待跟进标记' : '标记为待跟进'}
-                class="opacity-80 hover:opacity-100 disabled:opacity-40"
-              >
-                {m.follow_up ? '★' : '☆'}
-              </button>
-            {/if}
-            <button
-              type="button"
-              disabled={!!busyIds[m.id]}
-              onclick={() => handleToggleArchived(m)}
-              title={m.archived ? '恢复日记' : '归档日记'}
-              class="text-[10px] opacity-70 hover:text-amber-200 hover:opacity-100 disabled:opacity-40"
-            >
-              {m.archived ? '恢复' : '档'}
-            </button>
-            <button
-              type="button"
-              disabled={!!busyIds[m.id]}
-              onclick={() => handleDeleteMem(m.id)}
-              aria-label="删除日记"
-              class="opacity-70 hover:text-rose-300 disabled:opacity-40"
-            >
-              ×
-            </button>
-          </span>
-        {/if}
-      {/each}
-    </div>
-  {/if}
-
-  <!-- Persona Note & Rolling Summary -->
-  {#if familiarity}
-    <div class="grid grid-cols-1 gap-2 xl:grid-cols-2">
-      <!-- Persona Note -->
-      <div class="rounded-lg border border-emerald-500/25 bg-emerald-950/20 p-2.5">
-        <div class="mb-1 flex items-center justify-between">
-          <span class="font-medium text-emerald-300">人格印象 (persona_note)</span>
-          <div class="flex items-center gap-2">
-            {#if !editingPersona}
-              <button
-                type="button"
-                onclick={() => {
-                  personaDraft = familiarity?.persona_note || '';
-                  editingPersona = true;
-                }}
-                class="text-[11px] text-slate-400 hover:text-emerald-300"
-              >
-                编辑
-              </button>
-            {/if}
-          </div>
+            保存
+          </button>
+          <button
+            type="button"
+            onclick={() => (editingAffinity = false)}
+            class="ui-btn-ghost px-1.5 py-1 text-[11px]"
+          >
+            取消
+          </button>
         </div>
-        {#if editingPersona}
-          <textarea
-            rows="3"
-            bind:value={personaDraft}
-            placeholder="坤坤对TA的第一人称私房印象（≤200字）"
-            class="w-full rounded-lg border border-slate-700 bg-[#09101f] p-2 text-xs text-slate-100"
-          ></textarea>
-          <div class="mt-1.5 flex justify-end gap-2">
-            <button
-              type="button"
-              onclick={() => (editingPersona = false)}
-              class="text-[11px] text-slate-400"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onclick={() => handleSaveNotes({ persona_note: personaDraft })}
-              class="rounded bg-emerald-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950"
-            >
-              保存
-            </button>
-          </div>
-        {:else}
-          <p class="leading-relaxed text-slate-300">
-            {familiarity.persona_note || '（暂无，待多聊几轮后自动形成或点击「立即归纳」）'}
-          </p>
-        {/if}
-      </div>
+      {/if}
 
-      <!-- Rolling Summary -->
-      <div class="rounded-lg border border-sky-500/25 bg-sky-950/20 p-2.5">
-        <div class="mb-1 flex items-center justify-between">
-          <span class="font-medium text-sky-300">前情压缩 (rolling_summary)</span>
-          <div class="flex items-center gap-2">
-            {#if !editingSummary}
-              <button
-                type="button"
-                onclick={() => {
-                  summaryDraft = familiarity?.rolling_summary || '';
-                  editingSummary = true;
-                }}
-                class="text-[11px] text-slate-400 hover:text-sky-300"
+      <!-- Quick Add Memory -->
+      <form onsubmit={handleAdd} class="flex flex-wrap items-center gap-2">
+        <div class="w-24">
+          <CustomSelect
+            size="sm"
+            options={[
+              { value: 'fact', label: 'L1 画像' },
+              { value: 'episode', label: 'L2 日记' },
+            ]}
+            value={newKind}
+            onchange={(v) => (newKind = v as 'fact' | 'episode')}
+          />
+        </div>
+        <input
+          type="text"
+          bind:value={newFact}
+          placeholder="手动补充记忆（点击已有词条可编辑）"
+          class="ui-input min-w-[12rem] flex-1 bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
+        />
+        {#if newKind === 'episode'}
+          <label class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+            <input type="checkbox" bind:checked={newFollowUp} />
+            待跟进
+          </label>
+        {/if}
+        <button
+          type="submit"
+          disabled={!newFact.trim()}
+          class="ui-btn-accent-soft px-3 py-1.5 text-xs"
+        >
+          <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
+          </svg>
+          <span>记住</span>
+        </button>
+      </form>
+
+      <!-- L1 Facts Chips -->
+      {#if facts.length > 0}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] font-medium text-[var(--text-muted)]">画像：</span>
+          {#each facts as m (m.id)}
+            {#if editingMemId === m.id}
+              <div class="flex items-center gap-1">
+                <input
+                  type="text"
+                  bind:value={editingMemText}
+                  class="ui-input w-44 bg-[var(--bg-surface)] px-2 py-0.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onclick={() => handleSaveEdit(m)}
+                  class="ui-btn-primary px-2 py-0.5 text-[11px]"
+                >
+                  存
+                </button>
+                <button
+                  type="button"
+                  onclick={() => (editingMemId = null)}
+                  aria-label="取消编辑"
+                  class="ui-btn-ghost p-0.5"
+                >
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                  </svg>
+                </button>
+              </div>
+            {:else}
+              <span
+                class="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--text-primary)] {m.archived
+                  ? 'opacity-50'
+                  : ''}"
               >
-                编辑
-              </button>
-              {#if familiarity.rolling_summary}
                 <button
                   type="button"
                   onclick={() => {
-                    if (confirm('确定清空前情压缩摘要并重置摘要游标吗？')) {
-                      void handleSaveNotes({ rolling_summary: '', reset_summary_cursor: true });
-                    }
+                    editingMemId = m.id;
+                    editingMemText = m.fact;
                   }}
-                  class="text-[11px] text-slate-400 hover:text-rose-300"
+                  class="cursor-pointer transition-colors hover:text-[var(--accent-text)]"
                 >
-                  重置
+                  {m.fact}
+                </button>
+                <button
+                  type="button"
+                  disabled={!!busyIds[m.id]}
+                  onclick={() => handleToggleArchived(m)}
+                  title={m.archived ? '恢复为活跃画像' : '归档此条画像'}
+                  class="cursor-pointer text-[10px] text-[var(--text-muted)] hover:text-[var(--tone-amber-text)] disabled:opacity-40"
+                >
+                  {m.archived ? '恢复' : '档'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!!busyIds[m.id]}
+                  onclick={() => handleDeleteMem(m.id)}
+                  aria-label="删除记忆"
+                  class="cursor-pointer text-[var(--text-muted)] hover:text-[var(--tone-rose-text)] disabled:opacity-40"
+                >
+                  <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                  </svg>
+                </button>
+              </span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+
+      <!-- L2 Episodes -->
+      {#if episodes.length > 0}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] font-medium text-[var(--text-muted)]">日记：</span>
+          {#each episodes as m (m.id)}
+            {#if editingMemId === m.id}
+              <div class="flex flex-wrap items-center gap-1">
+                <input
+                  type="text"
+                  bind:value={editingMemDate}
+                  placeholder="YYYY-MM-DD"
+                  class="ui-input w-24 bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px]"
+                />
+                <input
+                  type="text"
+                  bind:value={editingMemText}
+                  class="ui-input w-48 bg-[var(--bg-surface)] px-2 py-0.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onclick={() => handleSaveEdit(m)}
+                  class="ui-btn-primary px-2 py-0.5 text-[11px]"
+                >
+                  存
+                </button>
+                <button
+                  type="button"
+                  onclick={() => (editingMemId = null)}
+                  aria-label="取消编辑"
+                  class="ui-btn-ghost p-0.5"
+                >
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                  </svg>
+                </button>
+              </div>
+            {:else}
+              <span
+                class="ui-badge rounded-full px-2.5 py-0.5 text-[11px] {m.follow_up
+                  ? 'ui-badge-amber'
+                  : 'ui-badge-sky'} {m.archived ? 'opacity-50' : ''}"
+              >
+                {#if m.event_date}
+                  <span class="opacity-75">[{m.event_date.length === 10 ? m.event_date.slice(5) : m.event_date}]</span>
+                {/if}
+                <button
+                  type="button"
+                  onclick={() => {
+                    editingMemId = m.id;
+                    editingMemText = m.fact;
+                    editingMemDate = m.event_date;
+                  }}
+                  class="cursor-pointer hover:underline"
+                  title="点击编辑日记内容与日期"
+                >
+                  {m.fact}
+                </button>
+                {#if !m.archived}
+                  <button
+                    type="button"
+                    disabled={!!busyIds[m.id]}
+                    onclick={() => handleToggleFollowUp(m)}
+                    title={m.follow_up ? '取消待跟进标记' : '标记为待跟进'}
+                    aria-label={m.follow_up ? '取消待跟进标记' : '标记为待跟进'}
+                    class="cursor-pointer opacity-80 hover:opacity-100 disabled:opacity-40"
+                  >
+                    {#if m.follow_up}
+                      <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                        <path
+                          fill-rule="evenodd"
+                          d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z"
+                          clip-rule="evenodd"
+                        />
+                      </svg>
+                    {:else}
+                      <svg class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                      </svg>
+                    {/if}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  disabled={!!busyIds[m.id]}
+                  onclick={() => handleToggleArchived(m)}
+                  title={m.archived ? '恢复日记' : '归档日记'}
+                  class="cursor-pointer text-[10px] opacity-75 hover:opacity-100 disabled:opacity-40"
+                >
+                  {m.archived ? '恢复' : '档'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!!busyIds[m.id]}
+                  onclick={() => handleDeleteMem(m.id)}
+                  aria-label="删除日记"
+                  class="cursor-pointer opacity-75 hover:text-[var(--tone-rose-text)] hover:opacity-100 disabled:opacity-40"
+                >
+                  <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                    <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                  </svg>
+                </button>
+              </span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+
+      <!-- Persona Note & Rolling Summary -->
+      {#if familiarity}
+        <div class="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
+          <!-- Persona Note -->
+          <div class="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] p-2.5">
+            <div class="mb-1 flex items-center justify-between">
+              <span class="font-medium text-[var(--accent-text)]">人格印象 (persona_note)</span>
+              {#if !editingPersona}
+                <button
+                  type="button"
+                  onclick={() => {
+                    personaDraft = familiarity?.persona_note || '';
+                    editingPersona = true;
+                  }}
+                  class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-text)]"
+                >
+                  编辑
                 </button>
               {/if}
+            </div>
+            {#if editingPersona}
+              <textarea
+                rows="3"
+                bind:value={personaDraft}
+                placeholder="坤坤对TA的第一人称私房印象（≤200字）"
+                class="ui-input w-full bg-[var(--bg-surface)] p-2 text-xs"
+              ></textarea>
+              <div class="mt-1.5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onclick={() => (editingPersona = false)}
+                  class="ui-btn-ghost px-2 py-0.5 text-[11px]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onclick={() => handleSaveNotes({ persona_note: personaDraft })}
+                  class="ui-btn-primary px-2.5 py-0.5 text-[11px]"
+                >
+                  保存
+                </button>
+              </div>
+            {:else}
+              <p class="leading-relaxed text-[var(--text-secondary)]">
+                {familiarity.persona_note || '（暂无，待多聊几轮后自动形成或点击「立即归纳」）'}
+              </p>
+            {/if}
+          </div>
+
+          <!-- Rolling Summary -->
+          <div class="rounded-lg border border-[var(--tone-sky-border)] bg-[var(--tone-sky-bg)] p-2.5">
+            <div class="mb-1 flex items-center justify-between">
+              <span class="font-medium text-[var(--tone-sky-text)]">前情压缩 (rolling_summary)</span>
+              <div class="flex items-center gap-2">
+                {#if !editingSummary}
+                  <button
+                    type="button"
+                    onclick={() => {
+                      summaryDraft = familiarity?.rolling_summary || '';
+                      editingSummary = true;
+                    }}
+                    class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--tone-sky-text)]"
+                  >
+                    编辑
+                  </button>
+                  {#if familiarity.rolling_summary}
+                    <button
+                      type="button"
+                      onclick={() => {
+                        if (confirm('确定清空前情压缩摘要并重置摘要游标吗？')) {
+                          void handleSaveNotes({ rolling_summary: '', reset_summary_cursor: true });
+                        }
+                      }}
+                      class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--tone-rose-text)]"
+                    >
+                      重置
+                    </button>
+                  {/if}
+                {/if}
+              </div>
+            </div>
+            {#if editingSummary}
+              <textarea
+                rows="3"
+                bind:value={summaryDraft}
+                placeholder="第一人称前情小本本（≤360字）"
+                class="ui-input w-full bg-[var(--bg-surface)] p-2 text-xs"
+              ></textarea>
+              <div class="mt-1.5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onclick={() => (editingSummary = false)}
+                  class="ui-btn-ghost px-2 py-0.5 text-[11px]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onclick={() => handleSaveNotes({ rolling_summary: summaryDraft })}
+                  class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]"
+                >
+                  保存
+                </button>
+              </div>
+            {:else}
+              <p class="leading-relaxed text-[var(--text-secondary)]">
+                {familiarity.rolling_summary || '（对话超过近期窗口后自动滚动压缩）'}
+              </p>
             {/if}
           </div>
         </div>
-        {#if editingSummary}
-          <textarea
-            rows="3"
-            bind:value={summaryDraft}
-            placeholder="第一人称前情小本本（≤360字）"
-            class="w-full rounded-lg border border-slate-700 bg-[#09101f] p-2 text-xs text-slate-100"
-          ></textarea>
-          <div class="mt-1.5 flex justify-end gap-2">
-            <button
-              type="button"
-              onclick={() => (editingSummary = false)}
-              class="text-[11px] text-slate-400"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onclick={() => handleSaveNotes({ rolling_summary: summaryDraft })}
-              class="rounded bg-sky-500 px-2.5 py-0.5 text-[11px] font-semibold text-slate-950"
-            >
-              保存
-            </button>
-          </div>
-        {:else}
-          <p class="leading-relaxed text-slate-300">
-            {familiarity.rolling_summary || '（对话超过近期窗口后自动滚动压缩）'}
-          </p>
-        {/if}
-      </div>
-    </div>
-  {/if}
-
-  {#if loading}
-    <div class="text-[11px] text-slate-500">同步记忆中…</div>
-  {/if}
+      {/if}
     </div>
   {/if}
 </div>

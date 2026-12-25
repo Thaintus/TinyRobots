@@ -32,23 +32,25 @@
 {#if open}
   <!-- Intentionally does NOT close on backdrop click to prevent accidental form loss -->
   <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+    class="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+    style="background-color: var(--backdrop);"
     role="dialog"
     aria-modal="true"
     aria-label={title}
   >
     <div
-      class="flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-[#0d1628] shadow-2xl shadow-black/70 {maxWidth}"
+      class="ui-modal-enter flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-elevated)] {maxWidth}"
+      style="box-shadow: var(--shadow-float);"
     >
-      <div class="flex items-center justify-between border-b border-slate-800/90 px-5 py-3.5">
-        <h3 class="text-base font-semibold text-slate-100">{title}</h3>
+      <div class="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+        <h3 class="text-base font-semibold tracking-[-0.01em] text-[var(--text-primary)]">{title}</h3>
         <button
           type="button"
           onclick={onclose}
           aria-label="关闭弹窗"
-          class="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          class="ui-btn-ghost rounded-lg p-1.5"
         >
-          <svg class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <svg class="h-4.5 w-4.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path
               d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z"
             />
@@ -61,7 +63,7 @@
       </div>
 
       {#if footer}
-        <div class="flex items-center justify-end gap-2 border-t border-slate-800/90 bg-[#0a1222] px-5 py-3">
+        <div class="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-5 py-3">
           {@render footer()}
         </div>
       {/if}
