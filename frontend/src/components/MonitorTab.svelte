@@ -31,12 +31,21 @@
   let {
     overview,
     onrefresh,
+    onoverviewPatched,
     onsourcesReordered,
   }: {
     overview: MonitorOverview;
     onrefresh: () => Promise<void> | void;
+    onoverviewPatched?: (updater: (cur: MonitorOverview) => MonitorOverview) => void;
     onsourcesReordered?: (order: string[], custom: boolean) => void;
   } = $props();
+
+  function cleanEventText(raw: string): string {
+    return raw
+      .replace(/(?:https?:\/\/|\b)(?:t\.co|pic\.twitter\.com)\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
 
   let checking = $state(false);
   let pushing = $state(false);
@@ -118,7 +127,14 @@
     try {
       await deleteMonitorSource(s.name);
       toast.success(`已删除数据源 ${s.name}`);
-      await onrefresh();
+      if (onoverviewPatched) {
+        onoverviewPatched((cur) => ({
+          ...cur,
+          sources: cur.sources.filter((x) => x.name !== s.name),
+        }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除数据源失败');
     }
@@ -129,7 +145,11 @@
     try {
       const res = await createBackup();
       toast.success(`已生成热备：${res.backup.filename} (${formatBytes(res.backup.size_bytes)})`);
-      await onrefresh();
+      if (onoverviewPatched && res.backups) {
+        onoverviewPatched((cur) => ({ ...cur, backups: res.backups }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '热备失败');
     } finally {
@@ -149,10 +169,17 @@
     if (!remSpec.trim()) return;
     remSaving = true;
     try {
-      await createReminder(sk, remSpec.trim());
+      const res = await createReminder(sk, remSpec.trim());
       remSpec = '';
       toast.success('已创建定时提醒');
-      await onrefresh();
+      if (onoverviewPatched && res.reminder) {
+        onoverviewPatched((cur) => ({
+          ...cur,
+          reminders: [res.reminder, ...(cur.reminders ?? []).filter((r) => r.id !== res.reminder.id)],
+        }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '创建提醒失败');
     } finally {
@@ -164,7 +191,14 @@
     try {
       await deleteReminder(id);
       toast.success(`已删除提醒 #${id}`);
-      await onrefresh();
+      if (onoverviewPatched) {
+        onoverviewPatched((cur) => ({
+          ...cur,
+          reminders: (cur.reminders ?? []).filter((r) => r.id !== id),
+        }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除提醒失败');
     }
@@ -668,9 +702,20 @@
     if (sourceBusy[name]) return;
     sourceBusy = { ...sourceBusy, [name]: true };
     try {
-      await toggleMonitorSource(name, enabled);
-      toast.success(`${name} 已${enabled ? '启用' : '禁用'}`);
-      await onrefresh();
+      const res = await toggleMonitorSource(name, enabled);
+      toast.success(`${name} 已${res.enabled ? '启用' : '禁用'}`);
+      if (onoverviewPatched) {
+        onoverviewPatched((cur) => ({
+          ...cur,
+          sources: cur.sources.map((s) =>
+            s.name === name
+              ? { ...s, enabled: res.enabled, overridden: res.enabled !== s.default_enabled }
+              : s
+          ),
+        }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '切换失败');
     } finally {
@@ -707,7 +752,7 @@
     try {
       const origLoc = (editingWeather.location_query || editingWeather.location_name).trim();
       const trimmedLoc = wLocation.trim();
-      await updateWeatherSub({
+      const res = await updateWeatherSub({
         session_key: editingWeather.session_key,
         location_query: trimmedLoc && trimmedLoc !== origLoc ? trimmedLoc : undefined,
         mode: wMode,
@@ -718,7 +763,16 @@
       });
       toast.success('天气订阅已更新');
       editingWeather = null;
-      await onrefresh();
+      if (onoverviewPatched && res.subscription) {
+        onoverviewPatched((cur) => ({
+          ...cur,
+          weather_subscriptions: cur.weather_subscriptions.map((x) =>
+            x.session_key === res.subscription.session_key ? res.subscription : x
+          ),
+        }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '更新天气订阅失败');
     } finally {
@@ -751,7 +805,16 @@
     try {
       await deleteWeatherSub(w.session_key);
       toast.success('已删除天气订阅');
-      await onrefresh();
+      if (onoverviewPatched) {
+        onoverviewPatched((cur) => ({
+          ...cur,
+          weather_subscriptions: cur.weather_subscriptions.filter(
+            (x) => x.session_key !== w.session_key
+          ),
+        }));
+      } else {
+        await onrefresh();
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
     }
@@ -1232,6 +1295,18 @@
       <div class="space-y-2">
         {#each overview.latest_events as ev (ev.fingerprint)}
           {@const extUrl = safeExternalUrl(ev.url)}
+          {@const cleanTitle = cleanEventText(ev.title)}
+          {@const cleanTitleZh = cleanEventText(ev.title_zh || '')}
+          {@const cleanTitleEn = cleanEventText(ev.title_en || '')}
+          {@const cleanSummary = cleanEventText(ev.summary)}
+          {@const cleanSummaryZh = cleanEventText(ev.summary_zh || '')}
+          {@const cleanSummaryEn = cleanEventText(ev.summary_en || '')}
+          {@const primaryTitle = cleanTitleZh || cleanTitle}
+          {@const origTitle = cleanTitleZh ? cleanTitle : cleanTitleEn}
+          {@const primarySummary = cleanSummaryZh || cleanSummary}
+          {@const origSummary = cleanSummaryZh ? cleanSummary : cleanSummaryEn}
+          {@const showSummary =
+            !!primarySummary && cleanSummary !== cleanTitle && primarySummary !== primaryTitle}
           <div class="ui-card p-3 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -1269,11 +1344,19 @@
                 {/if}
               </div>
             </div>
-            <p class="mt-1.5 font-medium text-[var(--text-primary)]">{ev.title}</p>
-            {#if ev.summary}
+            <p class="mt-1.5 font-medium text-[var(--text-primary)]">{primaryTitle}</p>
+            {#if origTitle && origTitle !== primaryTitle}
+              <p class="mt-0.5 text-[11px] text-[var(--text-faint)]">原文：{origTitle}</p>
+            {/if}
+            {#if showSummary}
               <p class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                {ev.summary}
+                {primarySummary}
               </p>
+              {#if origSummary && origSummary !== primarySummary}
+                <p class="mt-0.5 line-clamp-2 text-[11px] text-[var(--text-faint)]">
+                  原文：{origSummary}
+                </p>
+              {/if}
             {/if}
           </div>
         {/each}

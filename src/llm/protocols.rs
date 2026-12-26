@@ -524,7 +524,10 @@ pub fn extract_anthropic_text(data: &Value) -> Result<String, LLMError> {
             })
             .collect();
         if !parts.is_empty() {
-            return Ok(parts.join("\n").trim().to_string());
+            let joined = parts.join("\n").trim().to_string();
+            if !joined.is_empty() {
+                return Ok(joined);
+            }
         }
     }
     Err(LLMError::new("Anthropic 返回中未找到有效文本内容"))
@@ -558,7 +561,10 @@ pub fn extract_gemini_text(data: &Value) -> Result<String, LLMError> {
                     })
                     .collect();
                 if !texts.is_empty() {
-                    return Ok(texts.concat().trim().to_string());
+                    let joined = texts.concat().trim().to_string();
+                    if !joined.is_empty() {
+                        return Ok(joined);
+                    }
                 }
             }
             if let Some(finish) = cand

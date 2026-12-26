@@ -371,6 +371,29 @@ impl LLMClient {
         map.insert(key, quirks);
     }
 
+    pub(crate) fn quirk_key(url: &str, model: &str, desired_effort: &str) -> QuirkKey {
+        let eff_bucket = if desired_effort == "off" { "off" } else { "on" }.to_string();
+        (url.to_string(), model.to_ascii_lowercase(), eff_bucket)
+    }
+
+    pub(crate) fn is_thinking_unsupported(&self, key: &NoThinkKey) -> bool {
+        self.no_thinking_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    pub(crate) fn mark_thinking_unsupported(&self, key: NoThinkKey) {
+        let mut set = self
+            .no_thinking_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() > 256 {
+            set.clear();
+        }
+        set.insert(key);
+    }
+
     pub(crate) fn is_tools_unsupported(&self, key: &NoToolsKey) -> bool {
         self.no_tools_models
             .lock()
@@ -476,8 +499,7 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let eff_bucket = if desired_effort == "off" { "off" } else { "on" }.to_string();
-                let cache_key: QuirkKey = (url.clone(), model.to_ascii_lowercase(), eff_bucket);
+                let cache_key = Self::quirk_key(&url, model, &desired_effort);
                 let mut quirks = {
                     let map = self.openai_quirks.lock().unwrap_or_else(|e| e.into_inner());
                     map.get(&cache_key)
@@ -592,8 +614,7 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let eff_bucket = if desired_effort == "off" { "off" } else { "on" }.to_string();
-                let cache_key: QuirkKey = (url.clone(), model.to_ascii_lowercase(), eff_bucket);
+                let cache_key = Self::quirk_key(&url, model, &desired_effort);
                 let mut quirks = {
                     let map = self.openai_quirks.lock().unwrap_or_else(|e| e.into_inner());
                     map.get(&cache_key)
@@ -703,66 +724,88 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let mut ant_msgs: Vec<Map<String, Value>> = normalize_turn_messages(messages)
-                    .into_iter()
-                    .map(|m| {
-                        let mut obj = Map::new();
-                        let role = if m.role == "assistant" {
-                            "assistant"
-                        } else {
-                            "user"
-                        };
-                        obj.insert("role".to_string(), Value::String(role.to_string()));
-                        obj.insert("content".to_string(), Value::String(m.content));
-                        obj
-                    })
-                    .collect();
+                let build_ant_payload = |thinking_budget: Option<i64>| -> Result<Vec<u8>, LLMError> {
+                    let mut ant_msgs: Vec<Map<String, Value>> = normalize_turn_messages(messages)
+                        .into_iter()
+                        .map(|m| {
+                            let mut obj = Map::new();
+                            let role = if m.role == "assistant" {
+                                "assistant"
+                            } else {
+                                "user"
+                            };
+                            obj.insert("role".to_string(), Value::String(role.to_string()));
+                            obj.insert("content".to_string(), Value::String(m.content));
+                            obj
+                        })
+                        .collect();
 
-                if !img_slice.is_empty() {
-                    for img in img_slice {
-                        if !ANTHROPIC_IMAGE_MIMES.contains(&img.mime_type.as_str()) {
-                            return Err(LLMError::new(format!(
-                                "Anthropic 暂不支持 {} 格式图片（支持 JPEG / PNG / GIF / WEBP）",
-                                img.mime_type
-                            )));
-                        }
-                    }
-                    for msg in ant_msgs.iter_mut().rev() {
-                        if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
-                            let mut blocks: Vec<Value> = img_slice
-                                .iter()
-                                .map(|img| {
-                                    json!({
-                                        "type": "image",
-                                        "source": {
-                                            "type": "base64",
-                                            "media_type": img.mime_type,
-                                            "data": img.data_b64,
-                                        }
-                                    })
-                                })
-                                .collect();
-                            let txt_val = msg
-                                .get("content")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !txt_val.is_empty() {
-                                blocks.push(json!({ "type": "text", "text": txt_val }));
+                    if !img_slice.is_empty() {
+                        for img in img_slice {
+                            if !ANTHROPIC_IMAGE_MIMES.contains(&img.mime_type.as_str()) {
+                                return Err(LLMError::new(format!(
+                                    "Anthropic 暂不支持 {} 格式图片（支持 JPEG / PNG / GIF / WEBP）",
+                                    img.mime_type
+                                )));
                             }
-                            msg.insert("content".to_string(), Value::Array(blocks));
-                            break;
+                        }
+                        for msg in ant_msgs.iter_mut().rev() {
+                            if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
+                                let mut blocks: Vec<Value> = img_slice
+                                    .iter()
+                                    .map(|img| {
+                                        json!({
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": img.mime_type,
+                                                "data": img.data_b64,
+                                            }
+                                        })
+                                    })
+                                    .collect();
+                                let txt_val = msg
+                                    .get("content")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !txt_val.is_empty() {
+                                    blocks.push(json!({ "type": "text", "text": txt_val }));
+                                }
+                                msg.insert("content".to_string(), Value::Array(blocks));
+                                break;
+                            }
                         }
                     }
-                }
 
-                let mut body = Map::new();
-                body.insert("model".to_string(), Value::String(model.to_string()));
-                body.insert("max_tokens".to_string(), json!(max_tokens));
-                body.insert(
-                    "messages".to_string(),
-                    Value::Array(ant_msgs.into_iter().map(Value::Object).collect()),
-                );
+                    let mut body = Map::new();
+                    body.insert("model".to_string(), Value::String(model.to_string()));
+                    body.insert("max_tokens".to_string(), json!(max_tokens));
+                    body.insert(
+                        "messages".to_string(),
+                        Value::Array(ant_msgs.into_iter().map(Value::Object).collect()),
+                    );
+                    if let Some(budget) = thinking_budget {
+                        body.insert(
+                            "thinking".to_string(),
+                            json!({ "type": "enabled", "budget_tokens": budget }),
+                        );
+                        body.insert(
+                            "max_tokens".to_string(),
+                            json!(16384_i64.min(max_tokens.max(budget + 512))),
+                        );
+                    } else {
+                        body.insert("temperature".to_string(), json!(temperature));
+                    }
+                    if !system_prompt.trim().is_empty() {
+                        body.insert(
+                            "system".to_string(),
+                            Value::String(system_prompt.trim().to_string()),
+                        );
+                    }
+                    serde_json::to_vec(&body)
+                        .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))
+                };
 
                 let ant_tkey: NoThinkKey = (
                     "anthropic".to_string(),
@@ -770,39 +813,15 @@ impl LLMClient {
                     model.to_ascii_lowercase(),
                     desired_effort.clone(),
                 );
-                let skip_thinking = {
-                    let set = self
-                        .no_thinking_models
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    set.contains(&ant_tkey)
-                };
-                if let Some(budget) =
-                    anthropic_thinking_budget(&desired_effort).filter(|_| !skip_thinking)
-                {
-                    body.insert(
-                        "thinking".to_string(),
-                        json!({ "type": "enabled", "budget_tokens": budget }),
-                    );
-                    body.insert(
-                        "max_tokens".to_string(),
-                        json!(16384_i64.min(max_tokens.max(budget + 512))),
-                    );
-                } else {
-                    body.insert("temperature".to_string(), json!(temperature));
+                let skip_thinking = self.is_thinking_unsupported(&ant_tkey);
+                let thinking_budget =
+                    anthropic_thinking_budget(&desired_effort).filter(|_| !skip_thinking);
+                if thinking_budget.is_none() {
                     applied_effort = "off".to_string();
                 }
-                if !system_prompt.trim().is_empty() {
-                    body.insert(
-                        "system".to_string(),
-                        Value::String(system_prompt.trim().to_string()),
-                    );
-                }
 
-                let has_thinking = body.contains_key("thinking");
-                let payload = serde_json::to_vec(&body)
-                    .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
-                let mut body_for_retry = if has_thinking { Some(body) } else { None };
+                // Drop DOM immediately after serialization so base64 images are never retained across `.await`
+                let payload = build_ant_payload(thinking_budget)?;
                 let mut resp = client
                     .post(&url)
                     .headers(headers.clone())
@@ -816,53 +835,37 @@ impl LLMClient {
                     .await
                     .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
 
-                if matches!(status, 400 | 422) {
-                    if let Some(mut body) = body_for_retry.take() {
-                        let err_low = extract_error_message(status, &resp_text).to_lowercase();
-                        if err_low.contains("thinking")
-                            && [
-                                "unsupported",
-                                "not support",
-                                "does not support",
-                                "invalid",
-                                "unknown",
-                                "unrecognized",
-                            ]
-                            .iter()
-                            .any(|k| err_low.contains(k))
-                        {
-                            info!(
-                                "Retrying Anthropic request for {model} without thinking parameter"
-                            );
-                            body.remove("thinking");
-                            body.insert("max_tokens".to_string(), json!(max_tokens));
-                            body.insert("temperature".to_string(), json!(temperature));
-                            applied_effort = "off".to_string();
-                            let retry_payload = serde_json::to_vec(&body)
-                                .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
-                            drop(body);
-                            resp = client
-                                .post(&url)
-                                .headers(headers)
-                                .body(retry_payload)
-                                .timeout(timeout)
-                                .send()
-                                .await
-                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                            status = resp.status().as_u16();
-                            resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
-                                .await
-                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                            if status < 400 {
-                                let mut set = self
-                                    .no_thinking_models
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if set.len() > 256 {
-                                    set.clear();
-                                }
-                                set.insert(ant_tkey);
-                            }
+                if matches!(status, 400 | 422) && thinking_budget.is_some() {
+                    let err_low = extract_error_message(status, &resp_text).to_lowercase();
+                    if err_low.contains("thinking")
+                        && [
+                            "unsupported",
+                            "not support",
+                            "does not support",
+                            "invalid",
+                            "unknown",
+                            "unrecognized",
+                        ]
+                        .iter()
+                        .any(|k| err_low.contains(k))
+                    {
+                        info!("Retrying Anthropic request for {model} without thinking parameter");
+                        applied_effort = "off".to_string();
+                        let retry_payload = build_ant_payload(None)?;
+                        resp = client
+                            .post(&url)
+                            .headers(headers)
+                            .body(retry_payload)
+                            .timeout(timeout)
+                            .send()
+                            .await
+                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                        status = resp.status().as_u16();
+                        resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+                            .await
+                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                        if status < 400 {
+                            self.mark_thinking_unsupported(ant_tkey);
                         }
                     }
                 }
@@ -908,47 +911,92 @@ impl LLMClient {
                 }
                 merge_extra_headers(&mut headers, &provider.extra_headers, false);
 
-                let mut contents: Vec<Map<String, Value>> = normalize_turn_messages(messages)
-                    .into_iter()
-                    .map(|m| {
-                        let mut obj = Map::new();
-                        let role = if m.role == "assistant" {
-                            "model"
-                        } else {
-                            "user"
-                        };
-                        obj.insert("role".to_string(), Value::String(role.to_string()));
-                        obj.insert("parts".to_string(), json!([{ "text": m.content }]));
-                        obj
-                    })
-                    .collect();
+                let build_gem_payload = |t_cfg_opt: Option<&Value>, retry_floor: bool| -> Result<Vec<u8>, LLMError> {
+                    let mut contents: Vec<Map<String, Value>> = normalize_turn_messages(messages)
+                        .into_iter()
+                        .map(|m| {
+                            let mut obj = Map::new();
+                            let role = if m.role == "assistant" {
+                                "model"
+                            } else {
+                                "user"
+                            };
+                            obj.insert("role".to_string(), Value::String(role.to_string()));
+                            obj.insert("parts".to_string(), json!([{ "text": m.content }]));
+                            obj
+                        })
+                        .collect();
 
-                if !img_slice.is_empty() {
-                    for msg in contents.iter_mut().rev() {
-                        if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
-                            let mut parts: Vec<Value> = img_slice
-                                .iter()
-                                .map(|img| {
-                                    json!({
-                                        "inlineData": {
-                                            "mimeType": img.mime_type,
-                                            "data": img.data_b64,
-                                        }
+                    if !img_slice.is_empty() {
+                        for msg in contents.iter_mut().rev() {
+                            if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
+                                let mut parts: Vec<Value> = img_slice
+                                    .iter()
+                                    .map(|img| {
+                                        json!({
+                                            "inlineData": {
+                                                "mimeType": img.mime_type,
+                                                "data": img.data_b64,
+                                            }
+                                        })
                                     })
-                                })
-                                .collect();
-                            if let Some(existing) = msg.get("parts").and_then(|v| v.as_array()) {
-                                parts.extend(existing.iter().cloned());
+                                    .collect();
+                                if let Some(existing) = msg.get("parts").and_then(|v| v.as_array())
+                                {
+                                    parts.extend(existing.iter().cloned());
+                                }
+                                msg.insert("parts".to_string(), Value::Array(parts));
+                                break;
                             }
-                            msg.insert("parts".to_string(), Value::Array(parts));
-                            break;
                         }
                     }
-                }
 
-                let mut gen_cfg = Map::new();
-                gen_cfg.insert("temperature".to_string(), json!(temperature));
-                gen_cfg.insert("maxOutputTokens".to_string(), json!(max_tokens));
+                    let mut gen_cfg = Map::new();
+                    gen_cfg.insert("temperature".to_string(), json!(temperature));
+                    gen_cfg.insert(
+                        "maxOutputTokens".to_string(),
+                        json!(if retry_floor {
+                            16384_i64.min(max_tokens.max(1024))
+                        } else {
+                            max_tokens
+                        }),
+                    );
+                    if let Some(t_cfg) = t_cfg_opt {
+                        if let Some(budget) = t_cfg.get("thinkingBudget").and_then(|v| v.as_i64()) {
+                            if budget > 0 {
+                                gen_cfg.insert(
+                                    "maxOutputTokens".to_string(),
+                                    json!(16384_i64.min(max_tokens.max(budget + 512))),
+                                );
+                            }
+                        } else if let Some(lvl) =
+                            t_cfg.get("thinkingLevel").and_then(|v| v.as_str())
+                        {
+                            if lvl != "minimal" {
+                                gen_cfg.insert(
+                                    "maxOutputTokens".to_string(),
+                                    json!(16384_i64.min(max_tokens.max(2048))),
+                                );
+                            }
+                        }
+                        gen_cfg.insert("thinkingConfig".to_string(), t_cfg.clone());
+                    }
+
+                    let mut body = Map::new();
+                    body.insert(
+                        "contents".to_string(),
+                        Value::Array(contents.into_iter().map(Value::Object).collect()),
+                    );
+                    body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
+                    if !system_prompt.trim().is_empty() {
+                        body.insert(
+                            "systemInstruction".to_string(),
+                            json!({ "parts": [{ "text": system_prompt.trim() }] }),
+                        );
+                    }
+                    serde_json::to_vec(&body)
+                        .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))
+                };
 
                 let gem_tkey: NoThinkKey = (
                     "gemini".to_string(),
@@ -956,56 +1004,15 @@ impl LLMClient {
                     model_clean.to_ascii_lowercase(),
                     desired_effort.clone(),
                 );
-                let skip_thinking = {
-                    let set = self
-                        .no_thinking_models
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    set.contains(&gem_tkey)
-                };
-                if let Some(t_cfg) =
-                    gemini_thinking_config(model_clean, &desired_effort).filter(|_| !skip_thinking)
-                {
-                    if let Some(budget) = t_cfg.get("thinkingBudget").and_then(|v| v.as_i64()) {
-                        if budget > 0 {
-                            gen_cfg.insert(
-                                "maxOutputTokens".to_string(),
-                                json!(16384_i64.min(max_tokens.max(budget + 512))),
-                            );
-                        }
-                    } else if let Some(lvl) = t_cfg.get("thinkingLevel").and_then(|v| v.as_str()) {
-                        if lvl != "minimal" {
-                            gen_cfg.insert(
-                                "maxOutputTokens".to_string(),
-                                json!(16384_i64.min(max_tokens.max(2048))),
-                            );
-                        }
-                    }
-                    gen_cfg.insert("thinkingConfig".to_string(), t_cfg);
-                } else {
+                let skip_thinking = self.is_thinking_unsupported(&gem_tkey);
+                let gem_thinking =
+                    gemini_thinking_config(model_clean, &desired_effort).filter(|_| !skip_thinking);
+                if gem_thinking.is_none() {
                     applied_effort = "off".to_string();
                 }
 
-                let mut body = Map::new();
-                body.insert(
-                    "contents".to_string(),
-                    Value::Array(contents.into_iter().map(Value::Object).collect()),
-                );
-                body.insert(
-                    "generationConfig".to_string(),
-                    Value::Object(gen_cfg.clone()),
-                );
-                if !system_prompt.trim().is_empty() {
-                    body.insert(
-                        "systemInstruction".to_string(),
-                        json!({ "parts": [{ "text": system_prompt.trim() }] }),
-                    );
-                }
-
-                let has_thinking = gen_cfg.contains_key("thinkingConfig");
-                let payload = serde_json::to_vec(&body)
-                    .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
-                let mut body_for_retry = if has_thinking { Some(body) } else { None };
+                // Drop DOM immediately after serialization so base64 images are never retained across `.await`
+                let payload = build_gem_payload(gem_thinking.as_ref(), false)?;
                 let mut resp = client
                     .post(&url)
                     .headers(headers.clone())
@@ -1019,45 +1026,28 @@ impl LLMClient {
                     .await
                     .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
 
-                if matches!(status, 400 | 422) {
-                    if let Some(mut body) = body_for_retry.take() {
-                        let err_low = extract_error_message(status, &resp_text).to_lowercase();
-                        if err_low.contains("thinking") {
-                            info!(
-                                "Retrying Gemini request for {model_clean} without thinkingConfig"
-                            );
-                            gen_cfg.remove("thinkingConfig");
-                            gen_cfg.insert(
-                                "maxOutputTokens".to_string(),
-                                json!(16384_i64.min(max_tokens.max(1024))),
-                            );
-                            body.insert("generationConfig".to_string(), Value::Object(gen_cfg));
-                            applied_effort = "off".to_string();
-                            let retry_payload = serde_json::to_vec(&body)
-                                .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
-                            drop(body);
-                            resp = client
-                                .post(&url)
-                                .headers(headers)
-                                .body(retry_payload)
-                                .timeout(timeout)
-                                .send()
-                                .await
-                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                            status = resp.status().as_u16();
-                            resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
-                                .await
-                                .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
-                            if status < 400 {
-                                let mut set = self
-                                    .no_thinking_models
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if set.len() > 256 {
-                                    set.clear();
-                                }
-                                set.insert(gem_tkey);
-                            }
+                if matches!(status, 400 | 422) && gem_thinking.is_some() {
+                    let err_low = extract_error_message(status, &resp_text).to_lowercase();
+                    if err_low.contains("thinking") {
+                        info!(
+                            "Retrying Gemini request for {model_clean} without thinkingConfig"
+                        );
+                        applied_effort = "off".to_string();
+                        let retry_payload = build_gem_payload(None, true)?;
+                        resp = client
+                            .post(&url)
+                            .headers(headers)
+                            .body(retry_payload)
+                            .timeout(timeout)
+                            .send()
+                            .await
+                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                        status = resp.status().as_u16();
+                        resp_text = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+                            .await
+                            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                        if status < 400 {
+                            self.mark_thinking_unsupported(gem_tkey);
                         }
                     }
                 }

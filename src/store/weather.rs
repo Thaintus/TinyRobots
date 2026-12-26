@@ -286,34 +286,6 @@ impl Store {
         self.get_weather_subscription(&cur.session_key)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_weather_subscription(
-        &self,
-        session_key: &str,
-        mode: Option<&str>,
-        notify_time: Option<&str>,
-        enabled: Option<bool>,
-        location_query: Option<&str>,
-        location_name: Option<&str>,
-        latitude: Option<f64>,
-        longitude: Option<f64>,
-    ) -> StoreResult<Option<WeatherSubscription>> {
-        self.patch_weather_subscription(
-            session_key,
-            &WeatherSubPatch {
-                mode,
-                notify_time,
-                weekdays: None,
-                paused_until: None,
-                enabled,
-                location_query,
-                location_name,
-                latitude,
-                longitude,
-            },
-        )
-    }
-
     pub fn mark_weather_checked(
         &self,
         session_key: &str,

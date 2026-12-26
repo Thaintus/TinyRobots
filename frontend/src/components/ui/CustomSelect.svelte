@@ -102,15 +102,19 @@
       }
     };
     const onViewportChange = () => computeMenuPosition();
+    const onScroll = (ev: Event) => {
+      if (menuEl?.contains(ev.target as Node)) return;
+      computeMenuPosition();
+    };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onViewportChange);
-    window.addEventListener('scroll', onViewportChange, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onViewportChange);
-      window.removeEventListener('scroll', onViewportChange, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   });
 </script>

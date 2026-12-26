@@ -75,6 +75,14 @@ pub trait ChatBackend: Send + Sync {
         None
     }
 
+    async fn translate_reset_event(
+        &self,
+        _title: Option<&str>,
+        _summary: Option<&str>,
+    ) -> Option<(Option<String>, Option<String>)> {
+        None
+    }
+
     fn get_recent_images(&self, session_key: &str) -> Vec<ImageInput>;
     fn clear_recent_images(&self, session_key: Option<&str>);
     fn purge_expired_images(&self);

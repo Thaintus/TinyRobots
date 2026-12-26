@@ -302,31 +302,21 @@ async fn http_get_capped(
             }
         }
 
-        let mut buf = Vec::new();
-        let mut stream = resp.bytes_stream();
-        let mut stream_err: Option<String> = None;
-        while let Some(chunk_res) = stream.next().await {
-            match chunk_res {
-                Ok(chunk) => {
-                    if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                        return Err(format!(
-                            "Response exceeded limit (> {MAX_RESPONSE_BYTES} bytes)"
-                        ));
-                    }
-                    buf.extend_from_slice(&chunk);
+        let (buf, truncated) = match crate::net::bytes_capped(resp, MAX_RESPONSE_BYTES).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let se = e.to_string();
+                if attempt == 0 {
+                    last_err = se;
+                    continue;
                 }
-                Err(e) => {
-                    stream_err = Some(e.to_string());
-                    break;
-                }
+                return Err(se);
             }
-        }
-        if let Some(se) = stream_err {
-            if attempt == 0 {
-                last_err = se;
-                continue;
-            }
-            return Err(se);
+        };
+        if truncated {
+            return Err(format!(
+                "Response exceeded limit (> {MAX_RESPONSE_BYTES} bytes)"
+            ));
         }
 
         return Ok(Some(RawFetched {

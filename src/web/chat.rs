@@ -1,11 +1,12 @@
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::formatter::get_zone;
 use crate::media::{is_disallowed_ip_host, parse_data_url_image, ImageInput, MAX_IMAGES_PER_MESSAGE};
 use crate::models::{
     truncate_chars, ChatSettings, UserMemory, DEFAULT_IMAGE_MODEL, DEFAULT_STT_MODEL,
@@ -13,8 +14,8 @@ use crate::models::{
 };
 use crate::store::{CustomToolInput, StoreError};
 use crate::web::{
-    format_iso_local_parts_tz, format_iso_local_tz, require_auth, split_session_key, ApiError,
-    ApiResult, WebState, PLAYGROUND_SESSION_KEY,
+    format_iso_local_parts_tz, format_iso_local_tz, split_session_key, ApiError, ApiResult,
+    WebState, PLAYGROUND_SESSION_KEY,
 };
 
 #[derive(Debug, Deserialize)]
@@ -321,8 +322,8 @@ fn validate_session_key(raw: &str) -> ApiResult<String> {
     Ok(skey.to_string())
 }
 
-fn memory_to_json(m: &UserMemory, tz: &str) -> Value {
-    let upd_local = format_iso_local_tz(&m.updated_at, get_zone(tz));
+fn memory_to_json(m: &UserMemory, tz: chrono_tz::Tz) -> Value {
+    let upd_local = format_iso_local_tz(&m.updated_at, tz);
     let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
         obj.insert("updated_local".to_string(), Value::String(upd_local));
@@ -334,9 +335,7 @@ fn memory_to_json(m: &UserMemory, tz: &str) -> Value {
 
 pub async fn get_chat_settings(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let tz = &state.service.config.app.timezone;
     let settings = state
         .service
@@ -362,10 +361,8 @@ pub async fn get_chat_settings(
 
 pub async fn put_chat_settings(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<ChatSettingsWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let tz = &state.service.config.app.timezone;
     let existing = state.service.store.get_chat_settings().unwrap_or_default();
     let final_memecub_key = if body.clear_memecub_api_key {
@@ -490,10 +487,8 @@ pub async fn put_chat_settings(
 
 pub async fn update_chat_daily_state(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<DailyStateWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let tz = &state.service.config.app.timezone;
     let ds = if body.reroll || body.text.is_none() {
         state
@@ -514,9 +509,7 @@ pub async fn update_chat_daily_state(
 
 pub async fn list_chat_sessions(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let store = state.service.store.clone();
     let tz = state.tz;
     let tz_name = state.service.config.app.timezone.clone();
@@ -558,10 +551,8 @@ pub async fn list_chat_sessions(
 
 pub async fn update_session_label(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<SessionLabelWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&body.session_key)?;
     let saved = state
         .service
@@ -577,10 +568,8 @@ pub async fn update_session_label(
 
 pub async fn list_chat_messages(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<MessagesListQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let clean_role = q
         .role
         .as_deref()
@@ -683,10 +672,8 @@ pub async fn list_chat_messages(
 
 pub async fn clear_chat_sessions(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<SessionOptionalQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = q
         .session_key
         .as_deref()
@@ -705,70 +692,63 @@ pub async fn clear_chat_sessions(
 
 pub async fn get_chat_memories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<MemoriesListQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&q.session_key)?;
-    let tz = &state.service.config.app.timezone;
-    let rows = state
-        .service
-        .store
-        .list_user_memories(&skey, None, q.include_archived, 100)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let mems_json: Vec<Value> = rows.iter().map(|m| memory_to_json(m, tz)).collect();
+    let store = state.service.store.clone();
+    let tz_name = state.service.config.app.timezone.clone();
+    let tz = state.tz;
+    let include_archived = q.include_archived;
+    let payload = tokio::task::spawn_blocking(move || {
+        let rows = store
+            .list_user_memories(&skey, None, include_archived, 100)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mems_json: Vec<Value> = rows.iter().map(|m| memory_to_json(m, tz)).collect();
 
-    let win_msgs = (state
-        .service
-        .store
-        .get_chat_settings()
-        .map(|s| s.history_turns.max(0) as usize)
-        .unwrap_or(10))
-        * 2;
-    let fam = state
-        .service
-        .store
-        .get_session_familiarity(&skey, tz, Some(win_msgs))
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let (last_cur_local, checkin_enabled, last_checkin_at, last_checkin_local) = {
-        let last_cur = format_iso_local_tz(&fam.last_curated_at, state.tz);
-        let (ci_en, ci_at) = state
-            .service
-            .store
+        let win_msgs = (store
+            .get_chat_settings()
+            .map(|s| s.history_turns.max(0) as usize)
+            .unwrap_or(10))
+            * 2;
+        let fam = store
+            .get_session_familiarity(&skey, &tz_name, Some(win_msgs))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let last_cur_local = format_iso_local_tz(&fam.last_curated_at, tz);
+        let (checkin_enabled, last_checkin_at) = store
             .get_checkin_flags(&skey)
             .unwrap_or((false, String::new()));
-        let ci_local = format_iso_local_tz(&ci_at, state.tz);
-        (last_cur, ci_en, ci_at, ci_local)
-    };
-    let mut fam_val = serde_json::to_value(&fam).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = fam_val.as_object_mut() {
-        obj.insert(
-            "last_curated_local".to_string(),
-            Value::String(last_cur_local),
-        );
-        obj.insert("checkin_enabled".to_string(), Value::Bool(checkin_enabled));
-        obj.insert(
-            "last_checkin_at".to_string(),
-            Value::String(last_checkin_at),
-        );
-        obj.insert(
-            "last_checkin_local".to_string(),
-            Value::String(last_checkin_local),
-        );
-    }
-    Ok(Json(json!({
-        "session_key": skey,
-        "memories": mems_json,
-        "familiarity": fam_val,
-    })))
+        let last_checkin_local = format_iso_local_tz(&last_checkin_at, tz);
+        let mut fam_val = serde_json::to_value(&fam).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = fam_val.as_object_mut() {
+            obj.insert(
+                "last_curated_local".to_string(),
+                Value::String(last_cur_local),
+            );
+            obj.insert("checkin_enabled".to_string(), Value::Bool(checkin_enabled));
+            obj.insert(
+                "last_checkin_at".to_string(),
+                Value::String(last_checkin_at),
+            );
+            obj.insert(
+                "last_checkin_local".to_string(),
+                Value::String(last_checkin_local),
+            );
+        }
+        Ok::<_, ApiError>(json!({
+            "session_key": skey,
+            "memories": mems_json,
+            "familiarity": fam_val,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    Ok(Json(payload))
 }
 
 pub async fn export_chat_memories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<SessionRequiredQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&q.session_key)?;
     let lbl = state
         .service
@@ -787,10 +767,8 @@ pub async fn export_chat_memories(
 
 pub async fn curate_chat_memories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<UserMemoryCurateRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&body.session_key)?;
     let res = state
         .service
@@ -803,10 +781,8 @@ pub async fn curate_chat_memories(
 
 pub async fn compact_chat_memories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<UserMemoryCurateRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&body.session_key)?;
     let res = state
         .service
@@ -819,10 +795,8 @@ pub async fn compact_chat_memories(
 
 pub async fn reflect_chat_memories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<UserMemoryCurateRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&body.session_key)?;
     let res = state
         .service
@@ -835,83 +809,87 @@ pub async fn reflect_chat_memories(
 
 pub async fn put_chat_memory_notes(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<SessionNotesWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&body.session_key)?;
     if let Some(a) = body.affinity {
         if !(-50..=100).contains(&a) {
             return Err(ApiError::bad_request("好感度范围应为 -50 ~ 100"));
         }
     }
-    let notes = state
-        .service
-        .store
-        .update_session_notes(
-            &skey,
-            body.rolling_summary.as_deref(),
-            body.persona_note.as_deref(),
-            None,
-            body.reset_summary_cursor,
-            body.affinity,
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    if let Some(en) = body.checkin_enabled {
-        state
-            .service
-            .store
-            .set_checkin_enabled(&skey, en)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-    }
-    if let Some(ref m) = body.mood {
-        state
-            .service
-            .store
-            .update_session_mood(&skey, m, None)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-    }
-    if let Some(ref sl) = body.slang {
-        state
-            .service
-            .store
-            .set_session_slang(&skey, sl)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-    }
-    let refreshed_notes = state
-        .service
-        .store
-        .get_session_notes(&skey)
-        .unwrap_or(notes);
-    let (checkin_enabled, last_checkin_at, _) = state
-        .service
-        .store
-        .get_checkin_status(&skey)
-        .unwrap_or((false, String::new(), 0));
-    Ok(Json(json!({
-        "ok": true,
-        "notes": refreshed_notes,
-        "checkin_enabled": checkin_enabled,
-        "last_checkin_at": last_checkin_at,
-    })))
+    let store = state.service.store.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let touch_core_notes = body.rolling_summary.is_some()
+            || body.persona_note.is_some()
+            || body.reset_summary_cursor
+            || body.affinity.is_some();
+        let mut notes_opt = if touch_core_notes {
+            Some(
+                store
+                    .update_session_notes(
+                        &skey,
+                        body.rolling_summary.as_deref(),
+                        body.persona_note.as_deref(),
+                        None,
+                        body.reset_summary_cursor,
+                        body.affinity,
+                    )
+                    .map_err(|e| ApiError::internal(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        if let Some(en) = body.checkin_enabled {
+            store
+                .set_checkin_enabled(&skey, en)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        if let Some(ref m) = body.mood {
+            store
+                .update_session_mood(&skey, m, None)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            notes_opt = None;
+        }
+        if let Some(ref sl) = body.slang {
+            store
+                .set_session_slang(&skey, sl)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            notes_opt = None;
+        }
+        let refreshed_notes = match notes_opt {
+            Some(n) => n,
+            None => store
+                .get_session_notes(&skey)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        };
+        let (checkin_enabled, last_checkin_at) = store
+            .get_checkin_flags(&skey)
+            .unwrap_or((false, String::new()));
+        Ok::<_, ApiError>(json!({
+            "ok": true,
+            "notes": refreshed_notes,
+            "checkin_enabled": checkin_enabled,
+            "last_checkin_at": last_checkin_at,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    Ok(Json(payload))
 }
 
 pub async fn create_chat_memory(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<UserMemoryWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&body.session_key)?;
     let kind = if body.kind.trim().eq_ignore_ascii_case("episode") {
         "episode"
     } else {
         "fact"
     };
-    let tz = &state.service.config.app.timezone;
     let ev_date = if kind == "episode" && body.event_date.trim().is_empty() {
         Utc::now()
-            .with_timezone(&get_zone(tz))
+            .with_timezone(&state.tz)
             .format("%Y-%m-%d")
             .to_string()
     } else {
@@ -925,17 +903,15 @@ pub async fn create_chat_memory(
         .ok_or_else(|| ApiError::bad_request("记忆内容过短（至少 2 个字）"))?;
     Ok(Json(json!({
         "ok": true,
-        "memory": memory_to_json(&saved, tz),
+        "memory": memory_to_json(&saved, state.tz),
     })))
 }
 
 pub async fn patch_chat_memory(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(memory_id): Path<i64>,
     Json(body): Json<UserMemoryPatchRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let clean_ev_date = match body.event_date.as_deref() {
         Some(raw) => Some(sanitize_event_date_input(raw)?),
         None => None,
@@ -958,19 +934,16 @@ pub async fn patch_chat_memory(
             other => ApiError::internal(other.to_string()),
         })?
         .ok_or_else(|| ApiError::not_found("记忆条目不存在或内容过短"))?;
-    let tz = &state.service.config.app.timezone;
     Ok(Json(json!({
         "ok": true,
-        "memory": memory_to_json(&updated, tz),
+        "memory": memory_to_json(&updated, state.tz),
     })))
 }
 
 pub async fn remove_chat_memory(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(memory_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let ok = state
         .service
         .store
@@ -984,10 +957,8 @@ pub async fn remove_chat_memory(
 
 pub async fn clear_chat_memories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<SessionRequiredQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = validate_session_key(&q.session_key)?;
     let deleted = state
         .service
@@ -1001,9 +972,7 @@ pub async fn clear_chat_memories(
 
 pub async fn get_playground_history(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let msgs = state
         .service
         .store
@@ -1027,28 +996,35 @@ pub async fn get_playground_history(
 
 pub async fn send_playground_message(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<PlaygroundMessageRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
-    let mut parsed_images: Vec<ImageInput> = Vec::new();
-    for item in body.images.iter().take(MAX_IMAGES_PER_MESSAGE) {
-        let img = parse_data_url_image(&item.data_url, &item.filename, 6 * 1024 * 1024)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        parsed_images.push(img);
-    }
-    if body.message.trim().is_empty() && parsed_images.is_empty() {
+    let message = truncate_chars(&body.message, 2000);
+    let raw_images = body.images;
+    // Consume & drop multi-MB base64 data URLs off Tokio worker threads before awaiting the LLM
+    let parsed_images: Vec<ImageInput> = if raw_images.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(raw_images.len().min(MAX_IMAGES_PER_MESSAGE));
+            for item in raw_images.into_iter().take(MAX_IMAGES_PER_MESSAGE) {
+                let img = parse_data_url_image(&item.data_url, &item.filename, 6 * 1024 * 1024)
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                drop(item.data_url);
+                out.push(img);
+            }
+            Ok::<_, ApiError>(out)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??
+    };
+    if message.trim().is_empty() && parsed_images.is_empty() {
         return Err(ApiError::bad_request("请输入消息或选择至少一张图片"));
     }
 
     let reply = state
         .service
         .chat_service
-        .reply(
-            PLAYGROUND_SESSION_KEY,
-            &truncate_chars(&body.message, 2000),
-            parsed_images,
-        )
+        .reply(PLAYGROUND_SESSION_KEY, &message, parsed_images)
         .await
         .map_err(|e| {
             let code = e.to_string();
@@ -1103,9 +1079,7 @@ pub async fn send_playground_message(
 
 pub async fn clear_playground_history(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let deleted = state
         .service
         .store
@@ -1122,58 +1096,68 @@ pub async fn clear_playground_history(
 
 pub async fn list_bookmarks(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<BookmarksListQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let tz = state.tz;
-    let skey = q
+    let store = state.service.store.clone();
+    let skey_owned = q
         .session_key
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let query_txt = q.q.as_deref().map(str::trim).unwrap_or("");
-    let rows = if !query_txt.is_empty() {
-        state
-            .service
-            .store
-            .search_bookmarks(skey, query_txt, None, 50)
-            .map_err(|e| ApiError::internal(e.to_string()))?
-    } else {
-        state
-            .service
-            .store
-            .list_bookmarks(skey, 100)
-            .map_err(|e| ApiError::internal(e.to_string()))?
-    };
-    let labels = state.service.store.get_session_labels().unwrap_or_default();
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|b| {
-            let updated_local = format_iso_local_tz(&b.updated_at, tz);
-            json!({
-                "id": b.id,
-                "session_key": b.session_key,
-                "label": labels.get(&b.session_key).cloned().unwrap_or_default(),
-                "url": b.url,
-                "title": b.title,
-                "summary": b.summary,
-                "tags": b.tags,
-                "created_at": b.created_at,
-                "updated_at": b.updated_at,
-                "updated_local": updated_local,
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let query_txt = q.q.as_deref().map(str::trim).unwrap_or("").to_string();
+    let items = tokio::task::spawn_blocking(move || {
+        let skey = skey_owned.as_deref();
+        let rows = if !query_txt.is_empty() {
+            store
+                .search_bookmarks(skey, &query_txt, None, 50)
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        } else {
+            store
+                .list_bookmarks(skey, 100)
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        };
+        let single_label = skey.and_then(|sk| store.get_session_label(sk).ok().flatten());
+        let all_labels = if skey.is_none() {
+            store.get_session_labels().unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let out: Vec<Value> = rows
+            .into_iter()
+            .map(|b| {
+                let updated_local = format_iso_local_tz(&b.updated_at, tz);
+                let lbl = if skey.is_some() {
+                    single_label.clone().unwrap_or_default()
+                } else {
+                    all_labels.get(&b.session_key).cloned().unwrap_or_default()
+                };
+                json!({
+                    "id": b.id,
+                    "session_key": b.session_key,
+                    "label": lbl,
+                    "url": b.url,
+                    "title": b.title,
+                    "summary": b.summary,
+                    "tags": b.tags,
+                    "created_at": b.created_at,
+                    "updated_at": b.updated_at,
+                    "updated_local": updated_local,
+                })
             })
-        })
-        .collect();
+            .collect();
+        Ok::<_, ApiError>(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(json!({ "bookmarks": items })))
 }
 
 pub async fn delete_bookmark(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(bookmark_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let ok = state
         .service
         .store
@@ -1189,9 +1173,7 @@ pub async fn delete_bookmark(
 
 pub async fn list_custom_tools(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let tools: Vec<Value> = state
         .service
         .store
@@ -1205,10 +1187,8 @@ pub async fn list_custom_tools(
 
 pub async fn upsert_custom_tool(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<CustomToolWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let url_trimmed = body.url.trim();
     if url_trimmed.len() > 2048 {
         return Err(ApiError::bad_request("工具 URL 长度不能超过 2048 字符"));
@@ -1325,10 +1305,8 @@ pub async fn upsert_custom_tool(
 
 pub async fn delete_custom_tool(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(tool_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let ok = state
         .service
         .store

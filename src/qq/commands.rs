@@ -10,20 +10,17 @@ use lru::LruCache;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::formatter::{
-    format_latest_digest, format_local_time, get_zone, render_qq_plain_text,
-    strip_all_domains_for_qq,
-};
+use crate::formatter::{format_latest_digest, format_local_time, get_zone, render_qq_plain_text};
 use crate::media::{
     download_audio_as_input, download_image_as_input, is_silk_bytes, looks_like_audio_attachment,
     looks_like_image_attachment, normalize_attachment_url, should_recall_recent_image, ImageInput,
     MAX_AUDIO_BYTES, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
 };
-use crate::models::{truncate_chars, Product, PushTarget, TargetType};
+use crate::models::{truncate_chars, Product, PushTarget, TargetType, MEME_MAX_FILE_BYTES};
 use crate::qq::crypto::constant_time_equals;
 use crate::reminders::{format_repeat_label, parse_reminder_spec};
 use crate::service::MonitorService;
@@ -491,6 +488,7 @@ pub struct CommandHandler {
     skip_ssrf_for_test: bool,
     seen_msgs: StdMutex<LruCache<String, ()>>,
     debounce_batches: AsyncMutex<HashMap<String, DebounceBatch>>,
+    reply_sem: Arc<Semaphore>,
     media_client: Client,
 }
 
@@ -504,6 +502,8 @@ impl CommandHandler {
             skip_ssrf_for_test: false,
             seen_msgs: StdMutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
             debounce_batches: AsyncMutex::new(HashMap::new()),
+            // Bounds concurrent reply pipelines across both instant and debounced paths to protect 128 MiB RAM
+            reply_sem: Arc::new(Semaphore::new(12)),
             media_client,
         }
     }
@@ -726,13 +726,9 @@ impl CommandHandler {
         sender_name: &str,
         already_prefixed: bool,
     ) {
-        if !msg_id.is_empty() {
-            let _ = self.service.store.record_session_last_msg(
-                &target.session_key(),
-                msg_id,
-                Utc::now(),
-            );
-        }
+        let Ok(_permit) = self.reply_sem.acquire().await else {
+            return;
+        };
         let mut meta = ReplyMeta::default();
         let reply = self
             .handle_command_with_sender(
@@ -813,6 +809,7 @@ impl CommandHandler {
     async fn download_image_attachments(
         &self,
         attachments: &[AttachmentInfo],
+        max_bytes: usize,
         allow_gif_first_frame: bool,
     ) -> (Vec<ImageInput>, Vec<String>, usize) {
         let img_atts: Vec<&AttachmentInfo> = attachments
@@ -820,32 +817,22 @@ impl CommandHandler {
             .filter(|a| looks_like_image_attachment(&a.content_type, &a.filename, &a.url))
             .collect();
         let extra_dropped = img_atts.len().saturating_sub(MAX_IMAGES_PER_MESSAGE);
-        let mut futs = Vec::new();
-        for att in img_atts.into_iter().take(MAX_IMAGES_PER_MESSAGE) {
-            let client = self.media_client.clone();
-            let url = att.url.clone();
-            let ct = att.content_type.clone();
-            let fname = att.filename.clone();
-            let skip_ssrf = self.skip_ssrf_for_test;
-            futs.push(async move {
-                download_image_as_input(
-                    &client,
-                    &url,
-                    &ct,
-                    &fname,
-                    MAX_IMAGE_BYTES,
-                    20.0,
-                    allow_gif_first_frame,
-                    skip_ssrf,
-                )
-                .await
-            });
-        }
-        let results = futures_util::future::join_all(futs).await;
+        // Download sequentially to prevent 4×18 MiB (~75 MiB) simultaneous decode/base64 spikes on 128 MiB RAM
         let mut images = Vec::new();
         let mut errors = Vec::new();
-        for res in results {
-            match res {
+        for att in img_atts.into_iter().take(MAX_IMAGES_PER_MESSAGE) {
+            match download_image_as_input(
+                &self.media_client,
+                &att.url,
+                &att.content_type,
+                &att.filename,
+                max_bytes,
+                20.0,
+                allow_gif_first_frame,
+                self.skip_ssrf_for_test,
+            )
+            .await
+            {
                 Ok(img) => images.push(img),
                 Err(e) => errors.push(e.to_string()),
             }
@@ -1348,10 +1335,7 @@ impl CommandHandler {
         let Some(url) = urls.first() else {
             return "请在命令中附上有效的 http/https 链接，例如：/bookmark https://example.com 技术文章".to_string();
         };
-        static BM_URL_RE: OnceLock<Regex> = OnceLock::new();
-        let url_strip_re = BM_URL_RE
-            .get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("valid url strip regex"));
-        let extra_tags = url_strip_re.replace_all(clean, "").trim().to_string();
+        let extra_tags = url_re().replace_all(clean, "").trim().to_string();
         let (title, summary) = match fetch_url_summary(
             &self.service.no_redir_client,
             url,
@@ -1574,7 +1558,9 @@ impl CommandHandler {
     ) -> String {
         let mut errors: Vec<String> = Vec::new();
         let images: Vec<ImageInput> = if !attachments.is_empty() {
-            let (imgs, errs, _) = self.download_image_attachments(attachments, false).await;
+            let (imgs, errs, _) = self
+                .download_image_attachments(attachments, MEME_MAX_FILE_BYTES, false)
+                .await;
             errors = errs;
             imgs
         } else {
@@ -1602,15 +1588,23 @@ impl CommandHandler {
                 errors.push("图片解码失败".to_string());
                 continue;
             };
+            if raw_bytes.len() > MEME_MAX_FILE_BYTES {
+                errors.push(format!(
+                    "单张表情包不能超过 {}MB",
+                    MEME_MAX_FILE_BYTES / (1024 * 1024)
+                ));
+                continue;
+            }
             let mut tags = tags_arg.trim().to_string();
             if tags.is_empty() && has_provider {
                 if let Ok(auto_tags) = self.service.chat.tag_meme_image(&img).await {
                     tags = auto_tags;
                 }
             }
-            let store_bg = self.service.store.clone();
             let mime_bg = img.mime_type.clone();
             let fname_bg = img.filename.clone();
+            drop(img);
+            let store_bg = self.service.store.clone();
             let tags_bg = tags.clone();
             let skey_bg = session_key.to_string();
             let add_res = tokio::task::spawn_blocking(move || {
@@ -1668,7 +1662,9 @@ impl CommandHandler {
 
         let mut source_images: Vec<ImageInput> = Vec::new();
         if !attachments.is_empty() {
-            let (imgs, errs, _) = self.download_image_attachments(attachments, true).await;
+            let (imgs, errs, _) = self
+                .download_image_attachments(attachments, MAX_IMAGE_BYTES, true)
+                .await;
             if imgs.is_empty() && !errs.is_empty() {
                 return format!("参考图下载失败：{}", errs[0]);
             }
@@ -1900,15 +1896,12 @@ impl CommandHandler {
             let Some(sub) = existing.filter(|s| s.enabled) else {
                 return "你这边本来就没开天气提醒呀，想开直接发 /weather 城市名 就行。".to_string();
             };
-            let _ = self.service.store.update_weather_subscription(
+            let _ = self.service.store.patch_weather_subscription(
                 session_key,
-                None,
-                None,
-                Some(false),
-                None,
-                None,
-                None,
-                None,
+                &WeatherSubPatch {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
             );
             return format!(
                 "好嘞，{} 的天气提醒已关闭，以后想开再发 /weather 开启 叫我。",
@@ -2187,7 +2180,8 @@ impl CommandHandler {
             let (imgs, errs, extra_dropped) = if non_audio_atts.is_empty() {
                 (Vec::new(), Vec::new(), 0)
             } else {
-                self.download_image_attachments(&non_audio_atts, true).await
+                self.download_image_attachments(&non_audio_atts, MAX_IMAGE_BYTES, true)
+                    .await
             };
             images = imgs;
             if images.is_empty() && audio_atts.is_empty() {
@@ -2286,28 +2280,12 @@ impl CommandHandler {
         } else {
             Some(msg_id)
         };
-        match self
-            .service
+        self.service
             .qq_client
-            .send_text(target, chunk, mid, None, None)
+            .send_text_with_url_fallback(target, chunk, mid, None, None)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(err)
-                if self.service.config.qq.fallback_without_url
-                    && err.looks_like_url_rejection() =>
-            {
-                let step1 = url_re().replace_all(chunk, "[链接已省略]");
-                let safe = strip_all_domains_for_qq(&step1);
-                self.service
-                    .qq_client
-                    .send_text(target, &safe, mid, None, None)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            Err(err) => Err(err.to_string()),
-        }
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     async fn send_reply_safe(

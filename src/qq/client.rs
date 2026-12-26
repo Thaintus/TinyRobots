@@ -12,10 +12,10 @@ use reqwest::{Client, Method};
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::QQSettings;
-use crate::formatter::{format_event_message, strip_all_domains_for_qq};
+use crate::formatter::{defang_urls_for_qq, format_event_message, strip_all_domains_for_qq};
 use crate::models::{truncate_chars, PushTarget, ResetEvent, TargetType};
 use crate::qq::auth::TokenManager;
 
@@ -478,38 +478,15 @@ impl QQBotClient {
                 if let Some(fi) = self.get_cached_media(target, cache_key) {
                     (fi, true)
                 } else {
-                    if loaded_bytes.is_none() {
-                        if let Some(ref f) = loader {
-                            let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
-                            loaded_bytes = Some(b);
-                        } else {
-                            return Err(QQApiError::new("缺少待发送图片内容", 400, None));
-                        }
-                    }
-                    let raw = loaded_bytes.as_deref().unwrap_or(&[]);
-                    if raw.is_empty() {
-                        return Err(QQApiError::new("待发送图片内容为空", 400, None));
-                    }
-                    let fi = self.upload_image(target, raw, cache_key, true).await?;
-                    // Once uploaded (used_cache=false), retry is impossible — drop raw bytes before POST /messages
-                    loaded_bytes = None;
+                    let fi = self
+                        .load_and_upload_image(target, &mut loaded_bytes, &loader, cache_key)
+                        .await?;
                     (fi, false)
                 }
             } else {
-                if loaded_bytes.is_none() {
-                    if let Some(ref f) = loader {
-                        let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
-                        loaded_bytes = Some(b);
-                    } else {
-                        return Err(QQApiError::new("缺少待发送图片内容", 400, None));
-                    }
-                }
-                let raw = loaded_bytes.as_deref().unwrap_or(&[]);
-                if raw.is_empty() {
-                    return Err(QQApiError::new("待发送图片内容为空", 400, None));
-                }
-                let fi = self.upload_image(target, raw, cache_key, true).await?;
-                loaded_bytes = None;
+                let fi = self
+                    .load_and_upload_image(target, &mut loaded_bytes, &loader, cache_key)
+                    .await?;
                 (fi, false)
             };
 
@@ -543,6 +520,72 @@ impl QQBotClient {
             }
         }
         Err(QQApiError::new("图片发送失败", 500, None))
+    }
+
+    async fn load_and_upload_image<F, Fut>(
+        &self,
+        target: &PushTarget,
+        loaded_bytes: &mut Option<Vec<u8>>,
+        loader: &Option<F>,
+        cache_key: &str,
+    ) -> Result<String, QQApiError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        if loaded_bytes.is_none() {
+            if let Some(ref f) = loader {
+                let b = f().await.map_err(|e| QQApiError::new(e, 500, None))?;
+                *loaded_bytes = Some(b);
+            } else {
+                return Err(QQApiError::new("缺少待发送图片内容", 400, None));
+            }
+        }
+        let raw = loaded_bytes.as_deref().unwrap_or(&[]);
+        if raw.is_empty() {
+            return Err(QQApiError::new("待发送图片内容为空", 400, None));
+        }
+        let fi = self.upload_image(target, raw, cache_key, true).await?;
+        // Once uploaded, drop raw bytes before POST /messages
+        *loaded_bytes = None;
+        Ok(fi)
+    }
+
+    /// Unified text sender with QQ `40054005` URL-rejection fallback: raw -> defanged -> stripped.
+    pub async fn send_text_with_url_fallback(
+        &self,
+        target: &PushTarget,
+        content: &str,
+        msg_id: Option<&str>,
+        event_id: Option<&str>,
+        dry_run_override: Option<bool>,
+    ) -> Result<Value, QQApiError> {
+        match self
+            .send_text(target, content, msg_id, event_id, dry_run_override)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(err) if self.settings.fallback_without_url && err.looks_like_url_rejection() => {
+                let defanged = defang_urls_for_qq(content);
+                if defanged != content {
+                    match self
+                        .send_text(target, &defanged, msg_id, event_id, dry_run_override)
+                        .await
+                    {
+                        Ok(v) => return Ok(v),
+                        Err(err2) if err2.looks_like_url_rejection() => {}
+                        Err(err2) => return Err(err2),
+                    }
+                }
+                let safe = strip_all_domains_for_qq(content);
+                if safe == content {
+                    return Err(err);
+                }
+                self.send_text(target, &safe, msg_id, event_id, dry_run_override)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Upload voice media (`file_type: 3`, SILK format expected by live QQ API v2) and send as `msg_type: 7`.
@@ -626,14 +669,32 @@ impl QQBotClient {
         {
             Ok(v) => Ok(v),
             Err(err) if self.settings.fallback_without_url && err.looks_like_url_rejection() => {
-                let safe_base = if self.settings.url_mode == "raw" {
-                    format_event_message(event, &self.tz_name, "omit")
+                if self.settings.url_mode == "raw" {
+                    let defanged = defang_urls_for_qq(&msg);
+                    if defanged != msg {
+                        warn!(
+                            "QQ rejected raw URL in reset push ({err}); retrying with defanged link"
+                        );
+                        match self
+                            .send_text(target, &defanged, None, None, dry_run_override)
+                            .await
+                        {
+                            Ok(v) => return Ok(v),
+                            Err(err2) if err2.looks_like_url_rejection() => {
+                                warn!("QQ also rejected defanged link ({err2}); falling back to omit mode");
+                            }
+                            Err(err2) => return Err(err2),
+                        }
+                    }
+                    let safe_base = format_event_message(event, &self.tz_name, "omit");
+                    let ultra_safe = strip_all_domains_for_qq(&safe_base);
+                    self.send_text(target, &ultra_safe, None, None, dry_run_override)
+                        .await
                 } else {
-                    msg
-                };
-                let ultra_safe = strip_all_domains_for_qq(&safe_base);
-                self.send_text(target, &ultra_safe, None, None, dry_run_override)
-                    .await
+                    let ultra_safe = strip_all_domains_for_qq(&msg);
+                    self.send_text(target, &ultra_safe, None, None, dry_run_override)
+                        .await
+                }
             }
             Err(err) => Err(err),
         }

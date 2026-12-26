@@ -57,7 +57,10 @@ const NOTE_PLACEHOLDERS: &[&str] = &[
     "保持不变",
 ];
 
-pub fn should_inject_reset_context(user_text: &str, recent_user_texts: &[String]) -> bool {
+pub fn should_inject_reset_context(
+    user_text: &str,
+    recent_user_texts: &[&str],
+) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
@@ -72,22 +75,6 @@ pub fn should_inject_reset_context(user_text: &str, recent_user_texts: &[String]
     recent_user_texts[start..]
         .iter()
         .any(|prev| re.is_match(prev))
-}
-
-pub fn should_extract_user_memory(user_text: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let clean = user_text.trim();
-    let len = clean.chars().count();
-    if !(6..=600).contains(&len) {
-        return false;
-    }
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:我是|我在|我叫|叫我|我喜欢|我爱吃|我爱喝|我讨厌|我平时|我习惯|我过敏|我养了|我住在|我每天|我经常|我做|我写|我学|我的生日|我老家|我不[吃喝爱抽看玩去用]|喝不了|吃不了|我用.{1,10}(?:手机|电脑|系统|编辑器|ide)|我是做|我在.{1,12}上班|我在.{1,12}工作|我刚入职|我刚换)",
-        )
-        .expect("valid regex")
-    });
-    re.is_match(clean)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,11 +289,8 @@ pub fn extract_recall_keywords_ex(
     max_keywords: usize,
     allow_single_cjk: bool,
 ) -> Vec<String> {
-    static SPEAKER_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
-    let spk_re = SPEAKER_PREFIX_RE
-        .get_or_init(|| Regex::new(r"(?m)^\[发言人:\s*[^\]]+\]\s*").expect("regex"));
-    let clean_text = spk_re.replace_all(user_text, " ");
+    let clean_text = crate::models::strip_speaker_prefix(user_text);
     let re = SPLIT_RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:上次|之前|以前|那次|那天|上回|前几天|前阵子|上个月|上周|昨天|前天|还记得|你记得|记得不|记不记得|我跟你说过|我说过|跟你提过|提过|聊过|问过|发过|推荐过|叫啥来着|叫什么|叫啥|是什么|是啥|怎么样|怎么了|好点没|解决了|最喜欢|最讨厌|那篇|这篇|文章|网页|链接|收藏|写的|发给|里面|那个|那家店|那家|那只|那台|那把|那款|那辆|这个|这里|那里|一下|有没有|是不是|来着|的时候|时候|关于|帮我|请问|然后|就是|还是|或者|另外|还有|最近|有点|有些|一直|老是|总是|经常|突然|好像|感觉|觉得|打算|准备|想要|应该|可能|真的|确实|特别|非常|买的|说的|吃的|用的|看的|做的|养的|开的|[\s,，。\.!！?？:：;；()（）\[\]【】\x22'“”‘’~～/\\|<>《》\-_#@]+|[的了嘛呢啊吧呀哦哈吗我和你他她它在是有去吃说看问聊买养开啥哪])+",
@@ -364,7 +348,7 @@ pub fn extract_recall_keywords_ex(
 
     if allow_single_cjk && out.len() < max_keywords {
         for &ch in SINGLE_CJK_ENTITIES {
-            if user_text.contains(ch) && !out.iter().any(|t| t.contains(ch)) {
+            if clean_text.contains(ch) && !out.iter().any(|t| t.contains(ch)) {
                 let s = ch.to_string();
                 if seen.insert(s.clone()) {
                     out.push(s);
@@ -585,15 +569,16 @@ pub fn annotate_history_timestamps(
 }
 
 pub fn parse_curation_json(raw_text: &str) -> Option<Map<String, Value>> {
-    static RE: OnceLock<Regex> = OnceLock::new();
     let text = raw_text.trim();
-    if text.is_empty() {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end < start {
         return None;
     }
-    let re = RE.get_or_init(|| Regex::new(r"(?s)\{.*\}").expect("valid regex"));
-    let m = re.find(text)?;
-    let parsed: Value = serde_json::from_str(m.as_str()).ok()?;
-    parsed.as_object().cloned()
+    match serde_json::from_str::<Value>(&text[start..=end]).ok()? {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }
 }
 
 pub fn parse_memory_json(raw_text: &str) -> Vec<String> {
@@ -706,16 +691,14 @@ pub fn trim_old_history_message(text: &str, max_chars: usize) -> String {
 }
 
 pub fn clean_note_text(raw: Option<&str>, max_len: usize) -> String {
-    static FENCE_OPEN: OnceLock<Regex> = OnceLock::new();
-    static FENCE_CLOSE: OnceLock<Regex> = OnceLock::new();
-    let mut s = raw.unwrap_or("").trim().to_string();
-    if s.starts_with("```") {
-        let open = FENCE_OPEN.get_or_init(|| Regex::new(r"^```[a-zA-Z0-9_-]*\s*").unwrap());
-        let close = FENCE_CLOSE.get_or_init(|| Regex::new(r"\s*```$").unwrap());
-        s = open.replace(&s, "").to_string();
-        s = close.replace(&s, "").trim().to_string();
+    let mut s = raw.unwrap_or("").trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            .trim_start();
+        s = rest.strip_suffix("```").unwrap_or(rest).trim();
     }
-    let collapsed = collapse_whitespace(&s);
+    let collapsed = collapse_whitespace(s);
     let stripped = collapsed.trim_matches(|c: char| {
         matches!(c, ' ' | '"' | '\'' | '“' | '”' | '‘' | '’' | '「' | '」')
     });
@@ -1248,7 +1231,7 @@ impl ChatService {
 
         // Merge any newly formed shared slang / inside jokes (Item 4)
         if let Some(arr) = parsed.get("slang_add").and_then(|v| v.as_array()) {
-            let mut merged = self.inner.store.get_session_slang(skey);
+            let mut merged = prev_notes.slang.clone();
             let before_len = merged.len();
             for item in arr.iter().take(2) {
                 if let Some(s) = item.as_str() {
@@ -1277,7 +1260,7 @@ impl ChatService {
 
         // Opportunistically compute lightweight vector embeddings if configured (Item 3)
         if added_facts > 0 || updated_facts > 0 || added_episodes > 0 {
-            let _ = self.backfill_session_embeddings(skey).await;
+            let _ = self.backfill_session_embeddings_with(skey, &settings).await;
         }
 
         if effective_advance && !msgs.is_empty() {
@@ -1698,7 +1681,7 @@ impl ChatService {
             .store
             .archive_stale_episodes(skey, None, &self.inner.tz_name)
             .unwrap_or(0);
-        let embedded = self.backfill_session_embeddings(skey).await;
+        let embedded = self.backfill_session_embeddings_with(skey, &settings).await;
 
         let recent_msgs = self.inner.store.get_chat_history(skey, 30).unwrap_or_default();
         if recent_msgs.len() < 4 {
@@ -1719,7 +1702,7 @@ impl ChatService {
             .as_ref()
             .map(|n| n.persona_note.clone())
             .unwrap_or_default();
-        let prev_slang = self.inner.store.get_session_slang(skey);
+        let prev_slang = notes.as_ref().map(|n| n.slang.clone()).unwrap_or_default();
         let persona_name = extract_persona_name(&settings.system_prompt);
 
         let snippet: String = recent_msgs

@@ -115,6 +115,31 @@ pub fn decode_embedding_blob(blob: &[u8]) -> Vec<f32> {
     out
 }
 
+/// Zero-allocation cosine similarity directly against a little-endian `f32` SQLite BLOB slice.
+pub fn cosine_similarity_blob(query_vec: &[f32], blob: &[u8]) -> f32 {
+    if query_vec.is_empty() || blob.len() != query_vec.len().saturating_mul(4) {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (i, &x) in query_vec.iter().enumerate() {
+        let off = i * 4;
+        let xf = x as f64;
+        let yf = f32::from_le_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]) as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if !denom.is_finite() || denom <= 1e-12 {
+        0.0
+    } else {
+        let sim = (dot / denom) as f32;
+        if sim.is_finite() { sim } else { 0.0 }
+    }
+}
+
 /// Pure-Rust cosine similarity (returns 0.0 on mismatched or zero-norm vectors).
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
@@ -163,7 +188,8 @@ impl Store {
 
     pub fn list_custom_sources(&self) -> StoreResult<Vec<SourceConfig>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT * FROM custom_sources ORDER BY updated_at ASC, name ASC")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT * FROM custom_sources ORDER BY updated_at ASC, name ASC")?;
         let rows = stmt
             .query_map([], |r| {
                 let tier_s: String = r.get("tier")?;
@@ -351,6 +377,7 @@ impl Store {
         let vac_res = (|| -> StoreResult<()> {
             let snap_conn = rusqlite::Connection::open(&self.db_path)?;
             let _ = snap_conn.busy_timeout(std::time::Duration::from_secs(15));
+            let _ = snap_conn.execute_batch("PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;");
             snap_conn.execute("VACUUM INTO ?1", params![tmp_str])?;
             Ok(())
         })();
@@ -1025,56 +1052,56 @@ impl Store {
                 }
             }
 
-            // Collect raw embedding rows under the SQLite lock, then drop lock before CPU cosine/RRF scoring
-            let mut bm_vec_rows: Vec<(Bookmark, Vec<u8>)> = Vec::new();
-            if let (Some(sk), Some(_qvec)) = (skey, query_vec.filter(|v| !v.is_empty())) {
+            // Zero-alloc inline BLOB cosine scoring: only materialize Bookmark rows passing threshold (~5 KiB vs 4–7 MiB)
+            let mut vec_scored: Vec<(f32, Bookmark)> = Vec::new();
+            if let (Some(sk), Some(qvec)) = (skey, query_vec.filter(|v| !v.is_empty())) {
                 // ponytail: linear BLOB scan per session; switch to ANN index only if bookmarks exceed ~5,000 per session
-                if let Ok(mut stmt) = conn.prepare(
+                if let Ok(mut stmt) = conn.prepare_cached(
                     "SELECT id, session_key, url, title, summary, tags, created_at, updated_at, embedding FROM bookmarks WHERE session_key = ? AND embedding IS NOT NULL ORDER BY updated_at DESC, id DESC LIMIT 300",
                 ) {
                     if let Ok(iter) = stmt.query_map(params![sk], |r| {
-                        let bm = row_to_bookmark(r)?;
-                        let blob: Vec<u8> = r.get("embedding")?;
-                        Ok((bm, blob))
+                        let sim = r
+                            .get_ref("embedding")
+                            .ok()
+                            .and_then(|v| v.as_blob().ok())
+                            .map(|b| cosine_similarity_blob(qvec, b))
+                            .unwrap_or(0.0);
+                        if sim >= 0.25 {
+                            Ok(Some((sim, row_to_bookmark(r)?)))
+                        } else {
+                            Ok(None)
+                        }
                     }) {
-                        bm_vec_rows = iter.flatten().collect();
+                        for item in iter.flatten().flatten() {
+                            vec_scored.push(item);
+                        }
                     }
                 }
             }
             drop(conn);
 
-            if let Some(qvec) = query_vec.filter(|v| !v.is_empty()) {
-                if !bm_vec_rows.is_empty() {
-                    let mut vec_scored: Vec<(f32, Bookmark)> = Vec::new();
-                    for (bm, blob) in bm_vec_rows {
-                        let emb = decode_embedding_blob(&blob);
-                        let sim = cosine_similarity(qvec, &emb);
-                        if sim >= 0.25 {
-                            vec_scored.push((sim, bm));
-                        }
-                    }
-                    vec_scored.sort_by(|a, b| {
-                        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    let mut rrf: HashMap<i64, f64> = HashMap::new();
-                    for (id, rank) in &lexical_rank {
-                        *rrf.entry(*id).or_default() += 1.0 / (60.0 + *rank as f64);
-                    }
-                    for (idx, (_, bm)) in vec_scored.into_iter().take(lim * 2).enumerate() {
-                        *rrf.entry(bm.id).or_default() += 1.0 / (60.0 + (idx + 1) as f64);
-                        by_id.entry(bm.id).or_insert(bm);
-                    }
-                    let mut fused: Vec<(f64, Bookmark)> = by_id
-                        .into_iter()
-                        .map(|(id, bm)| (rrf.get(&id).copied().unwrap_or(0.0), bm))
-                        .collect();
-                    fused.sort_by(|a, b| {
-                        b.0.partial_cmp(&a.0)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
-                    });
-                    return Ok(fused.into_iter().take(lim).map(|(_, b)| b).collect());
+            if !vec_scored.is_empty() {
+                vec_scored.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut rrf: HashMap<i64, f64> = HashMap::new();
+                for (id, rank) in &lexical_rank {
+                    *rrf.entry(*id).or_default() += 1.0 / (60.0 + *rank as f64);
                 }
+                for (idx, (_, bm)) in vec_scored.into_iter().take(lim * 2).enumerate() {
+                    *rrf.entry(bm.id).or_default() += 1.0 / (60.0 + (idx + 1) as f64);
+                    by_id.entry(bm.id).or_insert(bm);
+                }
+                let mut fused: Vec<(f64, Bookmark)> = by_id
+                    .into_iter()
+                    .map(|(id, bm)| (rrf.get(&id).copied().unwrap_or(0.0), bm))
+                    .collect();
+                fused.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+                });
+                return Ok(fused.into_iter().take(lim).map(|(_, b)| b).collect());
             }
         }
 
@@ -1267,8 +1294,8 @@ impl Store {
         .unwrap_or(false)
     }
 
-    /// Pure-Rust cosine similarity search over SQLite BLOB embeddings for a session's memories.
-    /// ponytail: linear scan over <= 300 session memories (< 0.2ms); switch to ANN if per-session memories exceed ~5,000.
+    /// Pure-Rust zero-alloc cosine similarity search over SQLite BLOB embeddings for a session's memories.
+    /// ponytail: linear scan over <= 300 session memories (< 0.2ms, ~5 KiB peak); switch to ANN if per-session memories exceed ~5,000.
     pub fn search_memories_by_embedding(
         &self,
         session_key: &str,
@@ -1278,9 +1305,9 @@ impl Store {
         if query_vec.is_empty() {
             return Ok(Vec::new());
         }
-        let rows: Vec<(crate::models::UserMemory, Vec<u8>)> = {
+        let mut scored: Vec<(crate::models::UserMemory, f32)> = {
             let conn = self.lock_conn();
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "
                 SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at, embedding
                 FROM user_memories
@@ -1289,43 +1316,42 @@ impl Store {
                 LIMIT 300
                 ",
             )?;
-            let out = stmt
-                .query_map(params![session_key.trim()], |r| {
-                    let mem = crate::models::UserMemory {
-                        id: r.get("id")?,
-                        session_key: r.get("session_key")?,
-                        fact: r.get("fact")?,
-                        kind: r
-                            .get::<_, Option<String>>("kind")?
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "fact".to_string()),
-                        event_date: r
-                            .get::<_, Option<String>>("event_date")?
-                            .unwrap_or_default(),
-                        follow_up: r.get::<_, i64>("follow_up")? != 0,
-                        archived: r.get::<_, i64>("archived")? != 0,
-                        created_at: r.get("created_at")?,
-                        updated_at: r.get("updated_at")?,
-                    };
-                    let blob: Vec<u8> = r.get("embedding")?;
-                    Ok((mem, blob))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for item in stmt.query_map(params![session_key.trim()], |r| {
+                let sim = r
+                    .get_ref("embedding")
+                    .ok()
+                    .and_then(|v| v.as_blob().ok())
+                    .map(|b| cosine_similarity_blob(query_vec, b))
+                    .unwrap_or(0.0);
+                if sim < 0.28 {
+                    return Ok(None);
+                }
+                let mem = crate::models::UserMemory {
+                    id: r.get("id")?,
+                    session_key: r.get("session_key")?,
+                    fact: r.get("fact")?,
+                    kind: r
+                        .get::<_, Option<String>>("kind")?
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "fact".to_string()),
+                    event_date: r
+                        .get::<_, Option<String>>("event_date")?
+                        .unwrap_or_default(),
+                    follow_up: r.get::<_, i64>("follow_up")? != 0,
+                    archived: r.get::<_, i64>("archived")? != 0,
+                    created_at: r.get("created_at")?,
+                    updated_at: r.get("updated_at")?,
+                };
+                Ok(Some((mem, sim)))
+            })? {
+                if let Some(pair) = item? {
+                    out.push(pair);
+                }
+            }
             out
         };
 
-        let mut scored: Vec<(crate::models::UserMemory, f32)> = rows
-            .into_iter()
-            .filter_map(|(m, blob)| {
-                let emb = decode_embedding_blob(&blob);
-                let sim = cosine_similarity(query_vec, &emb);
-                if sim >= 0.28 {
-                    Some((m, sim))
-                } else {
-                    None
-                }
-            })
-            .collect();
         scored.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1449,12 +1475,13 @@ impl Store {
         limit: usize,
     ) -> StoreResult<Vec<String>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT m.session_key
             FROM chat_messages m
             LEFT JOIN memory_cursor c ON c.session_key = m.session_key
-            WHERE m.created_at >= ?
+            WHERE m.role IN ('user', 'assistant')
+              AND m.created_at >= ?
               AND COALESCE(c.last_reflected_date, '') < ?
             GROUP BY m.session_key
             HAVING COUNT(*) >= 4

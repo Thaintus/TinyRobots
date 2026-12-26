@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -7,12 +8,13 @@ use lru::LruCache;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::llm::protocols::{extract_error_message, merge_extra_headers, openai_endpoint};
 use crate::llm::{validate_protocol, LLMError};
 use crate::media::{
-    detect_image_mime, download_image_as_input, ImageInput, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
+    detect_image_mime, download_image_bytes, ImageInput, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
 };
 use crate::models::{collapse_whitespace, truncate_chars, LLMProvider, DEFAULT_IMAGE_MODEL};
 
@@ -161,34 +163,6 @@ pub async fn run_generate_image(
 
     let (status, resp_text) = if !srcs.is_empty() {
         let url = openai_endpoint(&provider.base_url, "/images/edits")?;
-        let mut decoded_srcs: Vec<(String, Vec<u8>, String)> = Vec::with_capacity(srcs.len());
-        for (idx, img) in srcs.iter().enumerate() {
-            let ext = match img.mime_type.as_str() {
-                "image/png" => ".png",
-                "image/jpeg" => ".jpg",
-                "image/webp" => ".webp",
-                "image/gif" => ".gif",
-                _ => ".png",
-            };
-            let mut fname = if img.filename.trim().is_empty() {
-                format!("input_{idx}{ext}")
-            } else {
-                img.filename.trim().to_string()
-            };
-            if !fname.contains('.') {
-                fname.push_str(ext);
-            }
-            let raw = img
-                .decode_bytes()
-                .map_err(|e| LLMError::new(format!("待编辑图片解码失败：{e}")))?;
-            let mime = if img.mime_type.is_empty() {
-                "image/png".to_string()
-            } else {
-                img.mime_type.clone()
-            };
-            decoded_srcs.push((fname, raw, mime));
-        }
-
         let mut include_output_format = true;
         let mut field_name = "image[]";
         let mut last_status = 500u16;
@@ -201,11 +175,29 @@ pub async fn run_generate_image(
             if include_output_format {
                 form = form.text("output_format", "jpeg");
             }
-            for (fname, raw, mime) in &decoded_srcs {
-                let part = Part::bytes(raw.clone())
-                    .file_name(fname.clone())
-                    .mime_str(mime)
-                    .unwrap_or_else(|_| Part::bytes(raw.clone()).file_name(fname.clone()));
+            // Decode per attempt and move bytes directly into `Part::bytes(raw)` (zero extra 32 MiB clones across `.await`)
+            for (idx, img) in srcs.iter().enumerate() {
+                let (ext, mime_static) = match img.mime_type.as_str() {
+                    "image/jpeg" => (".jpg", "image/jpeg"),
+                    "image/webp" => (".webp", "image/webp"),
+                    "image/gif" => (".gif", "image/gif"),
+                    _ => (".png", "image/png"),
+                };
+                let mut fname = if img.filename.trim().is_empty() {
+                    format!("input_{idx}{ext}")
+                } else {
+                    img.filename.trim().to_string()
+                };
+                if !fname.contains('.') {
+                    fname.push_str(ext);
+                }
+                let raw = img
+                    .decode_bytes()
+                    .map_err(|e| LLMError::new(format!("待编辑图片解码失败：{e}")))?;
+                let part = Part::bytes(raw)
+                    .file_name(fname)
+                    .mime_str(mime_static)
+                    .expect("valid static image mime");
                 form = form.part(field_name.to_string(), part);
             }
             let resp = client
@@ -229,7 +221,7 @@ pub async fn run_generate_image(
                 continue;
             }
             if field_name == "image[]"
-                && decoded_srcs.len() == 1
+                && srcs.len() == 1
                 && (err_low.contains("image[]") || err_low.contains("unknown parameter"))
             {
                 field_name = "image";
@@ -282,11 +274,26 @@ pub async fn run_generate_image(
     if status >= 400 {
         return Err(LLMError::new(extract_error_message(status, &resp_text)));
     }
-    let body: Value = serde_json::from_str(&resp_text)
+
+    #[derive(Deserialize)]
+    struct ImageApiItem<'a> {
+        #[serde(borrow, default)]
+        b64_json: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        url: Option<Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct ImageApiResp<'a> {
+        #[serde(borrow, default)]
+        data: Vec<ImageApiItem<'a>>,
+        #[serde(default)]
+        usage: Option<Value>,
+    }
+
+    // Borrow `b64_json` zero-copy directly from `resp_text` instead of building a 2nd 40 MiB JSON DOM copy
+    let parsed: ImageApiResp<'_> = serde_json::from_str(&resp_text)
         .map_err(|_| LLMError::new("生图接口返回了非 JSON 内容"))?;
-    // Release up-to-40 MiB raw HTTP text before decoding the image payload
-    drop(resp_text);
-    let usage = body.get("usage").and_then(|v| v.as_object());
+    let usage = parsed.usage.as_ref().and_then(|v| v.as_object());
     let num_i64 = |k: &str| -> Option<i64> {
         usage
             .and_then(|u| u.get(k))
@@ -296,23 +303,22 @@ pub async fn run_generate_image(
     let c_tok = num_i64("output_tokens").or_else(|| num_i64("completion_tokens"));
     let t_tok = num_i64("total_tokens");
 
-    let first = body
-        .get("data")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.as_object())
+    let first = parsed
+        .data
+        .first()
         .ok_or_else(|| LLMError::new("生图接口未返回图片数据"))?;
 
     let (raw_bytes, mime) = if let Some(b64_val) = first
-        .get("b64_json")
-        .and_then(|v| v.as_str())
+        .b64_json
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         let decoded = BASE64
             .decode(b64_val.as_bytes())
             .map_err(|_| LLMError::new("生图结果 base64 解码失败"))?;
-        drop(body);
+        drop(parsed);
+        drop(resp_text);
         if decoded.is_empty() {
             return Err(LLMError::new("生图结果为空"));
         }
@@ -322,14 +328,15 @@ pub async fn run_generate_image(
         let m = detect_image_mime(&decoded, "", "").unwrap_or("image/jpeg");
         (decoded, m.to_string())
     } else if let Some(url_val) = first
-        .get("url")
-        .and_then(|v| v.as_str())
+        .url
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
     {
-        drop(body);
-        let img_in = download_image_as_input(
+        drop(parsed);
+        drop(resp_text);
+        let (raw, m, _) = download_image_bytes(
             no_redir_client,
             &url_val,
             "",
@@ -341,15 +348,7 @@ pub async fn run_generate_image(
         )
         .await
         .map_err(|e| LLMError::new(e.to_string()))?;
-        let raw = img_in
-            .decode_bytes()
-            .map_err(|e| LLMError::new(e.to_string()))?;
-        let m = if img_in.mime_type.is_empty() {
-            "image/jpeg".to_string()
-        } else {
-            img_in.mime_type
-        };
-        (raw, m)
+        (raw, m.to_string())
     } else {
         return Err(LLMError::new("生图接口未返回有效的图片内容或链接"));
     };

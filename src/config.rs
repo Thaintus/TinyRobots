@@ -324,7 +324,7 @@ impl Default for QQSettings {
             channel_ids: Vec::new(),
             allow_self_subscribe: true,
             subscribe_token: String::new(),
-            url_mode: "omit".to_string(),
+            url_mode: "raw".to_string(),
             fallback_without_url: true,
             use_wakeup_on_active_c2c: false,
             max_messages_per_minute: 15,
@@ -593,7 +593,7 @@ pub fn load_config_with_env(
             "Invalid qq.mode: {qq_mode}"
         )));
     }
-    let url_mode = yaml_to_string(qq_node.and_then(|n| yaml_get(n, "url_mode")), "omit")
+    let url_mode = yaml_to_string(qq_node.and_then(|n| yaml_get(n, "url_mode")), "raw")
         .trim()
         .to_ascii_lowercase();
     if !matches!(url_mode.as_str(), "omit" | "raw") {

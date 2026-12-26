@@ -67,6 +67,14 @@
   let mcCooldown = $state(0);
   let mcCtrl: AbortController | null = null;
 
+  $effect(() => {
+    if (mcCooldown <= 0) return;
+    const id = window.setInterval(() => {
+      mcCooldown = Math.max(0, mcCooldown - 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  });
+
   // ChineseBQB state
   let bqbCats = $state<BqbCategory[]>([]);
   let bqbSelectedCat = $state('');

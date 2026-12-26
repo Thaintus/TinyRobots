@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -10,11 +9,11 @@ use tracing::info;
 
 use crate::llm::{provider_presets, validate_base_url, validate_protocol, ChatTurnMessage};
 use crate::models::{
-    truncate_chars, LLMProvider, ProviderUsageSummary, DEFAULT_THINKING_EFFORTS,
-    MODEL_THINKING_EFFORTS,
+    is_sensitive_header_name, mask_api_key, truncate_chars, LLMProvider, ProviderUsageSummary,
+    DEFAULT_THINKING_EFFORTS, MODEL_THINKING_EFFORTS,
 };
 use crate::store::{ProviderInput, StoreError, UsageRecord};
-use crate::web::{format_iso_local_parts, require_auth, ApiError, ApiResult, WebState};
+use crate::web::{format_iso_local_tz, ApiError, ApiResult, WebState};
 
 #[derive(Debug, Deserialize)]
 pub struct ProviderWriteRequest {
@@ -201,11 +200,11 @@ fn empty_usage_value() -> Value {
 fn provider_with_usage(
     prov: &LLMProvider,
     usage_map: &HashMap<i64, ProviderUsageSummary>,
-    tz_name: &str,
+    tz: chrono_tz::Tz,
 ) -> Value {
     let mut out = prov.to_public_value();
     let usage_val = if let Some(u) = usage_map.get(&prov.id) {
-        let (last_local, _, _) = format_iso_local_parts(&u.last_used_at, tz_name);
+        let last_local = format_iso_local_tz(&u.last_used_at, tz);
         let mut uv = serde_json::to_value(u).unwrap_or_else(|_| empty_usage_value());
         if let Some(obj) = uv.as_object_mut() {
             obj.insert("last_used_local".to_string(), Value::String(last_local));
@@ -218,6 +217,27 @@ fn provider_with_usage(
         obj.insert("usage".to_string(), usage_val);
     }
     out
+}
+
+fn unmask_sensitive_headers(
+    extra_headers: &mut HashMap<String, String>,
+    existing_headers: &HashMap<String, String>,
+) {
+    for (k, v) in extra_headers.iter_mut() {
+        if is_sensitive_header_name(k) {
+            let old_opt = existing_headers.get(k).or_else(|| {
+                existing_headers
+                    .iter()
+                    .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                    .map(|(_, ev)| ev)
+            });
+            if let Some(old_v) = old_opt {
+                if !old_v.is_empty() && *v == mask_api_key(old_v) {
+                    *v = old_v.clone();
+                }
+            }
+        }
+    }
 }
 
 fn resolve_probe_provider(
@@ -257,12 +277,17 @@ fn resolve_probe_provider(
             .map(|p| p.api_key.clone())
             .unwrap_or_default(),
     };
-    let extra_headers = clean_headers(
+    let mut extra_headers = clean_headers(
         body.extra_headers
             .as_ref()
             .or_else(|| stored.as_ref().map(|p| &p.extra_headers))
             .unwrap_or(&HashMap::new()),
     )?;
+    if body.extra_headers.is_some() {
+        if let Some(ref existing) = stored {
+            unmask_sensitive_headers(&mut extra_headers, &existing.extra_headers);
+        }
+    }
     let use_proxy = body
         .use_proxy
         .or_else(|| stored.as_ref().map(|p| p.use_proxy))
@@ -329,11 +354,7 @@ fn resolve_probe_provider(
     })
 }
 
-pub async fn get_presets(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> ApiResult<axum::response::Response> {
-    require_auth(&state, &headers)?;
+pub async fn get_presets() -> ApiResult<axum::response::Response> {
     static CACHED_JSON: std::sync::OnceLock<axum::body::Bytes> = std::sync::OnceLock::new();
     let bytes = CACHED_JSON.get_or_init(|| {
         axum::body::Bytes::from(
@@ -355,9 +376,7 @@ pub async fn get_presets(
 
 pub async fn list_providers(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let store = state.service.store.clone();
     let tz_str = state.service.config.app.timezone.clone();
     let (usage_map, list) = tokio::task::spawn_blocking(move || {
@@ -370,7 +389,7 @@ pub async fn list_providers(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
     .map_err(|e| ApiError::internal(e.to_string()))?;
-    let tz = &state.service.config.app.timezone;
+    let tz = state.tz;
     let items: Vec<Value> = list
         .iter()
         .map(|p| provider_with_usage(p, &usage_map, tz))
@@ -383,10 +402,8 @@ pub async fn list_providers(
 
 pub async fn create_provider(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<ProviderWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if body.name.trim().is_empty() || body.name.chars().count() > 80 {
         return Err(ApiError::bad_request("供应商名称不能为空且不超过 80 字"));
     }
@@ -439,19 +456,16 @@ pub async fn create_provider(
         "Created LLM provider id={} name={} protocol={} model={}",
         created.id, created.name, created.protocol, created.model
     );
-    let tz = &state.service.config.app.timezone;
     Ok(Json(json!({
-        "provider": provider_with_usage(&created, &HashMap::new(), tz)
+        "provider": provider_with_usage(&created, &HashMap::new(), state.tz)
     })))
 }
 
 pub async fn update_provider(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
     Json(body): Json<ProviderWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let name = body.name.trim().to_string();
     let model = body.model.trim().to_string();
     if name.is_empty() || name.chars().count() > 80 {
@@ -466,7 +480,11 @@ pub async fn update_provider(
         validate_protocol(&body.protocol).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let base_url =
         validate_base_url(&body.base_url).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let extra_headers = clean_headers(&body.extra_headers)?;
+    let mut extra_headers = clean_headers(&body.extra_headers)?;
+    // Preserve stored sensitive header values when UI submits back masked placeholders
+    if let Ok(Some(existing)) = state.service.store.get_provider(provider_id) {
+        unmask_sensitive_headers(&mut extra_headers, &existing.extra_headers);
+    }
     let t_effort = if body.thinking_effort.is_some() {
         Some(validate_default_effort(
             body.thinking_effort.as_deref(),
@@ -496,37 +514,40 @@ pub async fn update_provider(
         thinking_effort: t_effort,
         model_thinking: m_thinking,
     };
-    let mut updated = state
-        .service
-        .store
-        .update_provider(provider_id, &input)
-        .map_err(|e| match e {
-            StoreError::Conflict(msg) => ApiError::conflict(msg),
-            StoreError::Validation(msg) => ApiError::bad_request(msg),
-            other => ApiError::internal(other.to_string()),
-        })?
-        .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
-    if body.fallback_enabled.is_some() || body.priority.is_some() {
-        if let Some(upd) = state
-            .service
-            .store
-            .update_provider_failover(updated.id, body.fallback_enabled, body.priority)
-            .map_err(|e| ApiError::internal(e.to_string()))?
-        {
-            updated = upd;
+    let store = state.service.store.clone();
+    let tz_name = state.service.config.app.timezone.clone();
+    let tz = state.tz;
+    let fb_enabled = body.fallback_enabled;
+    let prio = body.priority;
+    let (updated, usage_map) = tokio::task::spawn_blocking(move || {
+        let mut updated = store
+            .update_provider(provider_id, &input)
+            .map_err(|e| match e {
+                StoreError::Conflict(msg) => ApiError::conflict(msg),
+                StoreError::Validation(msg) => ApiError::bad_request(msg),
+                other => ApiError::internal(other.to_string()),
+            })?
+            .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
+        if fb_enabled.is_some() || prio.is_some() {
+            if let Some(upd) = store
+                .update_provider_failover(updated.id, fb_enabled, prio)
+                .map_err(|e| ApiError::internal(e.to_string()))?
+            {
+                updated = upd;
+            }
         }
-    }
+        let usage_map = store
+            .get_provider_usage_summary(&tz_name, Some(updated.id), None)
+            .unwrap_or_default();
+        Ok::<_, ApiError>((updated, usage_map))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
 
     info!(
         "Updated LLM provider id={} name={} model={} active={}",
         updated.id, updated.name, updated.model, updated.is_active
     );
-    let tz = &state.service.config.app.timezone;
-    let usage_map = state
-        .service
-        .store
-        .get_provider_usage_summary(tz, Some(updated.id), None)
-        .unwrap_or_default();
     Ok(Json(json!({
         "provider": provider_with_usage(&updated, &usage_map, tz)
     })))
@@ -534,11 +555,9 @@ pub async fn update_provider(
 
 pub async fn patch_provider_thinking(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
     Json(body): Json<ProviderThinkingWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let t_effort = if body.thinking_effort.is_some() {
         Some(validate_default_effort(
             body.thinking_effort.as_deref(),
@@ -575,25 +594,29 @@ pub async fn patch_provider_thinking(
         None
     };
 
-    let updated = state
-        .service
-        .store
-        .update_provider_thinking(
-            provider_id,
-            body.thinking_enabled,
-            t_effort.as_deref(),
-            m_thinking.as_ref(),
-            single_pair.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
+    let store = state.service.store.clone();
+    let tz_name = state.service.config.app.timezone.clone();
+    let tz = state.tz;
+    let t_en = body.thinking_enabled;
+    let (updated, usage_map) = tokio::task::spawn_blocking(move || {
+        let updated = store
+            .update_provider_thinking(
+                provider_id,
+                t_en,
+                t_effort.as_deref(),
+                m_thinking.as_ref(),
+                single_pair.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
+        let usage_map = store
+            .get_provider_usage_summary(&tz_name, Some(updated.id), None)
+            .unwrap_or_default();
+        Ok::<_, ApiError>((updated, usage_map))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
 
-    let tz = &state.service.config.app.timezone;
-    let usage_map = state
-        .service
-        .store
-        .get_provider_usage_summary(tz, Some(updated.id), None)
-        .unwrap_or_default();
     Ok(Json(json!({
         "provider": provider_with_usage(&updated, &usage_map, tz)
     })))
@@ -601,23 +624,24 @@ pub async fn patch_provider_thinking(
 
 pub async fn patch_provider_failover(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
     Json(body): Json<ProviderFailoverWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
-    let updated = state
-        .service
-        .store
-        .update_provider_failover(provider_id, body.fallback_enabled, body.priority)
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
-    let tz = &state.service.config.app.timezone;
-    let usage_map = state
-        .service
-        .store
-        .get_provider_usage_summary(tz, Some(updated.id), None)
-        .unwrap_or_default();
+    let store = state.service.store.clone();
+    let tz_name = state.service.config.app.timezone.clone();
+    let tz = state.tz;
+    let (updated, usage_map) = tokio::task::spawn_blocking(move || {
+        let updated = store
+            .update_provider_failover(provider_id, body.fallback_enabled, body.priority)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
+        let usage_map = store
+            .get_provider_usage_summary(&tz_name, Some(updated.id), None)
+            .unwrap_or_default();
+        Ok::<_, ApiError>((updated, usage_map))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(json!({
         "provider": provider_with_usage(&updated, &usage_map, tz)
     })))
@@ -625,10 +649,8 @@ pub async fn patch_provider_failover(
 
 pub async fn fetch_provider_quota(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let provider = state
         .service
         .store
@@ -650,21 +672,20 @@ pub async fn fetch_provider_quota(
 
 pub async fn clear_provider_usage(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
-    let _ = state
-        .service
-        .store
-        .get_provider(provider_id)
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
-    let deleted = state
-        .service
-        .store
-        .clear_provider_usage(Some(provider_id))
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let store = state.service.store.clone();
+    let deleted = tokio::task::spawn_blocking(move || {
+        let _ = store
+            .get_provider(provider_id)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
+        store
+            .clear_provider_usage(Some(provider_id))
+            .map_err(|e| ApiError::internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(json!({
         "ok": true,
         "provider_id": provider_id,
@@ -674,11 +695,9 @@ pub async fn clear_provider_usage(
 
 pub async fn activate_provider(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
     body_bytes: Bytes,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let req: ProviderActivateRequest = if body_bytes.is_empty() {
         ProviderActivateRequest::default()
     } else {
@@ -700,15 +719,16 @@ pub async fn activate_provider(
 
 pub async fn delete_provider(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(provider_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
-    let ok = state
-        .service
-        .store
-        .delete_provider(provider_id)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let store = state.service.store.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        store
+            .delete_provider(provider_id)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     if !ok {
         return Err(ApiError::not_found("供应商不存在"));
     }
@@ -718,10 +738,8 @@ pub async fn delete_provider(
 
 pub async fn fetch_provider_models(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<ProviderProbeRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let provider = resolve_probe_provider(&state, &body, false)?;
     let models = state
         .service
@@ -735,10 +753,8 @@ pub async fn fetch_provider_models(
 
 pub async fn test_provider(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<ProviderProbeRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let provider = resolve_probe_provider(&state, &body, true)?;
     let has_thinking = provider.effective_thinking(None) != "off";
     let reply = state

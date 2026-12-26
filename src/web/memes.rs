@@ -16,7 +16,7 @@ use crate::models::{
     truncate_chars, MemeItem, MemeStats, MEME_MAX_COUNT, MEME_MAX_FILE_BYTES, MEME_MAX_TOTAL_BYTES,
 };
 use crate::store::StoreError;
-use crate::web::{format_iso_local_tz, require_auth, ApiError, ApiResult, WebState};
+use crate::web::{format_iso_local_tz, ApiError, ApiResult, WebState};
 
 #[derive(Debug, Deserialize)]
 pub struct MemeRemoteConfigWriteRequest {
@@ -155,9 +155,7 @@ fn meme_to_json(
 
 pub async fn list_memes(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let store = state.service.store.clone();
     let tz = state.tz;
     let (items, stats) = tokio::task::spawn_blocking(move || {
@@ -191,10 +189,8 @@ pub async fn list_memes(
 
 pub async fn put_meme_remote_config(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<MemeRemoteConfigWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let saved = state
         .service
         .store
@@ -218,10 +214,8 @@ pub async fn put_meme_remote_config(
 
 pub async fn search_remote_memecub(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<MemeCubSearchQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if q.q.trim().is_empty() {
         return Err(ApiError::bad_request("搜索关键词不能为空"));
     }
@@ -262,10 +256,8 @@ pub async fn search_remote_memecub(
 
 pub async fn list_remote_bqb_categories(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<BqbCategoriesQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let cats = state
         .service
         .remote_memes
@@ -285,10 +277,8 @@ pub async fn list_remote_bqb_categories(
 
 pub async fn list_remote_bqb_items(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<BqbItemsQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if q.category.trim().is_empty() {
         return Err(ApiError::bad_request("分类名不能为空"));
     }
@@ -319,10 +309,8 @@ pub async fn list_remote_bqb_items(
 
 pub async fn preview_remote_meme(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<RemotePreviewQuery>,
 ) -> ApiResult<Response> {
-    require_auth(&state, &headers)?;
     if q.url.trim().len() < 12 {
         return Err(ApiError::bad_request("图片链接无效"));
     }
@@ -353,10 +341,8 @@ pub async fn preview_remote_meme(
 
 pub async fn import_remote_memes(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<RemoteMemeImportRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if body.items.is_empty() {
         return Err(ApiError::bad_request("请至少选择一张表情包"));
     }
@@ -446,10 +432,8 @@ pub async fn import_remote_memes(
 
 pub async fn upload_memes(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<MemeUploadRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if body.items.is_empty() {
         return Err(ApiError::bad_request("请至少上传一张表情包"));
     }
@@ -461,17 +445,19 @@ pub async fn upload_memes(
         let filename_owned = entry.filename;
         let auto_tag = entry.auto_tag;
         let mut tags = entry.tags.trim().to_string();
-        // Single-pass base64 decode & immediate drop of multi-MB `data_url`
-        let (raw_bytes, mime) = parse_data_url_bytes(&entry.data_url, MEME_MAX_FILE_BYTES)
-            .map_err(|e| {
-                let lbl = if filename_owned.is_empty() {
-                    "图片"
-                } else {
-                    filename_owned.as_str()
-                };
-                ApiError::bad_request(format!("{lbl}: {e}"))
-            })?;
-        drop(entry.data_url);
+        // Decode multi-MB base64 off Tokio worker threads & immediately drop `data_url`
+        let data_url = entry.data_url;
+        let lbl_for_err = if filename_owned.is_empty() {
+            "图片".to_string()
+        } else {
+            filename_owned.clone()
+        };
+        let (raw_bytes, mime) = tokio::task::spawn_blocking(move || {
+            parse_data_url_bytes(&data_url, MEME_MAX_FILE_BYTES)
+                .map_err(|e| ApiError::bad_request(format!("{lbl_for_err}: {e}")))
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
 
         if auto_tag && tags.is_empty() {
             let img_for_tag = ImageInput::from_bytes(&raw_bytes, mime, &filename_owned);
@@ -527,22 +513,29 @@ pub async fn upload_memes(
 
 pub async fn get_meme_file(
     State(state): State<WebState>,
-    headers: HeaderMap,
+    req_headers: HeaderMap,
     Path(meme_id): Path<i64>,
 ) -> ApiResult<Response> {
-    require_auth(&state, &headers)?;
-    let item = state
-        .service
-        .store
-        .get_meme(meme_id)
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("表情包不存在"))?;
+    let store = state.service.store.clone();
+    let (item, path) = tokio::task::spawn_blocking(move || {
+        let item = store
+            .get_meme(meme_id)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found("表情包不存在"))?;
+        let path = store
+            .get_meme_path(&item)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        Ok::<_, ApiError>((item, path))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
     let etag = if item.sha256.len() >= 16 {
         format!("\"{}\"", &item.sha256[..16])
     } else {
         format!("\"m-{}\"", item.id)
     };
-    if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    if let Some(inm) = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         if crate::web::if_none_match_matches(inm, etag.as_str()) {
             return Ok(Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -552,31 +545,29 @@ pub async fn get_meme_file(
                 .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response()));
         }
     }
-    let path = state
-        .service
-        .store
-        .get_meme_path(&item)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let raw = tokio::fs::read(&path)
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| ApiError::not_found("表情包文件已丢失"))?;
-    Ok(Response::builder()
+    let len = file.metadata().await.map(|m| m.len()).ok();
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, item.mime_type)
         .header(ETAG, etag.as_str())
         .header(CACHE_CONTROL, "private, max-age=31536000, immutable")
-        .header("x-content-type-options", "nosniff")
-        .body(Body::from(raw))
+        .header("x-content-type-options", "nosniff");
+    if let Some(n) = len {
+        builder = builder.header(axum::http::header::CONTENT_LENGTH, n);
+    }
+    Ok(builder
+        .body(crate::web::stream_file_body(file))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 pub async fn patch_meme(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(meme_id): Path<i64>,
     Json(body): Json<MemePatchRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let updated = state
         .service
         .store
@@ -596,10 +587,8 @@ pub async fn patch_meme(
 
 pub async fn auto_tag_meme(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(meme_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let item = state
         .service
         .store
@@ -635,10 +624,8 @@ pub async fn auto_tag_meme(
 
 pub async fn remove_meme(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(meme_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let store_bg = state.service.store.clone();
     let (ok, stats_opt) = tokio::task::spawn_blocking(move || {
         let deleted = store_bg.delete_meme(meme_id)?;

@@ -257,8 +257,8 @@
   });
 
   $effect(() => {
-    const len = pgMessages.length;
-    if (len > 0 && pgScrollEl) {
+    const lastKey = pgMessages.at(-1)?.clientKey;
+    if (lastKey && pgScrollEl) {
       queueMicrotask(() => {
         if (pgScrollEl) pgScrollEl.scrollTop = pgScrollEl.scrollHeight;
       });
@@ -393,6 +393,10 @@
     const input = ev.currentTarget as HTMLInputElement;
     const files = Array.from(input.files || []).slice(0, 4 - pgImages.length);
     for (const f of files) {
+      if (f.size > 6 * 1024 * 1024) {
+        toast.error(`${f.name} 超过 6MB 上限`);
+        continue;
+      }
       try {
         const data_url = await fileToDataUrl(f);
         pgImages = [...pgImages, { data_url, filename: f.name }].slice(0, 4);

@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::models::{Confidence, Product, Tier};
 
-const TRACKING_QUERY_PREFIXES: &[&str] = &["utm_", "fbclid", "gclid", "ref", "s", "t", "si"];
+const TRACKING_EXACT_PARAMS: &[&str] = &["fbclid", "gclid", "ref", "s", "t", "si"];
 
 const STRONG_PHRASE_NAMES: &[&str] = &[
     "en_reset_everyone",
@@ -245,9 +245,7 @@ pub fn normalize_url(raw: &str) -> String {
                 return false;
             }
             let kl = k.to_ascii_lowercase();
-            !TRACKING_QUERY_PREFIXES
-                .iter()
-                .any(|p| kl == *p || kl.starts_with(p))
+            !kl.starts_with("utm_") && !TRACKING_EXACT_PARAMS.contains(&kl.as_str())
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();

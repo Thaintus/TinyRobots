@@ -9,7 +9,9 @@ use tracing::{info, warn};
 
 use crate::chat_hook::ChatBackend;
 use crate::config::{Config, SourceConfig};
-use crate::formatter::{get_zone, strip_all_domains_for_qq};
+use crate::formatter::{
+    clean_event_body_text, get_zone, needs_zh_translation, strip_all_domains_for_qq,
+};
 use crate::llm::chat::ChatService;
 use crate::llm::LLMClient;
 use crate::meme_sources::RemoteMemeClient;
@@ -382,31 +384,41 @@ impl MonitorService {
 
         let all_states = self.store.list_source_states().unwrap_or_default();
         let overrides = self.store.get_source_overrides().unwrap_or_default();
-        let enabled: Vec<(SourceConfig, bool)> = self
-            .all_sources()
-            .into_iter()
-            .filter(|(s, _)| overrides.get(&s.name).copied().unwrap_or(s.enabled))
-            .collect();
         let filter_set: Option<HashSet<&str>> =
             source_names.map(|list| list.iter().map(String::as_str).collect());
 
-        let due_sources: Vec<(SourceConfig, bool)> = enabled
-            .into_iter()
-            .filter(|(s, _)| {
-                if let Some(ref set) = filter_set {
-                    if !set.contains(s.name.as_str()) {
-                        return false;
-                    }
+        let is_due = |s: &SourceConfig| -> bool {
+            if !overrides.get(&s.name).copied().unwrap_or(s.enabled) {
+                return false;
+            }
+            if let Some(ref set) = filter_set {
+                if !set.contains(s.name.as_str()) {
+                    return false;
                 }
-                if force_all {
-                    return true;
+            }
+            if force_all {
+                return true;
+            }
+            match all_states.get(&s.name).and_then(|st| st.last_checked_at) {
+                None => true,
+                Some(last) => (now - last).num_seconds() >= (s.interval_seconds as i64),
+            }
+        };
+
+        // Evaluate due status against borrowed configs first so 0-due ticks clone nothing
+        let mut due_sources: Vec<(SourceConfig, bool)> = Vec::new();
+        for s in &self.config.sources {
+            if is_due(s) {
+                due_sources.push((s.clone(), false));
+            }
+        }
+        if let Ok(customs) = self.store.list_custom_sources() {
+            for c in customs {
+                if !self.config.sources.iter().any(|b| b.name == c.name) && is_due(&c) {
+                    due_sources.push((c, true));
                 }
-                match all_states.get(&s.name).and_then(|st| st.last_checked_at) {
-                    None => true,
-                    Some(last) => (now - last).num_seconds() >= (s.interval_seconds as i64),
-                }
-            })
-            .collect();
+            }
+        }
 
         if !due_sources.is_empty() {
             let sem = Arc::new(Semaphore::new(self.config.app.max_concurrency.max(1)));
@@ -576,6 +588,65 @@ impl MonitorService {
         summary
     }
 
+    async fn ensure_event_translated(&self, event: &mut ResetEvent) {
+        let url_mode = &self.config.qq.url_mode;
+        let clean_title = clean_event_body_text(&event.title, url_mode);
+        let clean_summary = clean_event_body_text(&event.summary, url_mode);
+
+        let has_title_zh = event
+            .extra
+            .get("title_zh")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_summary_zh = event
+            .extra
+            .get("summary_zh")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        let need_title =
+            !has_title_zh && !clean_title.is_empty() && needs_zh_translation(&clean_title);
+        let need_summary = !has_summary_zh
+            && !clean_summary.is_empty()
+            && clean_summary != clean_title
+            && needs_zh_translation(&clean_summary);
+        if !need_title && !need_summary {
+            return;
+        }
+
+        let Some((title_zh, summary_zh)) = self
+            .chat
+            .translate_reset_event(
+                need_title.then_some(clean_title.as_str()),
+                need_summary.then_some(clean_summary.as_str()),
+            )
+            .await
+        else {
+            return;
+        };
+
+        let mut changed = false;
+        if let Some(t) = title_zh {
+            event
+                .extra
+                .insert("title_zh".to_string(), serde_json::Value::String(t));
+            changed = true;
+        }
+        if let Some(s) = summary_zh {
+            event
+                .extra
+                .insert("summary_zh".to_string(), serde_json::Value::String(s));
+            changed = true;
+        }
+        if changed {
+            let _ = self
+                .store
+                .update_event_extra(&event.fingerprint, &event.extra);
+        }
+    }
+
     pub async fn flush_push_queue(
         &self,
         summary: &mut PollSummary,
@@ -593,10 +664,45 @@ impl MonitorService {
             return;
         }
         let effective_dry = dry_run || self.config.qq.effective_dry_run();
+        let today_str = now
+            .with_timezone(&get_zone(&self.config.app.timezone))
+            .format("%Y-%m-%d")
+            .to_string();
         let mut touched_fps: HashSet<String> = HashSet::new();
+        let mut translated_batch: HashMap<String, (Option<String>, Option<String>)> =
+            HashMap::new();
 
-        for item in due {
+        for mut item in due {
             touched_fps.insert(item.fingerprint.clone());
+            if let Some((t_zh, s_zh)) = translated_batch.get(&item.fingerprint) {
+                if let Some(t) = t_zh {
+                    item.event.extra.insert(
+                        "title_zh".to_string(),
+                        serde_json::Value::String(t.clone()),
+                    );
+                }
+                if let Some(s) = s_zh {
+                    item.event.extra.insert(
+                        "summary_zh".to_string(),
+                        serde_json::Value::String(s.clone()),
+                    );
+                }
+            } else {
+                self.ensure_event_translated(&mut item.event).await;
+                let t_zh = item
+                    .event
+                    .extra
+                    .get("title_zh")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let s_zh = item
+                    .event
+                    .extra
+                    .get("summary_zh")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                translated_batch.insert(item.fingerprint.clone(), (t_zh, s_zh));
+            }
             match self
                 .qq_client
                 .send_event(
@@ -611,10 +717,6 @@ impl MonitorService {
                         .store
                         .mark_push_sent(item.queue_id, effective_dry, Some(now));
                     if !effective_dry {
-                        let today_str = now
-                            .with_timezone(&get_zone(&self.config.app.timezone))
-                            .format("%Y-%m-%d")
-                            .to_string();
                         self.store
                             .increment_proactive_count_today(&item.target.session_key(), &today_str);
                     }
@@ -776,6 +878,11 @@ impl MonitorService {
             att.retain(|k, (d, _)| active_keys.contains(k.as_str()) && d == &today_str);
         }
 
+        let daily_cap = self
+            .store
+            .get_chat_settings()
+            .map(|s| s.proactive_daily_limit)
+            .unwrap_or(4);
         let mut tick_reports: HashMap<(i64, i64), WeatherReport> = HashMap::new();
         for sub in subs {
             if sub.target_type == "web" {
@@ -872,11 +979,6 @@ impl MonitorService {
                 stats.failed += 1;
                 continue;
             };
-            let daily_cap = self
-                .store
-                .get_chat_settings()
-                .map(|s| s.proactive_daily_limit)
-                .unwrap_or(4);
             if !force
                 && !self.store.allow_proactive_push(
                     &sub.session_key,
@@ -912,7 +1014,7 @@ impl MonitorService {
             let target = PushTarget::new(ttype, sub.target_id.clone(), "subscriber");
             match self
                 .qq_client
-                .send_text(
+                .send_text_with_url_fallback(
                     &target,
                     &msg,
                     None,
@@ -1046,6 +1148,18 @@ impl MonitorService {
             .store
             .list_due_proactive_checkins(tz_name, 6, 36, Some(now_utc), 2)
             .unwrap_or_default();
+        if due.is_empty() {
+            return 0;
+        }
+        let today_str = now_utc
+            .with_timezone(&get_zone(tz_name))
+            .format("%Y-%m-%d")
+            .to_string();
+        let daily_cap = self
+            .store
+            .get_chat_settings()
+            .map(|s| s.proactive_daily_limit)
+            .unwrap_or(4);
         let mut sent = 0usize;
         for (skey, ep) in due {
             if !force {
@@ -1067,15 +1181,6 @@ impl MonitorService {
             let Some(ttype) = TargetType::from_str_strict(tt_raw) else {
                 continue;
             };
-            let today_str = now_utc
-                .with_timezone(&get_zone(tz_name))
-                .format("%Y-%m-%d")
-                .to_string();
-            let daily_cap = self
-                .store
-                .get_chat_settings()
-                .map(|s| s.proactive_daily_limit)
-                .unwrap_or(4);
             if !force
                 && !self.store.allow_proactive_push(
                     &skey,
@@ -1092,7 +1197,7 @@ impl MonitorService {
             let target = PushTarget::new(ttype, tid.to_string(), "subscriber");
             match self
                 .qq_client
-                .send_text(
+                .send_text_with_url_fallback(
                     &target,
                     &msg,
                     None,
@@ -1213,24 +1318,13 @@ impl MonitorService {
         let mut any_sent = false;
         let dry_override = if dry_run { Some(true) } else { None };
         for t in targets {
-            match self
+            if self
                 .qq_client
-                .send_text(&t, &msg, None, None, dry_override)
+                .send_text_with_url_fallback(&t, &msg, None, None, dry_override)
                 .await
+                .is_ok()
             {
-                Ok(_) => any_sent = true,
-                Err(send_err) if send_err.looks_like_url_rejection() => {
-                    let fallback = strip_all_domains_for_qq(&msg);
-                    if self
-                        .qq_client
-                        .send_text(&t, &fallback, None, None, dry_override)
-                        .await
-                        .is_ok()
-                    {
-                        any_sent = true;
-                    }
-                }
-                Err(_) => {}
+                any_sent = true;
             }
         }
         if any_sent && !dry_run {
@@ -1320,6 +1414,7 @@ impl MonitorService {
 
             let mut delivered = false;
             let mut used_proactive = false;
+            let mut url_rejected = false;
 
             if let Some(ref mid) = passive_mid {
                 // Bump msg_seq above 100 for persisted reminders to avoid restart msg_seq=1 collision
@@ -1327,20 +1422,19 @@ impl MonitorService {
                     .ensure_min_msg_seq(mid, 100 + ((rem.id.unsigned_abs() % 8000) as u32));
                 match self
                     .qq_client
-                    .send_text(&target, &msg, Some(mid.as_str()), None, dry_override)
+                    .send_text_with_url_fallback(&target, &msg, Some(mid.as_str()), None, dry_override)
                     .await
                 {
                     Ok(_) => delivered = true,
                     Err(err) if err.looks_like_url_rejection() => {
-                        let stripped = strip_all_domains_for_qq(&msg);
-                        if self
-                            .qq_client
-                            .send_text(&target, &stripped, Some(mid.as_str()), None, dry_override)
-                            .await
-                            .is_ok()
-                        {
-                            delivered = true;
-                        }
+                        // Passive msg_id is still valid and send_text_with_url_fallback already
+                        // applied the configured fallback_without_url policy; do not bypass it
+                        // or burn proactive quota.
+                        url_rejected = true;
+                        warn!(
+                            "Reminder #{} passive send rejected by QQ URL policy for {}: {err}",
+                            rem.id, rem.session_key
+                        );
                     }
                     Err(_) => {
                         // Passive msg_id likely expired or reached reply cap; clear cached ID so next reminder won't waste a call
@@ -1349,7 +1443,7 @@ impl MonitorService {
                 }
             }
 
-            if !delivered {
+            if !delivered && !url_rejected {
                 if !self.store.allow_proactive_push(
                     &rem.session_key,
                     &today_str,
@@ -1365,28 +1459,12 @@ impl MonitorService {
                 }
                 match self
                     .qq_client
-                    .send_text(&target, &msg, None, None, dry_override)
+                    .send_text_with_url_fallback(&target, &msg, None, None, dry_override)
                     .await
                 {
                     Ok(_) => {
                         delivered = true;
                         used_proactive = true;
-                    }
-                    Err(err) if err.looks_like_url_rejection() => {
-                        let stripped = strip_all_domains_for_qq(&msg);
-                        match self
-                            .qq_client
-                            .send_text(&target, &stripped, None, None, dry_override)
-                            .await
-                        {
-                            Ok(_) => {
-                                delivered = true;
-                                used_proactive = true;
-                            }
-                            Err(e2) => {
-                                warn!("Reminder #{} fallback send failed for {}: {e2}", rem.id, rem.session_key);
-                            }
-                        }
                     }
                     Err(err) => {
                         warn!("Reminder #{} send failed for {}: {err}", rem.id, rem.session_key);

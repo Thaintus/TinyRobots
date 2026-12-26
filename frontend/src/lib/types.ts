@@ -1,7 +1,6 @@
 export type Protocol = 'openai' | 'openai_responses' | 'anthropic' | 'gemini';
 export type ThinkingEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 export type DefaultThinkingEffort = Exclude<ThinkingEffort, 'off'>;
-export type ModelThinkingOverride = 'inherit' | ThinkingEffort;
 export type TabId = 'providers' | 'chat' | 'history' | 'memes' | 'monitor';
 
 export interface AuthMeResponse {
@@ -201,15 +200,7 @@ export interface UserMemoryItem {
   updated_local?: string;
 }
 
-export interface SessionFamiliarity {
-  level: string;
-  label: string;
-  active_days: number;
-  total_user_turns: number;
-  last_message_id: number;
-  last_curated_at: string;
-  last_curated_local?: string;
-  uncurated_count: number;
+export interface SessionNotes {
   rolling_summary: string;
   summary_through_id: number;
   persona_note: string;
@@ -219,6 +210,17 @@ export interface SessionFamiliarity {
   mood?: string;
   mood_updated_at?: string;
   slang?: string[];
+}
+
+export interface SessionFamiliarity extends SessionNotes {
+  level: string;
+  label: string;
+  active_days: number;
+  total_user_turns: number;
+  last_message_id: number;
+  last_curated_at: string;
+  last_curated_local?: string;
+  uncurated_count: number;
   overflow_count?: number;
   checkin_enabled?: boolean;
   last_checkin_at?: string;
@@ -307,7 +309,11 @@ export interface ResetEventItem {
   kind_label: string;
   scope: string;
   title: string;
+  title_zh?: string;
+  title_en?: string;
   summary: string;
+  summary_zh?: string;
+  summary_en?: string;
   source_label: string;
   author: string;
   published_at: string;

@@ -740,8 +740,9 @@ impl Store {
 
     pub fn get_chat_settings(&self) -> StoreResult<ChatSettings> {
         let conn = self.lock_conn();
-        let row = conn
-            .query_row("SELECT * FROM chat_settings WHERE id = 1", [], |r| {
+        let mut stmt = conn.prepare_cached("SELECT * FROM chat_settings WHERE id = 1")?;
+        let row = stmt
+            .query_row([], |r| {
                 let img_model: String = r.get("image_model").unwrap_or_default();
                 let img_clean = img_model.trim();
                 let debounce: f64 = r.get("debounce_seconds").unwrap_or(2.0);

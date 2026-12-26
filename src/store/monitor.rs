@@ -78,7 +78,7 @@ impl Store {
 
     pub fn list_source_states(&self) -> StoreResult<HashMap<String, SourceState>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT * FROM source_state")?;
+        let mut stmt = conn.prepare_cached("SELECT * FROM source_state")?;
         let mut map = HashMap::new();
         for item in stmt.query_map([], row_to_source_state)? {
             let st = item?;
@@ -170,7 +170,7 @@ impl Store {
 
     pub fn get_source_overrides(&self) -> StoreResult<HashMap<String, bool>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT source_name, enabled FROM source_overrides")?;
+        let mut stmt = conn.prepare_cached("SELECT source_name, enabled FROM source_overrides")?;
         let mut out = HashMap::new();
         for row in stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
@@ -511,6 +511,19 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_event_extra(
+        &self,
+        fingerprint: &str,
+        extra: &Map<String, Value>,
+    ) -> StoreResult<()> {
+        let extra_json = serde_json::to_string(extra).unwrap_or_else(|_| "{}".to_string());
+        let conn = self.lock_conn();
+        let mut stmt =
+            conn.prepare_cached("UPDATE seen_events SET extra_json = ? WHERE fingerprint = ?")?;
+        stmt.execute(params![extra_json, fingerprint])?;
+        Ok(())
+    }
+
     pub fn get_latest_events(
         &self,
         product: Option<Product>,
@@ -747,7 +760,7 @@ impl Store {
         let ts = iso_utc(now.unwrap_or_else(Utc::now));
         let lim = limit.clamp(1, 200) as i64;
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT
                 q.id AS q_id, q.fingerprint AS q_fp, q.target_type AS q_tt,

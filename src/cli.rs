@@ -5,6 +5,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::watch;
 use tracing::info;
+use tracing_subscriber::EnvFilter;
 
 use crate::config::load_config;
 use crate::eval::{print_eval_report, run_live_eval, run_offline_checks, EvalSuite};
@@ -162,6 +163,22 @@ pub enum Commands {
     },
 }
 
+fn init_tracing(default_level: &str) {
+    let level = match default_level.trim().to_ascii_lowercase().as_str() {
+        "trace" => "trace",
+        "debug" => "debug",
+        "warn" | "warning" => "warn",
+        "error" => "error",
+        _ => "info",
+    };
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}
+
 pub async fn run_cli(cli: Cli) -> i32 {
     if let Commands::Eval {
         offline: true,
@@ -169,6 +186,7 @@ pub async fn run_cli(cli: Cli) -> i32 {
         ..
     } = &cli.command
     {
+        init_tracing("info");
         let rep = run_offline_checks();
         if *json {
             println!(
@@ -182,8 +200,12 @@ pub async fn run_cli(cli: Cli) -> i32 {
     }
 
     let cfg = match load_config(&cli.config) {
-        Ok(c) => c,
+        Ok(c) => {
+            init_tracing(&c.app.log_level);
+            c
+        }
         Err(err) => {
+            init_tracing("info");
             eprintln!("配置加载失败：{err}");
             return 2;
         }

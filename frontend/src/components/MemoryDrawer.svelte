@@ -269,6 +269,7 @@
     curating = true;
     try {
       const res = await curateMemories(sessionKey);
+      if (destroyed) return;
       if (res.skipped) {
         toast.info(`跳过归纳：${skipReasonLabel(res.reason, '暂无新消息')}`);
       } else {
@@ -277,11 +278,11 @@
         );
       }
       await load();
-      onchanged?.();
+      if (!destroyed) onchanged?.();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '归纳失败');
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '归纳失败');
     } finally {
-      curating = false;
+      if (!destroyed) curating = false;
     }
   }
 
@@ -289,6 +290,7 @@
     compacting = true;
     try {
       const res = await compactMemories(sessionKey);
+      if (destroyed) return;
       if (res.skipped) {
         toast.info(`跳过压缩：${skipReasonLabel(res.reason, '溢出消息不足')}`);
       } else {
@@ -296,9 +298,9 @@
       }
       await load();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '压缩失败');
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '压缩失败');
     } finally {
-      compacting = false;
+      if (!destroyed) compacting = false;
     }
   }
 
@@ -402,11 +404,12 @@
     if (!confirm('确定清空此会话的 L1/L2 记忆词条吗？')) return;
     try {
       await clearMemories(sessionKey);
+      if (destroyed) return;
       toast.success('已清空记忆条目');
       await load();
-      onchanged?.();
+      if (!destroyed) onchanged?.();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '清空失败');
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '清空失败');
     }
   }
 
@@ -417,14 +420,30 @@
     affinity?: number;
   }) {
     try {
-      await saveSessionNotes({ session_key: sessionKey, ...patch });
+      const res = await saveSessionNotes({ session_key: sessionKey, ...patch });
+      if (destroyed) return;
       editingPersona = false;
       editingSummary = false;
       editingAffinity = false;
+      if (patch.reset_summary_cursor) {
+        await load();
+      } else if (familiarity && res.notes) {
+        familiarity = {
+          ...familiarity,
+          persona_note: res.notes.persona_note,
+          rolling_summary: res.notes.rolling_summary,
+          summary_through_id: res.notes.summary_through_id,
+          affinity: res.notes.affinity,
+          affinity_tier: res.notes.affinity_tier,
+          affinity_label: res.notes.affinity_label,
+          mood: res.notes.mood ?? familiarity.mood,
+          slang: res.notes.slang ?? familiarity.slang,
+          checkin_enabled: res.checkin_enabled ?? familiarity.checkin_enabled,
+        };
+      }
       toast.success('已保存会话印象与态度');
-      await load();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败');
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '保存失败');
     }
   }
 </script>

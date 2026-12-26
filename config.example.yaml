@@ -58,10 +58,10 @@ qq:
   allow_self_subscribe: true
   # 订阅与 /check 指令口令；留空表示不校验口令（仅建议在个人私用/沙箱阶段留空）
   subscribe_token: "${QQ_SUBSCRIBE_TOKEN:-}"
-  # 单聊主动消息 URL 处理策略（QQ 官方纯文本 msg_type=0 对外部 URL 有风控限制）:
-  # - omit: 推荐！不附带裸链接，保留来源名称与原文 ID（如推文 ID），送达最稳
-  # - raw:  附带完整原始链接（适用于 QQ 频道或确认可发送链接的场景）
-  url_mode: "omit"
+  # 单聊主动消息 URL 处理策略:
+  # - raw:  推荐！参考行直接附带帖子原文链接；若被 QQ 40054005 拦截且开启 fallback_without_url，自动降级为防拦截可读链接或无链接重发
+  # - omit: 不附带链接，仅保留推文 ID / 站内提示
+  url_mode: "raw"
   # 当 url_mode=raw 发送被 QQ 拒绝时，是否自动改用无链接文本重发一次
   fallback_without_url: true
   # 是否在单聊主动推送失败且允许召回时尝试 is_wakeup=true（仅做显式开关，默认关闭）

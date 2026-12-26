@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 # Async runtime & traits
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "fs", "net"] }
-futures-util = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 async-trait = "0.1"
 
 # HTTP server / client / WebSocket (100% pure rustls, zero OpenSSL)
@@ -36,7 +36,6 @@ rusqlite = { version = "0.34", features = ["bundled"] }
 
 # Embedded Svelte 5 frontend assets
 rust-embed = "8"
-mime_guess = { version = "2", default-features = false }
 
 # Date/time & embedded IANA timezone database
 chrono = { version = "0.4", default-features = false, features = ["now", "serde", "std"] }
@@ -60,7 +59,7 @@ quick-xml = "0.37"
 html-escape = "0.2"
 lru = "0.13"
 thiserror = "2"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]

@@ -88,7 +88,7 @@ impl Store {
     pub fn add_meme(
         &self,
         raw_bytes: &[u8],
-        mime_type: &str,
+        _mime_type: &str,
         filename: &str,
         tags: &str,
         enabled: bool,
@@ -104,9 +104,7 @@ impl Store {
             )));
         }
         let detected_mime = crate::media::detect_image_mime_magic(raw_bytes);
-        let Some((mime, ext)) = detected_mime.and_then(meme_mime_to_ext).filter(|(m, _)| {
-            mime_type.trim().is_empty() || meme_mime_to_ext(mime_type).is_some() || !m.is_empty()
-        }) else {
+        let Some((mime, ext)) = detected_mime.and_then(meme_mime_to_ext) else {
             return Err(StoreError::Validation(
                 "仅支持 PNG / JPG / GIF / WEBP 格式表情包".to_string(),
             ));

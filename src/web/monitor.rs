@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use tracing::info;
 
 use crate::config::SourceConfig;
-use crate::formatter::{format_local_time, get_zone};
+use crate::formatter::{clean_event_body_text, event_original_post_url, format_local_time_tz};
 use crate::media::is_disallowed_ip_host;
 use crate::models::{
     event_kind_label, is_sensitive_header_name, mask_api_key, PushTarget, TargetType, Tier,
@@ -25,7 +25,7 @@ use crate::weather::{
     format_weather_push, normalize_notify_time, normalize_paused_until, normalize_weather_mode,
     normalize_weather_weekdays, weather_weekdays_label,
 };
-use crate::web::{require_auth, ApiError, ApiResult, WebState};
+use crate::web::{ApiError, ApiResult, WebState};
 
 #[derive(Debug, Deserialize)]
 pub struct SourceToggleRequest {
@@ -188,12 +188,9 @@ fn weather_sub_with_label(
     v
 }
 
-pub async fn monitor_overview(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
+pub async fn monitor_overview(State(state): State<WebState>) -> ApiResult<Json<Value>> {
     let svc = state.service.clone();
+    let tz_cached = state.tz;
     let payload = tokio::task::spawn_blocking(move || {
         let tz = &svc.config.app.timezone;
         let states = svc.store.list_source_states().unwrap_or_default();
@@ -227,7 +224,7 @@ pub async fn monitor_overview(
                     "is_custom": is_custom,
                     "interval_seconds": src.interval_seconds,
                     "options": mask_source_options(&src.options),
-                    "last_checked_at": st.and_then(|s| s.last_checked_at).map(|dt| format_local_time(dt, tz)),
+                    "last_checked_at": st.and_then(|s| s.last_checked_at).map(|dt| format_local_time_tz(dt, tz_cached, tz)),
                     "last_error": st.and_then(|s| s.last_error.clone()),
                     "consecutive_errors": st.map(|s| s.consecutive_errors).unwrap_or(0),
                     "total_seen": st.map(|s| s.total_seen).unwrap_or(0),
@@ -248,6 +245,13 @@ pub async fn monitor_overview(
                 } else {
                     event_kind_label(&ev.event_kind)
                 };
+                let clean_extra = |key: &str| {
+                    ev.extra
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(|s| clean_event_body_text(s, "raw"))
+                        .unwrap_or_default()
+                };
                 json!({
                     "fingerprint": ev.fingerprint,
                     "product": ev.product.as_str(),
@@ -256,12 +260,16 @@ pub async fn monitor_overview(
                     "event_kind": ev.event_kind,
                     "kind_label": kind_lbl,
                     "scope": ev.scope,
-                    "title": ev.title,
-                    "summary": ev.summary,
+                    "title": clean_event_body_text(&ev.title, "raw"),
+                    "title_zh": clean_extra("title_zh"),
+                    "title_en": clean_extra("title_en"),
+                    "summary": clean_event_body_text(&ev.summary, "raw"),
+                    "summary_zh": clean_extra("summary_zh"),
+                    "summary_en": clean_extra("summary_en"),
                     "source_label": ev.source_label,
                     "author": ev.author,
-                    "published_at": format_local_time(ev.published_at, tz),
-                    "url": if !ev.url.is_empty() { ev.url } else { ev.original_url },
+                    "published_at": format_local_time_tz(ev.published_at, tz_cached, tz),
+                    "url": event_original_post_url(&ev).unwrap_or_default(),
                     "tweet_id": ev.tweet_id,
                 })
             })
@@ -286,7 +294,7 @@ pub async fn monitor_overview(
             .collect();
 
         let today_str = Utc::now()
-            .with_timezone(&get_zone(tz))
+            .with_timezone(&tz_cached)
             .format("%Y-%m-%d")
             .to_string();
         let weather_subs: Vec<Value> = svc
@@ -304,7 +312,7 @@ pub async fn monitor_overview(
             .into_iter()
             .map(|r| {
                 let fire_local = crate::models::parse_iso_utc(Some(&r.fire_at))
-                    .map(|dt| format_local_time(dt, tz))
+                    .map(|dt| format_local_time_tz(dt, tz_cached, tz))
                     .unwrap_or_else(|| r.fire_at.clone());
                 let lbl = session_labels
                     .get(&r.session_key)
@@ -361,11 +369,9 @@ pub async fn monitor_overview(
 
 pub async fn toggle_monitor_source(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(source_name): Path<String>,
     Json(body): Json<SourceToggleRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let (src, _is_custom) = state
         .service
         .find_source(&source_name)
@@ -407,10 +413,8 @@ async fn validate_custom_source_url(raw_url: &str, skip_ssrf: bool) -> ApiResult
 
 pub async fn create_monitor_source(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<CustomSourceWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let name = body.name.trim();
     if name.eq_ignore_ascii_case("order") {
         return Err(ApiError::bad_request(
@@ -479,11 +483,9 @@ pub async fn create_monitor_source(
 
 pub async fn update_monitor_source(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(source_name): Path<String>,
     Json(body): Json<CustomSourceWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if state
         .service
         .config
@@ -553,10 +555,8 @@ pub async fn update_monitor_source(
 
 pub async fn delete_monitor_source(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(source_name): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if state
         .service
         .config
@@ -582,10 +582,8 @@ pub async fn delete_monitor_source(
 
 pub async fn save_monitor_sources_order(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<SourceOrderRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     if body.order.len() > 256 {
         return Err(ApiError::bad_request("数据源排序列表过长"));
     }
@@ -620,10 +618,8 @@ pub async fn save_monitor_sources_order(
 
 pub async fn test_monitor_source(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(source_name): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let (src, mut res) = state
         .service
         .test_single_source(&source_name)
@@ -647,7 +643,7 @@ pub async fn test_monitor_source(
                 "product_label": ev.product.label(),
                 "confidence": ev.confidence.as_str(),
                 "kind_label": kind_lbl,
-                "published_at": format_local_time(ev.published_at, tz),
+                "published_at": format_local_time_tz(ev.published_at, state.tz, tz),
                 "title": ev.title,
             })
         })
@@ -668,9 +664,7 @@ pub async fn test_monitor_source(
 
 pub async fn monitor_check(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let summary = state.service.poll_once(true, false, false, None).await;
     Ok(Json(json!({
         "sources_checked": summary.sources_checked,
@@ -686,10 +680,8 @@ pub async fn monitor_check(
 
 pub async fn monitor_test_push(
     State(state): State<WebState>,
-    headers: HeaderMap,
     body_bytes: Bytes,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let req: TestPushRequest = if body_bytes.is_empty() {
         TestPushRequest::default()
     } else {
@@ -702,7 +694,7 @@ pub async fn monitor_test_push(
             "当前没有已订阅的 QQ 推送目标，请先在 QQ 给机器人发送 /subscribe",
         ));
     }
-    let now_str = format_local_time(Utc::now(), &state.service.config.app.timezone);
+    let now_str = format_local_time_tz(Utc::now(), state.tz, &state.service.config.app.timezone);
     let text = req
         .message
         .as_deref()
@@ -731,12 +723,10 @@ pub async fn monitor_test_push(
 
 pub async fn list_weather_subs(
     State(state): State<WebState>,
-    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let labels = state.service.store.get_session_labels().unwrap_or_default();
     let today_str = Utc::now()
-        .with_timezone(&get_zone(&state.service.config.app.timezone))
+        .with_timezone(&state.tz)
         .format("%Y-%m-%d")
         .to_string();
     let subs: Vec<Value> = state
@@ -752,10 +742,8 @@ pub async fn list_weather_subs(
 
 pub async fn put_weather_sub(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<WeatherSubWriteRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = body.session_key.trim();
     let existing = state
         .service
@@ -848,7 +836,7 @@ pub async fn put_weather_sub(
     };
 
     // Prevent unintended immediate push if today's notify_time has already passed
-    let local_now = Utc::now().with_timezone(&get_zone(&state.service.config.app.timezone));
+    let local_now = Utc::now().with_timezone(&state.tz);
     let today_str = local_now.format("%Y-%m-%d").to_string();
     if updated.enabled && local_now.format("%H:%M").to_string() >= updated.notify_time {
         let _ =
@@ -868,10 +856,8 @@ pub async fn put_weather_sub(
 
 pub async fn delete_weather_sub(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<WeatherSubDeleteQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let ok = state
         .service
         .store
@@ -885,10 +871,8 @@ pub async fn delete_weather_sub(
 
 pub async fn test_weather_sub(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<WeatherSubTestRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let sub = state
         .service
         .store
@@ -948,24 +932,16 @@ pub async fn test_weather_sub(
 
 // -------------------- SQLite Online Hot Backups (Item 7b) --------------------
 
-pub async fn list_backups(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
-    let backups = state
-        .service
-        .store
-        .list_hot_backups()
+pub async fn list_backups(State(state): State<WebState>) -> ApiResult<Json<Value>> {
+    let store = state.service.store.clone();
+    let backups = tokio::task::spawn_blocking(move || store.list_hot_backups())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(json!({ "backups": backups })))
 }
 
-pub async fn create_backup(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
+pub async fn create_backup(State(state): State<WebState>) -> ApiResult<Json<Value>> {
     let store = state.service.store.clone();
     let tz = state.service.config.app.timezone.clone();
     let (created, backups) = tokio::task::spawn_blocking(move || {
@@ -985,38 +961,42 @@ pub async fn create_backup(
 
 pub async fn download_backup(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(filename): Path<String>,
 ) -> ApiResult<Response> {
-    require_auth(&state, &headers)?;
     let path = state
         .service
         .store
         .resolve_backup_path(&filename)
         .map_err(|e| ApiError::not_found(e.to_string()))?;
-    // Defense-in-depth canonical containment check inside backups_dir()
-    let dir_canon = std::fs::canonicalize(state.service.store.backups_dir())
+    // Defense-in-depth async canonical containment check inside backups_dir()
+    let dir_canon = tokio::fs::canonicalize(state.service.store.backups_dir())
+        .await
         .map_err(|_| ApiError::not_found("备份目录不存在"))?;
-    let path_canon =
-        std::fs::canonicalize(&path).map_err(|_| ApiError::not_found("备份文件不存在"))?;
+    let path_canon = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|_| ApiError::not_found("备份文件不存在"))?;
     if !path_canon.starts_with(&dir_canon) {
         return Err(ApiError::not_found("备份文件不存在"));
     }
-    // ponytail: in-memory read for compact personal SQLite DB (<20MB); switch to ReaderStream if DB exceeds ~50MB
-    let bytes = tokio::fs::read(&path_canon)
+    let file = tokio::fs::File::open(&path_canon)
         .await
-        .map_err(|e| ApiError::internal(format!("读取备份文件失败：{e}")))?;
+        .map_err(|e| ApiError::internal(format!("打开备份文件失败：{e}")))?;
+    let len = file.metadata().await.map(|m| m.len()).ok();
     let clean_name = path_canon
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("tinyrobots.db");
     let disp = format!("attachment; filename=\"{clean_name}\"");
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/octet-stream")
         .header(CONTENT_DISPOSITION, disp)
-        .header(CACHE_CONTROL, "private, no-store")
-        .body(Body::from(bytes))
+        .header(CACHE_CONTROL, "private, no-store");
+    if let Some(n) = len {
+        builder = builder.header(CONTENT_LENGTH, n);
+    }
+    builder
+        .body(crate::web::stream_file_body(file))
         .map_err(|e| ApiError::internal(e.to_string()))
 }
 
@@ -1024,47 +1004,63 @@ pub async fn download_backup(
 
 pub async fn list_reminders(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Query(q): Query<ReminderListQuery>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
-    let tz = &state.service.config.app.timezone;
-    let labels = state.service.store.get_session_labels().unwrap_or_default();
-    let rows = state
-        .service
-        .store
-        .list_reminders(q.session_key.as_deref(), !q.include_done, 100)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            let fire_local = crate::models::parse_iso_utc(Some(&r.fire_at))
-                .map(|dt| format_local_time(dt, tz))
-                .unwrap_or_else(|| r.fire_at.clone());
-            json!({
-                "id": r.id,
-                "session_key": r.session_key,
-                "label": labels.get(&r.session_key).cloned().unwrap_or_default(),
-                "content": r.content,
-                "fire_at": r.fire_at,
-                "fire_local": fire_local,
-                "repeat_rule": r.repeat_rule,
-                "repeat_label": format_repeat_label(&r.repeat_rule, &r.notify_time),
-                "notify_time": r.notify_time,
-                "has_passive_reply": !r.reply_msg_id.is_empty(),
-                "status": r.status,
+    let store = state.service.store.clone();
+    let tz_name = state.service.config.app.timezone.clone();
+    let tz = state.tz;
+    let items = tokio::task::spawn_blocking(move || {
+        let skey = q
+            .session_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rows = store
+            .list_reminders(skey, !q.include_done, 100)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let single_label = skey.and_then(|sk| store.get_session_label(sk).ok().flatten());
+        let all_labels = if skey.is_none() {
+            store.get_session_labels().unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let out: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let fire_local = crate::models::parse_iso_utc(Some(&r.fire_at))
+                    .map(|dt| format_local_time_tz(dt, tz, &tz_name))
+                    .unwrap_or_else(|| r.fire_at.clone());
+                let lbl = if skey.is_some() {
+                    single_label.clone().unwrap_or_default()
+                } else {
+                    all_labels.get(&r.session_key).cloned().unwrap_or_default()
+                };
+                json!({
+                    "id": r.id,
+                    "session_key": r.session_key,
+                    "label": lbl,
+                    "content": r.content,
+                    "fire_at": r.fire_at,
+                    "fire_local": fire_local,
+                    "repeat_rule": r.repeat_rule,
+                    "repeat_label": format_repeat_label(&r.repeat_rule, &r.notify_time),
+                    "notify_time": r.notify_time,
+                    "has_passive_reply": !r.reply_msg_id.is_empty(),
+                    "status": r.status,
+                })
             })
-        })
-        .collect();
+            .collect();
+        Ok::<_, ApiError>(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(json!({ "reminders": items })))
 }
 
 pub async fn create_reminder(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Json(body): Json<ReminderCreateRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let skey = body.session_key.trim();
     if skey.is_empty() || skey.len() > 200 || skey.chars().any(|c| c.is_control()) {
         return Err(ApiError::bad_request("无效的会话标识"));
@@ -1097,7 +1093,7 @@ pub async fn create_reminder(
             StoreError::Validation(msg) => ApiError::bad_request(msg),
             other => ApiError::internal(other.to_string()),
         })?;
-    let fire_local = format_local_time(parsed.fire_at, tz);
+    let fire_local = format_local_time_tz(parsed.fire_at, state.tz, tz);
     let label = state
         .service
         .store
@@ -1125,10 +1121,8 @@ pub async fn create_reminder(
 
 pub async fn delete_reminder(
     State(state): State<WebState>,
-    headers: HeaderMap,
     Path(reminder_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_auth(&state, &headers)?;
     let ok = state
         .service
         .store

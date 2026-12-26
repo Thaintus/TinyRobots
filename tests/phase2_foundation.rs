@@ -166,8 +166,8 @@ fn test_formatter_and_model_helpers() {
     assert!(!omit_msg.contains("https://"));
 
     let raw_msg = format_event_message(&ev, "Asia/Shanghai", "raw");
-    assert!(raw_msg.contains("链接：https://resetbeacon.com/e/1"));
-    assert!(raw_msg.contains("原文：https://x.com/thsottiaux/status/1234567890123456"));
+    assert!(raw_msg.contains("参考：https://x.com/thsottiaux/status/1234567890123456"));
+    assert!(!raw_msg.contains("resetbeacon.com"));
 
     let digest = format_latest_digest(&[ev], "Asia/Shanghai", "omit");
     assert!(digest.contains("最近 1 条重置记录："));

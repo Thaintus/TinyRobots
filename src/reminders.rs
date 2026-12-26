@@ -273,6 +273,32 @@ fn parse_time_part(period: &str, h_raw: &str, m_raw: &str, half: bool) -> Option
 /// - `20分钟后 拿快递` / `半小时后 喝水` / `1个半小时后 开会`
 /// - `每天 08:30 吃维生素` / `工作日 09:00 打卡` / `每周五 17:00 写周报`
 /// - `明早8点半 打卡` / `今晚21:00 健身` / `2026-12-28 10:00 体检` / `18:30 买菜`
+fn unpack_time_tail<'a>(
+    c: &'a regex::Captures<'a>,
+    base: usize,
+) -> (&'a str, &'a str, &'a str, bool, &'a str) {
+    let period = c.get(base).map(|m| m.as_str()).unwrap_or("");
+    let h_raw = &c[base + 1];
+    let colon2 = c.get(base + 2).map(|m| m.as_str()).unwrap_or("");
+    let colon1 = c.get(base + 3).map(|m| m.as_str()).unwrap_or("");
+    let half = c.get(base + 4).is_some();
+    let dig_m = c.get(base + 5).map(|m| m.as_str()).unwrap_or("");
+    let zh_m = c.get(base + 6).map(|m| m.as_str()).unwrap_or("");
+    let m_raw = if !colon2.is_empty() {
+        colon2
+    } else if !colon1.is_empty() {
+        colon1
+    } else if !dig_m.is_empty() {
+        dig_m
+    } else {
+        zh_m
+    };
+    let content = &c[base + 7];
+    (period, h_raw, m_raw, half, content)
+}
+
+const TIME_TAIL_PATTERN: &str = r"\s*(早上|上午|中午|下午|傍晚|晚上|凌晨)?\s*(\d{1,2}|[零〇一二两三四五六七八九十]+)(?:[:：](?:(\d{2})\s*|(\d)\s+)|[点时](?:(半)\s*|[钟整]\s*|(\d{1,2})分?\s*|([零〇一二两三四五六七八九十]+)(?:分\s*|\s+)|\s*))(.+)$";
+
 pub fn parse_reminder_spec(
     input: &str,
     tz_name: &str,
@@ -286,29 +312,16 @@ pub fn parse_reminder_spec(
     let local_now = now_utc.with_timezone(&tz);
 
     // 1. Recurring: 每天 / 工作日 / 每周X + time + content
-    // Require `分` or trailing whitespace after Chinese-numeral minutes so "8点一起吃火锅" doesn't steal "一" as minute=1
     static RECUR_RE: OnceLock<Regex> = OnceLock::new();
     let recur_re = RECUR_RE.get_or_init(|| {
-        Regex::new(
-            r"^(每天|每日|工作日|每(?:周|星期)([一二三四五六日天1-7]))\s*(早上|上午|中午|下午|傍晚|晚上|凌晨)?\s*(\d{1,2}|[零〇一二两三四五六七八九十]+)(?:[:：](\d{1,2})\s+|[点时](?:(半)\s*|[钟整]\s*|(\d{1,2})分?\s*|([零〇一二两三四五六七八九十]+)(?:分\s*|\s+)|\s*))(.+)$",
-        )
+        Regex::new(&format!(
+            r"^(每天|每日|工作日|每(?:周|星期)([一二三四五六日天1-7])){TIME_TAIL_PATTERN}"
+        ))
         .unwrap()
     });
     if let Some(c) = recur_re.captures(text) {
         let rule_raw = &c[1];
-        let period = c.get(3).map(|m| m.as_str()).unwrap_or("");
-        let h_raw = &c[4];
-        let colon_m = c.get(5).map(|m| m.as_str()).unwrap_or("");
-        let half = c.get(6).is_some();
-        let dig_m = c.get(7).map(|m| m.as_str()).unwrap_or("");
-        let zh_m = c.get(8).map(|m| m.as_str()).unwrap_or("");
-        let m_raw = if !colon_m.is_empty() {
-            colon_m
-        } else if !dig_m.is_empty() {
-            dig_m
-        } else {
-            zh_m
-        };
+        let (period, h_raw, m_raw, half, content_raw) = unpack_time_tail(&c, 3);
         let (h, m, roll) =
             parse_time_part(period, h_raw, m_raw, half).ok_or_else(|| "时间格式无效".to_string())?;
         let rule = if rule_raw == "每天" || rule_raw == "每日" {
@@ -326,7 +339,7 @@ pub fn parse_reminder_spec(
             format!("weekly:{wd}")
         };
         let hhmm = format!("{h:02}:{m:02}");
-        let content = clean_reminder_content(&c[9]);
+        let content = clean_reminder_content(content_raw);
         if content.is_empty() {
             return Err("请补充要提醒的事情内容哦".to_string());
         }
@@ -486,28 +499,17 @@ pub fn parse_reminder_spec(
     // 3b. One-shot weekday: 下周一 / 本周三 / 周五 + time + content
     static WEEKDAY_ONCE_RE: OnceLock<Regex> = OnceLock::new();
     let wd_re = WEEKDAY_ONCE_RE.get_or_init(|| {
-        Regex::new(
-            r"^(下|本|这)?(?:周|星期)([一二三四五六日天1-7])\s*(早上|上午|中午|下午|傍晚|晚上|凌晨)?\s*(\d{1,2}|[零〇一二两三四五六七八九十]+)(?:[:：](\d{1,2})\s+|[点时](?:(半)\s*|[钟整]\s*|(\d{1,2})分?\s*|([零〇一二两三四五六七八九十]+)(?:分\s*|\s+)|\s*))(.+)$",
-        )
+        Regex::new(&format!(
+            r"^(下|本|这)?(?:周|星期)([一二三四五六日天1-7]){TIME_TAIL_PATTERN}"
+        ))
         .unwrap()
     });
     if let Some(c) = wd_re.captures(text) {
         let qual = c.get(1).map(|m| m.as_str()).unwrap_or("");
         let target_wd = weekday_from_zh(&c[2]).ok_or_else(|| "星期格式无效".to_string())? as i64;
-        let period = c.get(3).map(|m| m.as_str()).unwrap_or("");
-        let colon_m = c.get(5).map(|m| m.as_str()).unwrap_or("");
-        let half = c.get(6).is_some();
-        let dig_m = c.get(7).map(|m| m.as_str()).unwrap_or("");
-        let zh_m = c.get(8).map(|m| m.as_str()).unwrap_or("");
-        let m_raw = if !colon_m.is_empty() {
-            colon_m
-        } else if !dig_m.is_empty() {
-            dig_m
-        } else {
-            zh_m
-        };
+        let (period, h_raw, m_raw, half, content_raw) = unpack_time_tail(&c, 3);
         let (h, m, extra_days) =
-            parse_time_part(period, &c[4], m_raw, half).ok_or_else(|| "时间格式无效".to_string())?;
+            parse_time_part(period, h_raw, m_raw, half).ok_or_else(|| "时间格式无效".to_string())?;
         let base_date = local_now.date_naive();
         let cur_wd = base_date.weekday().num_days_from_monday() as i64 + 1;
         let mut days_ahead = if qual == "下" {
@@ -530,7 +532,7 @@ pub fn parse_reminder_spec(
         if fire_at <= now_utc {
             return Err("指定的时间已经过去了哦，请设置一个未来的时间".to_string());
         }
-        let content = clean_reminder_content(&c[9]);
+        let content = clean_reminder_content(content_raw);
         if content.is_empty() {
             return Err("请补充要提醒的事情内容哦".to_string());
         }
@@ -545,14 +547,14 @@ pub fn parse_reminder_spec(
     // 4. Relative day + time: 今天/今晚/明天/明早/明晚/后天 + time + content
     static DAY_TIME_RE: OnceLock<Regex> = OnceLock::new();
     let dt_re = DAY_TIME_RE.get_or_init(|| {
-        Regex::new(
-            r"^(今天|今晚|今早|明天|明早|明晚|后天|后晚)?\s*(早上|上午|中午|下午|傍晚|晚上|凌晨)?\s*(\d{1,2}|[零〇一二两三四五六七八九十]+)(?:[:：](\d{1,2})\s+|[点时](?:(半)\s*|[钟整]\s*|(\d{1,2})分?\s*|([零〇一二两三四五六七八九十]+)(?:分\s*|\s+)|\s*))(.+)$",
-        )
+        Regex::new(&format!(
+            r"^(今天|今晚|今早|明天|明早|明晚|后天|后晚)?{TIME_TAIL_PATTERN}"
+        ))
         .unwrap()
     });
     if let Some(c) = dt_re.captures(text) {
         let day_word = c.get(1).map(|m| m.as_str()).unwrap_or("");
-        let mut period = c.get(2).map(|m| m.as_str()).unwrap_or("");
+        let (mut period, h_raw, m_raw, half, content_raw) = unpack_time_tail(&c, 2);
         if period.is_empty() {
             period = match day_word {
                 "今晚" | "明晚" | "后晚" => "晚上",
@@ -560,18 +562,7 @@ pub fn parse_reminder_spec(
                 _ => "",
             };
         }
-        let colon_m = c.get(4).map(|m| m.as_str()).unwrap_or("");
-        let half = c.get(5).is_some();
-        let dig_m = c.get(6).map(|m| m.as_str()).unwrap_or("");
-        let zh_m = c.get(7).map(|m| m.as_str()).unwrap_or("");
-        let m_raw = if !colon_m.is_empty() {
-            colon_m
-        } else if !dig_m.is_empty() {
-            dig_m
-        } else {
-            zh_m
-        };
-        let (h, m, extra_days) = parse_time_part(period, &c[3], m_raw, half)
+        let (h, m, extra_days) = parse_time_part(period, h_raw, m_raw, half)
             .ok_or_else(|| "时间格式无效".to_string())?;
         let day_offset = match day_word {
             "明天" | "明早" | "明晚" => Some(1i64),
@@ -594,7 +585,7 @@ pub fn parse_reminder_spec(
         if fire_at <= now_utc {
             return Err("指定的时间已经过去了哦，请设置一个未来的时间".to_string());
         }
-        let content = clean_reminder_content(&c[8]);
+        let content = clean_reminder_content(content_raw);
         if content.is_empty() {
             return Err("请补充要提醒的事情内容哦".to_string());
         }

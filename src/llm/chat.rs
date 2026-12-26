@@ -60,15 +60,12 @@ pub enum QueryIntent {
 }
 
 pub fn classify_query_intent(user_text: &str) -> QueryIntent {
-    static SPEAKER_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static TECH_TERM_RE: OnceLock<Regex> = OnceLock::new();
     static QA_ASK_RE: OnceLock<Regex> = OnceLock::new();
     static FACTUAL_QA_RE: OnceLock<Regex> = OnceLock::new();
     static EMOTIONAL_RE: OnceLock<Regex> = OnceLock::new();
 
-    let spk_re = SPEAKER_PREFIX_RE
-        .get_or_init(|| Regex::new(r"(?m)^\[发言人:\s*[^\]]+\]\s*").expect("regex"));
-    let stripped = spk_re.replace_all(user_text.trim(), "");
+    let stripped = crate::models::strip_speaker_prefix(user_text.trim());
     let clean = stripped.trim();
     if clean.is_empty() {
         return QueryIntent::Casual;
@@ -334,16 +331,26 @@ const MEME_EMOTION_BUCKETS: &[(&[&str], &[&str])] = &[
     ),
 ];
 
+fn clean_directive_whitespace(raw: &str) -> String {
+    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
+    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
+    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
+    let c1 = trail_re.replace_all(raw, "\n");
+    multi_nl_re.replace_all(&c1, "\n\n").trim().to_string()
+}
+
 pub fn extract_meme_directive(
     raw_text: &str,
     valid_ids: Option<&HashSet<i64>>,
     allow_search: bool,
 ) -> (String, Option<i64>, String) {
+    if !raw_text.contains('[') {
+        return (clean_directive_whitespace(raw_text), None, String::new());
+    }
     static MEME_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static MEME_SEARCH_RE: OnceLock<Regex> = OnceLock::new();
     static MEME_ANY_RE: OnceLock<Regex> = OnceLock::new();
-    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
-    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
     let tag_re = MEME_TAG_RE
         .get_or_init(|| Regex::new(r"(?i)\[MEME\s*[:：]\s*(\d+)\]").expect("valid regex"));
@@ -353,8 +360,6 @@ pub fn extract_meme_directive(
     let any_re = MEME_ANY_RE.get_or_init(|| {
         Regex::new(r"(?i)\[MEME(?:_SEARCH)?(?:\s*[:：][^\]]*|\s*)\]").expect("valid regex")
     });
-    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
-    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
     let mut chosen: Option<i64> = None;
     let mut search_query = String::new();
@@ -414,22 +419,16 @@ pub fn extract_meme_directive(
     }
 
     let cleaned = any_re.replace_all(raw_text, "");
-    let cleaned = trail_re.replace_all(&cleaned, "\n");
-    let cleaned = multi_nl_re.replace_all(&cleaned, "\n\n").trim().to_string();
-    (cleaned, chosen, search_query)
-}
-
-pub fn extract_meme_tag(raw_text: &str, valid_ids: Option<&HashSet<i64>>) -> (String, Option<i64>) {
-    let (cleaned, chosen, _) = extract_meme_directive(raw_text, valid_ids, false);
-    (cleaned, chosen)
+    (clean_directive_whitespace(&cleaned), chosen, search_query)
 }
 
 pub fn extract_draw_directive(raw_text: &str, allow_draw: bool) -> (String, String, bool) {
+    if !raw_text.contains('[') {
+        return (clean_directive_whitespace(raw_text), String::new(), false);
+    }
     static DRAW_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static DRAW_EDIT_RE: OnceLock<Regex> = OnceLock::new();
     static DRAW_ANY_RE: OnceLock<Regex> = OnceLock::new();
-    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
-    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
     let draw_re = DRAW_TAG_RE
         .get_or_init(|| Regex::new(r"(?i)\[DRAW\s*[:：]\s*([^\]]{2,500})\]").expect("valid regex"));
@@ -439,8 +438,6 @@ pub fn extract_draw_directive(raw_text: &str, allow_draw: bool) -> (String, Stri
     let any_re = DRAW_ANY_RE.get_or_init(|| {
         Regex::new(r"(?i)\[DRAW(?:_EDIT)?(?:\s*[:：][^\]]*|\s*)\]").expect("valid regex")
     });
-    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
-    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
     let mut prompt = String::new();
     let mut is_edit = false;
@@ -475,9 +472,7 @@ pub fn extract_draw_directive(raw_text: &str, allow_draw: bool) -> (String, Stri
     }
 
     let cleaned = any_re.replace_all(raw_text, "");
-    let cleaned = trail_re.replace_all(&cleaned, "\n");
-    let cleaned = multi_nl_re.replace_all(&cleaned, "\n\n").trim().to_string();
-    (cleaned, prompt, is_edit)
+    (clean_directive_whitespace(&cleaned), prompt, is_edit)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -579,10 +574,11 @@ fn parse_weather_directive_json(raw_json: &str) -> Option<WeatherSetDirective> {
 
 /// Extract `[WEATHER_SET:{...}]` from model output and strip all `[WEATHER_SET...]` tags.
 pub fn extract_weather_set_directive(raw_text: &str) -> (String, Option<WeatherSetDirective>) {
+    if !raw_text.contains('[') {
+        return (clean_directive_whitespace(raw_text), None);
+    }
     static WEATHER_TAG_RE: OnceLock<Regex> = OnceLock::new();
     static WEATHER_ANY_RE: OnceLock<Regex> = OnceLock::new();
-    static TRAIL_SPACE_RE: OnceLock<Regex> = OnceLock::new();
-    static MULTI_NL_RE: OnceLock<Regex> = OnceLock::new();
 
     let tag_re = WEATHER_TAG_RE.get_or_init(|| {
         Regex::new(r"(?is)\[WEATHER_SET\s*[:：]\s*(\{[^{}\r\n]{2,600}\})\s*\]")
@@ -592,8 +588,6 @@ pub fn extract_weather_set_directive(raw_text: &str) -> (String, Option<WeatherS
         Regex::new(r"(?is)\[WEATHER_SET(?:\s*[:：]\s*\{[^{}]*\}\s*|\s*[:：][^\]]*|\s*)\]")
             .expect("valid regex")
     });
-    let trail_re = TRAIL_SPACE_RE.get_or_init(|| Regex::new(r"[ \t]+\n").expect("valid regex"));
-    let multi_nl_re = MULTI_NL_RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid regex"));
 
     let mut directive = None;
     for cap in tag_re.captures_iter(raw_text) {
@@ -605,9 +599,7 @@ pub fn extract_weather_set_directive(raw_text: &str) -> (String, Option<WeatherS
     }
 
     let cleaned = any_re.replace_all(raw_text, "");
-    let cleaned = trail_re.replace_all(&cleaned, "\n");
-    let cleaned = multi_nl_re.replace_all(&cleaned, "\n\n").trim().to_string();
-    (cleaned, directive)
+    (clean_directive_whitespace(&cleaned), directive)
 }
 
 /// Decide whether this turn should inject current weather-subscription state & policy-edit capability
@@ -805,6 +797,13 @@ impl Drop for BgTaskGuard {
 
 // -------------------- ChatService --------------------
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SessionCooldowns {
+    pub(crate) turns_since_split: Option<usize>,
+    pub(crate) turns_since_meme: Option<usize>,
+    pub(crate) last_meme_id: Option<i64>,
+}
+
 pub(crate) struct ChatServiceInner {
     pub(crate) store: Store,
     pub(crate) llm: Arc<LLMClient>,
@@ -816,9 +815,7 @@ pub(crate) struct ChatServiceInner {
     pub(crate) tz_name: String,
     pub(crate) locks: StdMutex<LruCache<String, Arc<AsyncMutex<()>>>>,
     pub(crate) recent_images: StdMutex<RecentImageCache>,
-    pub(crate) turns_since_split: StdMutex<LruCache<String, usize>>,
-    pub(crate) turns_since_meme: StdMutex<LruCache<String, usize>>,
-    pub(crate) last_meme_id: StdMutex<LruCache<String, i64>>,
+    pub(crate) cooldowns: StdMutex<LruCache<String, SessionCooldowns>>,
     pub(crate) bg_tasks_count: Arc<AtomicUsize>,
     pub(crate) curating_sessions: Arc<StdMutex<HashSet<String>>>,
     pub(crate) compacting_sessions: Arc<StdMutex<HashSet<String>>>,
@@ -884,13 +881,7 @@ impl ChatService {
                 tz_name: tz_name.into(),
                 locks: StdMutex::new(LruCache::new(NonZeroUsize::new(256).expect("non-zero"))),
                 recent_images: StdMutex::new(RecentImageCache::new()),
-                turns_since_split: StdMutex::new(LruCache::new(
-                    NonZeroUsize::new(128).expect("non-zero"),
-                )),
-                turns_since_meme: StdMutex::new(LruCache::new(
-                    NonZeroUsize::new(128).expect("non-zero"),
-                )),
-                last_meme_id: StdMutex::new(LruCache::new(
+                cooldowns: StdMutex::new(LruCache::new(
                     NonZeroUsize::new(128).expect("non-zero"),
                 )),
                 bg_tasks_count: Arc::new(AtomicUsize::new(0)),
@@ -1164,29 +1155,15 @@ impl ChatService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear(session_key);
-        let mut split = self
+        let mut cd = self
             .inner
-            .turns_since_split
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut meme = self
-            .inner
-            .turns_since_meme
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut last_m = self
-            .inner
-            .last_meme_id
+            .cooldowns
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(sk) = session_key {
-            split.pop(sk);
-            meme.pop(sk);
-            last_m.pop(sk);
+            cd.pop(sk);
         } else {
-            split.clear();
-            meme.clear();
-            last_m.clear();
+            cd.clear();
         }
     }
 
@@ -1216,26 +1193,14 @@ impl ChatService {
                 .map(|(k, _)| k.clone())
                 .take(target_drop)
                 .collect();
-            let mut split = self
+            let mut cd = self
                 .inner
-                .turns_since_split
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut meme = self
-                .inner
-                .turns_since_meme
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut last_m = self
-                .inner
-                .last_meme_id
+                .cooldowns
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for k in idle_keys {
                 locks.pop(&k);
-                split.pop(&k);
-                meme.pop(&k);
-                last_m.pop(&k);
+                cd.pop(&k);
             }
         }
     }
@@ -1310,7 +1275,16 @@ impl ChatService {
 
     pub async fn backfill_session_embeddings(&self, session_key: &str) -> usize {
         let settings = self.inner.store.get_chat_settings().unwrap_or_default();
-        let Some((prov, model)) = self.resolve_embedding_provider(&settings) else {
+        self.backfill_session_embeddings_with(session_key, &settings)
+            .await
+    }
+
+    pub(crate) async fn backfill_session_embeddings_with(
+        &self,
+        session_key: &str,
+        settings: &ChatSettings,
+    ) -> usize {
+        let Some((prov, model)) = self.resolve_embedding_provider(settings) else {
             return 0;
         };
         let missing = self
@@ -2212,6 +2186,107 @@ impl ChatService {
         lines.join("\n")
     }
 
+    pub async fn translate_reset_event(
+        &self,
+        title: Option<&str>,
+        summary: Option<&str>,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let title_in = title.map(str::trim).filter(|s| !s.is_empty());
+        let summary_in = summary.map(str::trim).filter(|s| !s.is_empty());
+        if title_in.is_none() && summary_in.is_none() {
+            return None;
+        }
+        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        if settings.daily_token_limit > 0
+            && self
+                .inner
+                .store
+                .get_today_total_tokens(&self.inner.tz_name, None)
+                .unwrap_or(0)
+                >= settings.daily_token_limit
+        {
+            return None;
+        }
+        let prov = self.resolve_memory_provider(&settings)?;
+
+        let mut payload = serde_json::Map::new();
+        if let Some(t) = title_in {
+            payload.insert("title".to_string(), Value::String(truncate_chars(t, 240)));
+        }
+        if let Some(s) = summary_in {
+            payload.insert("summary".to_string(), Value::String(truncate_chars(s, 480)));
+        }
+        let user_prompt = format!(
+            "请将以下 JSON 中的英文内容翻译为自然流畅的简体中文，保留产品名/版本号/时区/账号名，并严格返回 JSON 对象（字段名仅限 title_zh、summary_zh，未提供的字段可省略或留空）：\n{}",
+            Value::Object(payload)
+        );
+        let sys_prompt = "你是精准简练的中英技术资讯翻译助手。只输出合法 JSON 对象，不要 Markdown 代码块、解释或多余文字。";
+
+        let (res, used_prov) = match self
+            .call_chat_with_failover(
+                &prov,
+                &settings,
+                &[ChatTurnMessage::new("user", user_prompt)],
+                &[],
+                sys_prompt,
+                0.2,
+                512,
+                15.0,
+                true,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!("Reset event translation failed (falling back to original): {err}");
+                return None;
+            }
+        };
+
+        let used_model = if res.model.is_empty() {
+            used_prov.model.clone()
+        } else {
+            res.model.clone()
+        };
+        let _ = self.inner.store.record_llm_usage(&UsageRecord {
+            provider_id: Some(used_prov.id),
+            provider_name: used_prov.name.clone(),
+            model: used_model,
+            source: "translate".to_string(),
+            thinking_effort: res.thinking_effort,
+            prompt_tokens: res.prompt_tokens.unwrap_or(0),
+            completion_tokens: res.completion_tokens.unwrap_or(0),
+            reasoning_tokens: res.reasoning_tokens.unwrap_or(0),
+            total_tokens: res.total_tokens.unwrap_or(0),
+            latency_ms: res.latency_ms,
+        });
+
+        let parsed = crate::llm::memory::parse_curation_json(&res.text)?;
+        let clean_zh = |key: &str, orig: Option<&str>, max_len: usize| -> Option<String> {
+            let orig_s = orig?;
+            let val = collapse_whitespace(parsed.get(key)?.as_str()?);
+            let orig_cjk = crate::formatter::cjk_char_count(orig_s);
+            let val_cjk = crate::formatter::cjk_char_count(&val);
+            // Accept valid Chinese translations even when preserved product/model names
+            // (e.g. "OpenAI Codex / Claude Opus 4.5") make Latin chars outnumber CJK chars;
+            // only reject empty echoes, non-Chinese output, or unchanged mixed-CJK strings.
+            if val.is_empty()
+                || val == orig_s
+                || val_cjk == 0
+                || (orig_cjk > 0 && val_cjk <= orig_cjk)
+            {
+                return None;
+            }
+            Some(truncate_chars(&val, max_len))
+        };
+        let title_zh = clean_zh("title_zh", title_in, 240);
+        let summary_zh = clean_zh("summary_zh", summary_in, 480);
+        if title_zh.is_none() && summary_zh.is_none() {
+            return None;
+        }
+        Some((title_zh, summary_zh))
+    }
+
     pub async fn compose_proactive_checkin(
         &self,
         session_key: &str,
@@ -2793,23 +2868,30 @@ impl ChatService {
         let query_intent = classify_query_intent(raw_text);
         let is_qa_turn = matches!(query_intent, QueryIntent::TechQA | QueryIntent::FactualQA);
 
-        let turns_since_split = {
-            let mut m = self
+        let (turns_since_split, turns_since_meme_cached, prev_meme_id) = {
+            let mut cd = self
                 .inner
-                .turns_since_split
+                .cooldowns
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            m.get(session_key)
-                .copied()
-                .unwrap_or_else(|| SPLIT_COOLDOWN_TURNS.saturating_sub(1))
+            let entry = cd.get(session_key).copied().unwrap_or_default();
+            (
+                entry
+                    .turns_since_split
+                    .unwrap_or_else(|| SPLIT_COOLDOWN_TURNS.saturating_sub(1)),
+                entry.turns_since_meme,
+                entry.last_meme_id,
+            )
         };
         let can_split_this_turn =
             !is_qa_turn && settings.split_bubbles && turns_since_split >= SPLIT_COOLDOWN_TURNS;
 
-        let recent_user_texts: Vec<String> = history
+        let recent_user_texts: Vec<&str> = history
             .iter()
             .filter(|m| m.role == "user")
-            .map(|m| m.content.clone())
+            .rev()
+            .take(2)
+            .map(|m| m.content.as_str())
             .collect();
         let want_reset_ctx = settings.inject_reset_context
             && should_inject_reset_context(raw_text, &recent_user_texts);
@@ -2895,14 +2977,16 @@ impl ChatService {
                         if is_explicit { 6 } else { 4 },
                         is_explicit,
                     );
-                    let recent_ctx_low: String = history
-                        .iter()
-                        .map(|m| m.content.to_lowercase())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !is_explicit {
+                    let mut recent_ctx_low: Option<String> = None;
+                    if !is_explicit && !kws.is_empty() {
+                        let ctx = history
+                            .iter()
+                            .map(|m| m.content.to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         // Implicit recall skips terms already present in the live short-term window
-                        kws.retain(|k| !recent_ctx_low.contains(&k.to_lowercase()));
+                        kws.retain(|k| !ctx.contains(&k.to_lowercase()));
+                        recent_ctx_low = Some(ctx);
                     }
                     let excl: HashSet<i64> = history.iter().map(|m| m.id).collect();
                     // Only call remote embedding API if this session actually has stored embeddings
@@ -2996,17 +3080,27 @@ impl ChatService {
                     }
                     if !found_recalled && is_explicit {
                         let grounded = semantic_grounded
-                            || (!kws.is_empty()
-                                && kws.iter().any(|k| {
+                            || (!kws.is_empty() && {
+                                let p_low = persona_note.to_lowercase();
+                                let r_low = rolling_summary.to_lowercase();
+                                let ep_lows: Vec<String> =
+                                    episodes_list.iter().map(|e| e.fact.to_lowercase()).collect();
+                                let ctx_low = recent_ctx_low.get_or_insert_with(|| {
+                                    history
+                                        .iter()
+                                        .map(|m| m.content.to_lowercase())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                });
+                                kws.iter().any(|k| {
                                     let kl = k.to_lowercase();
-                                    memories_list.iter().any(|f| f.to_lowercase().contains(&kl))
-                                        || episodes_list
-                                            .iter()
-                                            .any(|e| e.fact.to_lowercase().contains(&kl))
-                                        || persona_note.to_lowercase().contains(&kl)
-                                        || rolling_summary.to_lowercase().contains(&kl)
-                                        || recent_ctx_low.contains(&kl)
-                                }));
+                                    shown_fact_low.iter().any(|f| f.contains(&kl))
+                                        || ep_lows.iter().any(|e| e.contains(&kl))
+                                        || p_low.contains(&kl)
+                                        || r_low.contains(&kl)
+                                        || ctx_low.contains(&kl)
+                                })
+                            });
                         if !grounded {
                             recall_missed = true;
                         }
@@ -3027,14 +3121,7 @@ impl ChatService {
         );
 
         let meme_cd = settings.meme_cooldown_turns.max(0) as usize;
-        let turns_since_meme = {
-            let mut m = self
-                .inner
-                .turns_since_meme
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            m.get(session_key).copied().unwrap_or(meme_cd)
-        };
+        let turns_since_meme = turns_since_meme_cached.unwrap_or(meme_cd);
         let allow_meme_this_turn = settings.meme_enabled
             && (!is_qa_turn || has_new_images)
             && (has_new_images || turns_since_meme >= meme_cd);
@@ -3170,7 +3257,11 @@ impl ChatService {
                 && turns_since_meme >= meme_cd + 2,
             allow_draw_this_turn,
         );
-        let custom_tools = self.inner.store.list_custom_tools(true).unwrap_or_default();
+        let custom_tools = if settings.tool_calling_enabled {
+            self.inner.store.list_custom_tools(true).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let use_native_tools =
             settings.tool_calling_enabled && (raw_text.chars().count() >= 4 || !custom_tools.is_empty());
         if want_weather_ctx {
@@ -3251,11 +3342,9 @@ impl ChatService {
                     &tool_defs,
                     |call| {
                         tools_exec_c.store(true, Ordering::Relaxed);
-                        let svc = self.clone();
-                        let sk = session_key.to_string();
-                        let cts = custom_tools.clone();
-                        let st = settings.clone();
-                        async move { svc.execute_tool_call(&sk, &call, &cts, &st).await }
+                        let cts = &custom_tools;
+                        let st = &settings;
+                        async move { self.execute_tool_call(session_key, &call, cts, st).await }
                     },
                 )
                 .await;
@@ -3292,11 +3381,11 @@ impl ChatService {
                                 &tool_defs,
                                 |call| {
                                     backup_exec_c.store(true, Ordering::Relaxed);
-                                    let svc = self.clone();
-                                    let sk = session_key.to_string();
-                                    let cts = custom_tools.clone();
-                                    let st = settings.clone();
-                                    async move { svc.execute_tool_call(&sk, &call, &cts, &st).await }
+                                    let cts = &custom_tools;
+                                    let st = &settings;
+                                    async move {
+                                        self.execute_tool_call(session_key, &call, cts, st).await
+                                    }
                                 },
                             )
                             .await
@@ -3582,14 +3671,6 @@ impl ChatService {
         }
 
         // Zero-cost local-only emotion fallback if the model stayed text-only well past cooldown
-        let prev_meme_id = {
-            let mut lm = self
-                .inner
-                .last_meme_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            lm.get(session_key).copied()
-        };
         if allow_meme_this_turn
             && settings.human_mode
             && !is_qa_turn
@@ -3613,29 +3694,6 @@ impl ChatService {
         }
 
         let has_any_meme = chosen_meme_id.is_some() || ephemeral_bytes.is_some();
-        {
-            let mut m = self
-                .inner
-                .turns_since_meme
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if has_any_meme {
-                m.put(session_key.to_string(), 0);
-            } else if settings.meme_enabled {
-                m.put(
-                    session_key.to_string(),
-                    (turns_since_meme + 1).min(meme_cd + 4),
-                );
-            }
-        }
-        if let Some(mid) = chosen_meme_id {
-            let mut lm = self
-                .inner
-                .last_meme_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            lm.put(session_key.to_string(), mid);
-        }
 
         if stripped_text.is_empty() && !has_any_meme && !meme_search_query.is_empty() {
             stripped_text = "（本来想甩你张表情包，结果没搜到合适的）".to_string();
@@ -3662,19 +3720,26 @@ impl ChatService {
 
         let bubbles = split_human_bubbles(&stripped_text, can_split_this_turn, 2);
         {
-            let mut s = self
+            let mut cd = self
                 .inner
-                .turns_since_split
+                .cooldowns
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if bubbles.len() > 1 {
-                s.put(session_key.to_string(), 0);
-            } else {
-                s.put(
-                    session_key.to_string(),
-                    (turns_since_split + 1).min(SPLIT_COOLDOWN_TURNS + 1),
-                );
+            let mut entry = cd.get(session_key).copied().unwrap_or_default();
+            if has_any_meme {
+                entry.turns_since_meme = Some(0);
+            } else if settings.meme_enabled {
+                entry.turns_since_meme = Some((turns_since_meme + 1).min(meme_cd + 4));
             }
+            if let Some(mid) = chosen_meme_id {
+                entry.last_meme_id = Some(mid);
+            }
+            entry.turns_since_split = Some(if bubbles.len() > 1 {
+                0
+            } else {
+                (turns_since_split + 1).min(SPLIT_COOLDOWN_TURNS + 1)
+            });
+            cd.put(session_key.to_string(), entry);
         }
 
         let clean_text = if !bubbles.is_empty() {
@@ -3851,6 +3916,14 @@ impl ChatBackend for ChatService {
         self.compose_proactive_checkin(session_key, episode).await
     }
 
+    async fn translate_reset_event(
+        &self,
+        title: Option<&str>,
+        summary: Option<&str>,
+    ) -> Option<(Option<String>, Option<String>)> {
+        self.translate_reset_event(title, summary).await
+    }
+
     fn get_recent_images(&self, session_key: &str) -> Vec<ImageInput> {
         self.get_recent_images(session_key)
     }
@@ -3880,9 +3953,7 @@ impl ChatBackend for ChatService {
 
 /// Lightweight deterministic short-term mood shift for casual QQ turns (decays automatically after 4h).
 pub fn infer_turn_mood_shift(user_text: &str) -> Option<&'static str> {
-    static SPK_RE: OnceLock<Regex> = OnceLock::new();
-    let spk_re = SPK_RE.get_or_init(|| Regex::new(r"(?m)^\[发言人:\s*[^\]]+\]\s*").expect("regex"));
-    let cleaned = spk_re.replace_all(user_text, "");
+    let cleaned = crate::models::strip_speaker_prefix(user_text);
     let t = cleaned.trim();
     if t.is_empty() || t.chars().count() > 160 {
         return None;
@@ -3935,13 +4006,17 @@ fn looks_like_bookmark_request(text: &str) -> bool {
 }
 
 pub fn extract_reminder_set_directive(text: &str) -> (String, Option<Value>) {
+    if !text.contains('[') {
+        return (text.trim().to_string(), None);
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     static ANY_RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r"(?is)\[REMINDER_SET\s*[:：]\s*(\{.*?\})\s*\]").expect("valid reminder regex")
     });
     let any_re = ANY_RE.get_or_init(|| {
-        Regex::new(r"(?is)\[REMINDER_SET(?:\s*[:：][^\]]*|\s*)\]?").expect("valid reminder strip")
+        Regex::new(r"(?is)\[REMINDER_SET(?:\s*[:：]\s*\{[^{}]*\}\s*|\s*[:：][^\]]*|\s*)\]?")
+            .expect("valid reminder strip")
     });
     let mut parsed = None;
     for cap in re.captures_iter(text) {

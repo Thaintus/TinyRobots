@@ -365,7 +365,7 @@ impl LLMProvider {
             "api_key_masked": mask_api_key(&self.api_key),
             "model": self.model,
             "models": self.models,
-            "extra_headers": self.extra_headers,
+            "extra_headers": mask_sensitive_headers(&self.extra_headers),
             "use_proxy": self.use_proxy,
             "is_active": self.is_active,
             "thinking_enabled": self.thinking_enabled,
@@ -895,7 +895,7 @@ pub fn normalize_meme_tags(raw: &str) -> String {
     let mut tokens: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for part in replaced.split(',') {
-        let collapsed: String = part.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = collapse_whitespace(part);
         let trimmed = collapsed.trim_matches(|c: char| c == '#' || c == ' ');
         if trimmed.is_empty() {
             continue;
@@ -933,6 +933,35 @@ pub fn collapse_whitespace(s: &str) -> String {
         out.push_str(word);
     }
     out
+}
+
+/// Strip leading `[发言人: ...]` prefixes from one or more lines with zero regexes/allocations on C2C text.
+pub fn strip_speaker_prefix(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("[发言人:") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    if !text.contains('\n') {
+        if let Some(rest) = text.strip_prefix("[发言人:") {
+            if let Some(end) = rest.find(']') {
+                return std::borrow::Cow::Borrowed(rest[end + 1..].trim_start());
+            }
+        }
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if let Some(rest) = line.strip_prefix("[发言人:") {
+            if let Some(end) = rest.find(']') {
+                out.push_str(rest[end + 1..].trim_start());
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 pub fn iso_utc(dt: DateTime<Utc>) -> String {

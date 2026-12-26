@@ -147,6 +147,7 @@
   let destroyed = false;
   $effect(() => () => {
     destroyed = true;
+    msgCtrl?.abort();
     bmCtrl?.abort();
   });
 
@@ -255,14 +256,16 @@
     void loadSessions(true);
   }
 
+  let lastLoadedHistoryVersion = -1;
+
   $effect(() => {
-    void historyVersion;
+    const ver = historyVersion;
+    if (!active) return;
+    if (lastLoadedHistoryVersion === ver) return;
+    lastLoadedHistoryVersion = ver;
     untrack(() => {
       void refreshHistory();
     });
-    return () => {
-      msgCtrl?.abort();
-    };
   });
 
   $effect(() => {

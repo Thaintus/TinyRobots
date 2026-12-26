@@ -48,10 +48,6 @@ class ThemeStore {
       // ignore storage errors
     }
   }
-
-  toggle() {
-    this.set(this.mode === 'dark' ? 'light' : 'dark');
-  }
 }
 
 export const theme = new ThemeStore();

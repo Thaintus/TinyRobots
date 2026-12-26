@@ -93,7 +93,11 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-fn check_auth_inner(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
+fn check_auth_inner(
+    state: &WebState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> ApiResult<()> {
     let expected = state.service.config.web.admin_password.as_str();
     if expected.is_empty() {
         return Err(ApiError::new(
@@ -107,7 +111,7 @@ fn check_auth_inner(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
             if verify_session_token_with_key(Some(bearer), &state.signing_key, None) {
                 return Ok(());
             }
-            let ip = extract_client_ip(headers, None);
+            let ip = extract_client_ip(headers, peer);
             let mut lim = state.limiter.lock().unwrap_or_else(|e| e.into_inner());
             let wait = lim.retry_after_seconds(&ip);
             if wait > 0 {
@@ -139,12 +143,47 @@ fn check_auth_inner(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
     ))
 }
 
-pub fn is_authenticated(state: &WebState, headers: &HeaderMap) -> bool {
-    check_auth_inner(state, headers).is_ok()
+pub fn is_authenticated(state: &WebState, headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
+    check_auth_inner(state, headers, peer).is_ok()
 }
 
-pub fn require_auth(state: &WebState, headers: &HeaderMap) -> ApiResult<()> {
-    check_auth_inner(state, headers)
+async fn require_auth_middleware(
+    State(state): State<WebState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    if let Err(err) = check_auth_inner(&state, req.headers(), peer) {
+        return err.into_response();
+    }
+    next.run(req).await
+}
+
+/// Stream a `tokio::fs::File` in 64 KiB chunks with O(1) RAM (no `tokio-util` crate needed).
+pub(crate) fn stream_file_body(mut file: tokio::fs::File) -> Body {
+    use tokio::io::AsyncRead;
+    let mut scratch = vec![0u8; 64 * 1024];
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        let mut rbuf = tokio::io::ReadBuf::new(&mut scratch);
+        match std::pin::Pin::new(&mut file).poll_read(cx, &mut rbuf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+            std::task::Poll::Ready(Ok(())) => {
+                let n = rbuf.filled().len();
+                if n == 0 {
+                    std::task::Poll::Ready(None)
+                } else {
+                    std::task::Poll::Ready(Some(Ok(axum::body::Bytes::copy_from_slice(
+                        rbuf.filled(),
+                    ))))
+                }
+            }
+        }
+    });
+    Body::from_stream(stream)
 }
 
 pub fn is_https(state: &WebState, headers: &HeaderMap) -> bool {
@@ -211,10 +250,6 @@ pub fn format_iso_local_parts_tz(iso_raw: &str, tz: chrono_tz::Tz) -> (String, S
     let date_part = full.get(..10).unwrap_or(&full).to_string();
     let time_part = full.get(11..19).unwrap_or("").to_string();
     (full, date_part, time_part)
-}
-
-pub fn format_iso_local_parts(iso_raw: &str, tz_name: &str) -> (String, String, String) {
-    format_iso_local_parts_tz(iso_raw, get_zone(tz_name))
 }
 
 async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
@@ -289,24 +324,12 @@ async fn serve_index(State(state): State<WebState>, headers: HeaderMap) -> Respo
 
 async fn serve_static_asset(Path(path): Path<String>) -> Response {
     let key = format!("assets/{}", path.trim_start_matches('/'));
-    let Some((bytes, mime)) = get_asset(&key) else {
+    let Some((bytes, content_type)) = get_asset(&key) else {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let ct: std::borrow::Cow<'static, str> = match mime {
-        "text/javascript" | "application/javascript" => {
-            std::borrow::Cow::Borrowed("text/javascript; charset=utf-8")
-        }
-        "text/css" => std::borrow::Cow::Borrowed("text/css; charset=utf-8"),
-        "text/html" => std::borrow::Cow::Borrowed("text/html; charset=utf-8"),
-        "image/svg+xml" => std::borrow::Cow::Borrowed("image/svg+xml"),
-        other if other.starts_with("text/") => {
-            std::borrow::Cow::Owned(format!("{other}; charset=utf-8"))
-        }
-        other => std::borrow::Cow::Borrowed(other),
     };
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, ct.as_ref())
+        .header(CONTENT_TYPE, content_type)
         .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -317,10 +340,15 @@ struct LoginRequest {
     password: String,
 }
 
-async fn auth_me(State(state): State<WebState>, headers: HeaderMap) -> Json<Value> {
+async fn auth_me(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Json<Value> {
+    let peer = extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     Json(json!({
         "configured": state.service.config.web.has_password(),
-        "authenticated": is_authenticated(&state, &headers),
+        "authenticated": is_authenticated(&state, &headers, peer),
         "tls": is_https(&state, &headers),
     }))
 }
@@ -417,17 +445,7 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
         index_etag,
     };
 
-    let mut router = Router::new()
-        .route("/health", get(health))
-        .route("/", get(serve_index))
-        .route("/assets/{*path}", get(serve_static_asset))
-        // Auth
-        .route("/api/auth/me", get(auth_me))
-        .route(
-            "/api/auth/login",
-            post(auth_login).layer(DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route("/api/auth/logout", post(auth_logout))
+    let protected_api = Router::new()
         // Presets & Providers
         .route("/api/presets", get(providers::get_presets))
         .route(
@@ -507,7 +525,7 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             get(chat::get_playground_history)
                 .post(chat::send_playground_message)
                 .delete(chat::clear_playground_history)
-                .layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
+                .layer(DefaultBodyLimit::max(34 * 1024 * 1024)),
         )
         .route("/api/chat/bookmarks", get(chat::list_bookmarks))
         .route(
@@ -598,6 +616,23 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             "/api/weather/subscriptions/test",
             post(monitor::test_weather_sub),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ));
+
+    let mut router = Router::new()
+        .route("/health", get(health))
+        .route("/", get(serve_index))
+        .route("/assets/{*path}", get(serve_static_asset))
+        // Auth (public)
+        .route("/api/auth/me", get(auth_me))
+        .route(
+            "/api/auth/login",
+            post(auth_login).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/api/auth/logout", post(auth_logout))
+        .merge(protected_api)
         .with_state(state);
 
     if include_webhook {

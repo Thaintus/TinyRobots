@@ -159,6 +159,13 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
                 extra.insert(key.to_string(), v.clone());
             }
         }
+        if !orig_title.is_empty()
+            && orig_title != title
+            && !crate::formatter::needs_zh_translation(&title)
+            && crate::formatter::needs_zh_translation(&orig_title)
+        {
+            extra.insert("title_en".to_string(), Value::String(orig_title));
+        }
 
         events.push(ResetEvent {
             fingerprint: compact_fingerprint(&source.name, &item_id),

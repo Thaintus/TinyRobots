@@ -1486,3 +1486,267 @@ async fn test_monitor_source_order_persistence_and_reset() {
     assert_eq!(reset_res["order"], json!(["src_a", "src_b", "src_c"]));
     assert!(store.get_source_order().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn test_ponytail_pass3_bilingual_url_html_reminders_embeddings_and_web_security() {
+    use tinyrobots::formatter::{
+        defang_urls_for_qq, needs_zh_translation, strip_all_domains_for_qq,
+    };
+    use tinyrobots::matcher::normalize_url;
+    use tinyrobots::reminders::parse_reminder_spec;
+    use tinyrobots::store::extras::{
+        cosine_similarity, cosine_similarity_blob, encode_embedding_blob,
+    };
+
+    // 1. URL defang & strip boundaries: preserve filenames/methods, catch CJK-adjacent & multiple URLs
+    let code_sample = "检查 Cargo.toml 里 s.to_string() 和 v.contains()，版本 GPT-6.3";
+    assert_eq!(defang_urls_for_qq(code_sample), code_sample);
+    assert_eq!(strip_all_domains_for_qq(code_sample), code_sample);
+
+    let multi_url = "看https://x.com/thsottiaux/status/123，和访问openai.com/blog（别漏）";
+    let defanged = defang_urls_for_qq(multi_url);
+    assert!(defanged.contains("x[.]com/thsottiaux/status/123"));
+    assert!(defanged.contains("openai[.]com/blog"));
+    assert!(defanged.contains("，和访问"));
+    assert!(defanged.ends_with("（别漏）"));
+    let stripped = strip_all_domains_for_qq(multi_url);
+    assert!(!stripped.contains("x.com"));
+    assert!(!stripped.contains("openai.com"));
+    assert!(stripped.contains("（别漏）"));
+
+    // 2. Bilingual translation heuristic: preserve multi-model Chinese titles, catch English & mixed prose
+    assert!(!needs_zh_translation(
+        "Antigravity Claude Opus 4.5 / Gemini 3 Pro 额度重置"
+    ));
+    assert!(!needs_zh_translation(
+        "OpenAI Codex CLI 和 ChatGPT Plus 每周额度重置"
+    ));
+    assert!(!needs_zh_translation(
+        "Codex Plus 和 Pro 的 GPT-5.3-Codex 每周额度已重置"
+    ));
+    assert!(needs_zh_translation(
+        "How about I reset every single day for a few days."
+    ));
+    assert!(needs_zh_translation(
+        "快讯：We have reset all weekly quota limits for ChatGPT Plus users today"
+    ));
+
+    // 3. normalize_url preserves meaningful query params (?topic=, ?status=, ?tab=) while stripping tracking
+    assert_eq!(
+        normalize_url("https://forum.example.com/t?topic=42&utm_source=x&s=20&fbclid=abc"),
+        "https://forum.example.com/t?topic=42"
+    );
+    assert_eq!(
+        normalize_url("https://status.example.com/incidents?status=open&tab=2&si=xyz"),
+        "https://status.example.com/incidents?status=open&tab=2"
+    );
+
+    // 4. Streaming HTML5 raw-text extractor handles `<` comparisons, `"<script>"`, `"<!--"` inside script/style/nav
+    let nasty_html = r#"<!doctype html><html><head>
+        <script>
+            for (var i = 0; i < n; i++) {
+                var a = "<script>";
+                var b = "<!-- unclosed comment in js";
+                var c = "</scriptx>";
+            }
+        </script>
+        <style>.a > .b { content: "<style>"; } /* <!-- */</style>
+        <title>Real Page Title</title>
+    </head><body>
+        <nav><script>if (x < y) { f('</nav>'); }</script><a href="/">NavNoise</a></nav>
+        <main><p>Hello World &amp; 你好世界</p></main>
+    </body></html>"#;
+    let (title, excerpt) = html_to_readable_text(nasty_html, 500);
+    assert_eq!(title, "Real Page Title");
+    assert!(
+        excerpt.contains("Hello World & 你好世界"),
+        "excerpt={excerpt}"
+    );
+    assert!(!excerpt.contains("NavNoise"), "nav leaked: {excerpt}");
+    assert!(!excerpt.contains("unclosed"), "script leaked: {excerpt}");
+
+    // 5. Reminder shorthand without space before HH:MM
+    let now = Utc::now();
+    let parsed_daily = parse_reminder_spec("每天08:30吃维生素", "Asia/Shanghai", now).unwrap();
+    assert_eq!(parsed_daily.repeat_rule, "daily");
+    assert_eq!(parsed_daily.notify_time, "08:30");
+    assert_eq!(parsed_daily.content, "吃维生素");
+
+    let parsed_once = parse_reminder_spec("18:30买菜", "Asia/Shanghai", now).unwrap();
+    assert_eq!(parsed_once.repeat_rule, "");
+    assert_eq!(parsed_once.content, "买菜");
+
+    // 6. Zero-alloc cosine_similarity_blob matches cosine_similarity & rejects invalid lengths
+    let v1 = vec![0.3f32, -0.4, 0.85, 0.12];
+    let v2 = vec![0.25f32, 0.1, 0.9, -0.05];
+    let blob = encode_embedding_blob(&v2);
+    let expected = cosine_similarity(&v1, &v2);
+    let actual = cosine_similarity_blob(&v1, &blob);
+    assert!((expected - actual).abs() < 1e-6);
+    assert_eq!(cosine_similarity_blob(&v1, &[1, 2, 3]), 0.0);
+
+    // 7. Web API: sensitive extra_headers masked on GET, preserved on PUT and on probe (/models),
+    //    and streaming backup download returns intact SQLite bytes with Content-Length + Cache-Control.
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_config(&tmp);
+    cfg.qq.dry_run = true;
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+
+    // Mock upstream that verifies the real unmasked X-Api-Token header reaches it on /models
+    let captured_hdr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap_clone = captured_hdr.clone();
+    let upstream = Router::new().route(
+        "/v1/models",
+        get(move |headers: axum::http::HeaderMap| {
+            let cap = cap_clone.clone();
+            async move {
+                let tok = headers
+                    .get("x-api-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                *cap.lock().unwrap() = tok;
+                Json(json!({ "data": [{"id": "gpt-test"}] }))
+            }
+        }),
+    );
+    let upstream_base = spawn_server(upstream).await;
+
+    let qq = Arc::new(tinyrobots::qq::client::QQBotClient::new(
+        cfg.qq.clone(),
+        cfg.app.timezone.clone(),
+    ));
+    let weather = Arc::new(WeatherClient::new(http.clone()));
+    let remote_memes = Arc::new(RemoteMemeClient::new(http.clone()));
+    let llm = Arc::new(LLMClient::for_tests(http.clone(), http.clone()));
+    let chat = Arc::new(ChatService::new(
+        store.clone(),
+        llm,
+        Some(remote_memes.clone()),
+        "Asia/Shanghai",
+    ));
+    let svc = Arc::new(MonitorService::with_components(
+        cfg,
+        store.clone(),
+        http.clone(),
+        qq,
+        weather,
+        remote_memes,
+        chat,
+    ));
+    let web_base = spawn_server(create_web_app(svc, false)).await;
+
+    // 7a. Create provider with sensitive extra_header
+    let mut hdrs = HashMap::new();
+    hdrs.insert("X-Api-Token".to_string(), "super-secret-header-9999".to_string());
+    hdrs.insert("X-Tenant".to_string(), "team-alpha".to_string());
+    let create_res: Value = http
+        .post(format!("{web_base}/api/providers"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "name": "HeaderTest",
+            "protocol": "openai",
+            "base_url": format!("{upstream_base}/v1"),
+            "api_key": "sk-test-1234567890",
+            "model": "gpt-test",
+            "extra_headers": hdrs,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid = create_res["provider"]["id"].as_i64().unwrap();
+    let masked_tok = create_res["provider"]["extra_headers"]["X-Api-Token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        masked_tok.contains("***") && masked_tok != "super-secret-header-9999",
+        "sensitive extra_header must be masked: {masked_tok}"
+    );
+    assert_eq!(
+        create_res["provider"]["extra_headers"]["X-Tenant"].as_str(),
+        Some("team-alpha")
+    );
+
+    // 7b. Probing /api/providers/models with UI's masked header must unmask & forward real secret
+    let probe_res = http
+        .post(format!("{web_base}/api/providers/models"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "provider_id": pid,
+            "protocol": "openai",
+            "base_url": format!("{upstream_base}/v1"),
+            "extra_headers": { "X-Api-Token": masked_tok, "X-Tenant": "team-alpha" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), StatusCode::OK);
+    assert_eq!(
+        captured_hdr.lock().unwrap().as_deref(),
+        Some("super-secret-header-9999")
+    );
+
+    // 7c. PUT provider submitting masked placeholder preserves real value in SQLite
+    let put_res = http
+        .put(format!("{web_base}/api/providers/{pid}"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .json(&json!({
+            "name": "HeaderTestRenamed",
+            "protocol": "openai",
+            "base_url": format!("{upstream_base}/v1"),
+            "model": "gpt-test",
+            "extra_headers": { "X-Api-Token": masked_tok, "X-Tenant": "team-beta" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+    let stored_after = store.get_provider(pid).unwrap().unwrap();
+    assert_eq!(
+        stored_after.extra_headers.get("X-Api-Token").map(String::as_str),
+        Some("super-secret-header-9999")
+    );
+    assert_eq!(
+        stored_after.extra_headers.get("X-Tenant").map(String::as_str),
+        Some("team-beta")
+    );
+
+    // 7d. Streaming SQLite backup download returns intact header + Content-Length + private no-store
+    let bkp_create: Value = http
+        .post(format!("{web_base}/api/monitor/backups"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bkp_name = bkp_create["backup"]["filename"].as_str().unwrap();
+    let bkp_dl = http
+        .get(format!("{web_base}/api/monitor/backups/{bkp_name}"))
+        .header("Authorization", "Bearer admin-pass-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bkp_dl.status(), StatusCode::OK);
+    assert_eq!(
+        bkp_dl
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let cl: usize = bkp_dl
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+    let bkp_bytes = bkp_dl.bytes().await.unwrap();
+    assert_eq!(bkp_bytes.len(), cl);
+    assert!(bkp_bytes.starts_with(b"SQLite format 3\0"));
+}

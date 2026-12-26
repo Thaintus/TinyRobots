@@ -4,6 +4,7 @@ use std::time::Duration;
 use percent_encoding::utf8_percent_encode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use url::Url;
 
@@ -665,15 +666,28 @@ where
 
     let img_slice = &images[..images.len().min(MAX_IMAGES_PER_MESSAGE)];
     let desired_effort = provider.effective_thinking(Some(model));
-    let qkey = (
-        "openai".to_string(),
-        provider.base_url.trim().trim_end_matches('/').to_string(),
-        model.to_string(),
-    );
+    let qkey = LLMClient::quirk_key(&url, model, &desired_effort);
     let mut quirks = llm.get_openai_quirks(&qkey, model);
     let client = llm.client_for(provider.use_proxy);
     let timeout = Duration::from_secs_f64(timeout_seconds.max(3.0));
     let started = std::time::Instant::now();
+    let tools_json = openai_tools_json(tools);
+
+    #[derive(Serialize)]
+    struct OpenAiToolReq<'a> {
+        model: &'a str,
+        messages: &'a [Value],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        temperature: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_completion_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<&'a str>,
+        tools: &'a Value,
+        tool_choice: &'a str,
+    }
 
     let build_initial_msgs = |q: &crate::llm::quirks::OpenAiQuirks| -> Vec<Value> {
         let mut base_body = build_openai_body(
@@ -711,35 +725,25 @@ where
                 tried_token_params.insert(tp.to_string());
             }
             let sent_eff = pick_openai_reasoning_effort(&desired_effort, model, &quirks);
-            let mut body = Map::new();
-            body.insert("model".to_string(), Value::String(model.to_string()));
-            body.insert("messages".to_string(), Value::Array(api_msgs.clone()));
-            if !quirks.omit_temperature {
-                body.insert("temperature".to_string(), json!(temperature));
-            }
-            match quirks.token_param.as_deref() {
-                Some("max_tokens") => {
-                    body.insert("max_tokens".to_string(), json!(max_tokens));
-                }
-                Some("max_completion_tokens") => {
-                    body.insert("max_completion_tokens".to_string(), json!(max_tokens));
-                }
-                _ => {}
-            }
-            if let Some(eff) = sent_eff.as_deref().filter(|s| !s.is_empty()) {
-                body.insert("reasoning_effort".to_string(), Value::String(eff.to_string()));
-            }
-            // Keep `tools` on final round (required when tool history is present) and disable further calls via tool_choice="none"
-            body.insert("tools".to_string(), openai_tools_json(tools));
-            body.insert(
-                "tool_choice".to_string(),
-                Value::String(if round < MAX_TOOL_ROUNDS {
-                    "auto".to_string()
+            let req_body = OpenAiToolReq {
+                model,
+                messages: &api_msgs,
+                temperature: (!quirks.omit_temperature).then_some(temperature),
+                max_tokens: (quirks.token_param.as_deref() == Some("max_tokens"))
+                    .then_some(max_tokens),
+                max_completion_tokens: (quirks.token_param.as_deref()
+                    == Some("max_completion_tokens"))
+                .then_some(max_tokens),
+                reasoning_effort: sent_eff.as_deref().filter(|s| !s.is_empty()),
+                tools: &tools_json,
+                // Keep `tools` on final round (required when tool history is present) and disable further calls via tool_choice="none"
+                tool_choice: if round < MAX_TOOL_ROUNDS {
+                    "auto"
                 } else {
-                    "none".to_string()
-                }),
-            );
-            let payload = serde_json::to_vec(&body)
+                    "none"
+                },
+            };
+            let payload = serde_json::to_vec(&req_body)
                 .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
             let resp = client
                 .post(&url)
@@ -757,7 +761,10 @@ where
                 let data: Value = serde_json::from_str(&resp_text)
                     .map_err(|e| LLMError::new(format!("响应 JSON 解析失败：{e}")))?;
                 llm.save_openai_quirks(qkey.clone(), quirks.clone());
-                applied_effort = sent_eff.unwrap_or_else(|| "off".to_string());
+                applied_effort = match sent_eff.as_deref() {
+                    None | Some("none") => "off".to_string(),
+                    Some(e) => e.to_string(),
+                };
                 resp_ok = Some(data);
                 break;
             }
@@ -771,11 +778,14 @@ where
                         "当前模型（{model}）不支持图片识别。原始报错：{err_msg}"
                     ))));
                 }
+                let prev_tp = quirks.token_param.clone();
                 let prev_role = quirks.system_role.clone();
                 if adapt_openai_quirks(&err_msg, &mut quirks, sent_eff.as_deref()) {
-                    if let Some(tp) = quirks.token_param.as_deref() {
-                        if tried_token_params.contains(tp) {
-                            quirks.token_param = None;
+                    if quirks.token_param != prev_tp {
+                        if let Some(tp) = quirks.token_param.as_deref() {
+                            if tried_token_params.contains(tp) {
+                                quirks.token_param = None;
+                            }
                         }
                     }
                     if round == 0 && quirks.system_role != prev_role {
@@ -923,15 +933,33 @@ where
 
     let img_slice = &images[..images.len().min(MAX_IMAGES_PER_MESSAGE)];
     let desired_effort = provider.effective_thinking(Some(model));
-    let qkey = (
-        "openai_responses".to_string(),
-        provider.base_url.trim().trim_end_matches('/').to_string(),
-        model.to_string(),
-    );
+    let qkey = LLMClient::quirk_key(&url, model, &desired_effort);
     let mut quirks = llm.get_openai_quirks(&qkey, model);
     let client = llm.client_for(provider.use_proxy);
     let timeout = Duration::from_secs_f64(timeout_seconds.max(3.0));
     let started = std::time::Instant::now();
+    let tools_json = responses_tools_json(tools);
+    let sys_trimmed = system_prompt.trim();
+
+    #[derive(Serialize)]
+    struct ReasoningOpt<'a> {
+        effort: &'a str,
+    }
+    #[derive(Serialize)]
+    struct ResponsesToolReq<'a> {
+        model: &'a str,
+        input: &'a [Value],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        temperature: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_output_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning: Option<ReasoningOpt<'a>>,
+        tools: &'a Value,
+        tool_choice: &'a str,
+    }
 
     let build_initial_input = |q: &crate::llm::quirks::OpenAiQuirks| -> Vec<Value> {
         let mut base = build_openai_responses_body(
@@ -964,34 +992,25 @@ where
         let mut resp_ok: Option<Value> = None;
         for _ in 0..5 {
             let sent_eff = pick_openai_reasoning_effort(&desired_effort, model, &quirks);
-            let mut body = Map::new();
-            body.insert("model".to_string(), Value::String(model.to_string()));
-            body.insert("input".to_string(), Value::Array(input_items.clone()));
-            if !system_prompt.trim().is_empty() && !quirks.omit_instructions {
-                body.insert(
-                    "instructions".to_string(),
-                    Value::String(system_prompt.trim().to_string()),
-                );
-            }
-            if !quirks.omit_temperature {
-                body.insert("temperature".to_string(), json!(temperature));
-            }
-            if !quirks.omit_max_output_tokens {
-                body.insert("max_output_tokens".to_string(), json!(max_tokens));
-            }
-            if let Some(eff) = sent_eff.as_deref().filter(|s| !s.is_empty()) {
-                body.insert("reasoning".to_string(), json!({ "effort": eff }));
-            }
-            body.insert("tools".to_string(), responses_tools_json(tools));
-            body.insert(
-                "tool_choice".to_string(),
-                Value::String(if round < MAX_TOOL_ROUNDS {
-                    "auto".to_string()
+            let req_body = ResponsesToolReq {
+                model,
+                input: &input_items,
+                instructions: (!sys_trimmed.is_empty() && !quirks.omit_instructions)
+                    .then_some(sys_trimmed),
+                temperature: (!quirks.omit_temperature).then_some(temperature),
+                max_output_tokens: (!quirks.omit_max_output_tokens).then_some(max_tokens),
+                reasoning: sent_eff
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|effort| ReasoningOpt { effort }),
+                tools: &tools_json,
+                tool_choice: if round < MAX_TOOL_ROUNDS {
+                    "auto"
                 } else {
-                    "none".to_string()
-                }),
-            );
-            let payload = serde_json::to_vec(&body)
+                    "none"
+                },
+            };
+            let payload = serde_json::to_vec(&req_body)
                 .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
             let resp = client
                 .post(&url)
@@ -1009,7 +1028,10 @@ where
                 let data: Value = serde_json::from_str(&resp_text)
                     .map_err(|e| LLMError::new(format!("响应 JSON 解析失败：{e}")))?;
                 llm.save_openai_quirks(qkey.clone(), quirks.clone());
-                applied_effort = sent_eff.unwrap_or_else(|| "off".to_string());
+                applied_effort = match sent_eff.as_deref() {
+                    None | Some("none") => "off".to_string(),
+                    Some(e) => e.to_string(),
+                };
                 resp_ok = Some(data);
                 break;
             }
@@ -1230,24 +1252,35 @@ where
     let mut last_tool_result: Option<String> = None;
     let mut actual_model = model.to_string();
 
+    let tools_json = anthropic_tools_json(tools);
+    let sys_trimmed = system_prompt.trim();
+    let none_choice = json!({ "type": "none" });
+
+    #[derive(Serialize)]
+    struct AnthropicToolReq<'a> {
+        model: &'a str,
+        max_tokens: i64,
+        temperature: f64,
+        messages: &'a [Value],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system: Option<&'a str>,
+        tools: &'a Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<&'a Value>,
+    }
+
     for round in 0..=MAX_TOOL_ROUNDS {
-        let mut body = Map::new();
-        body.insert("model".to_string(), Value::String(model.to_string()));
-        body.insert("max_tokens".to_string(), json!(max_tokens));
-        body.insert("temperature".to_string(), json!(temperature));
-        body.insert("messages".to_string(), Value::Array(ant_msgs.clone()));
-        if !system_prompt.trim().is_empty() {
-            body.insert(
-                "system".to_string(),
-                Value::String(system_prompt.trim().to_string()),
-            );
-        }
-        // Keep `tools` on final round (required by Anthropic when tool_use/tool_result history exists)
-        body.insert("tools".to_string(), anthropic_tools_json(tools));
-        if round >= MAX_TOOL_ROUNDS {
-            body.insert("tool_choice".to_string(), json!({ "type": "none" }));
-        }
-        let payload = serde_json::to_vec(&body)
+        let req_body = AnthropicToolReq {
+            model,
+            max_tokens,
+            temperature,
+            messages: &ant_msgs,
+            system: (!sys_trimmed.is_empty()).then_some(sys_trimmed),
+            // Keep `tools` on final round (required by Anthropic when tool_use/tool_result history exists)
+            tools: &tools_json,
+            tool_choice: (round >= MAX_TOOL_ROUNDS).then_some(&none_choice),
+        };
+        let payload = serde_json::to_vec(&req_body)
             .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
         let resp = client
             .post(&url)
@@ -1433,10 +1466,37 @@ where
     }
 
     let desired_effort = provider.effective_thinking(Some(model_clean));
-    let mut try_thinking = gemini_thinking_config(model_clean, &desired_effort);
+    let gem_tkey = (
+        "gemini".to_string(),
+        url.clone(),
+        model_clean.to_ascii_lowercase(),
+        desired_effort.clone(),
+    );
+    let mut try_thinking = if llm.is_thinking_unsupported(&gem_tkey) {
+        None
+    } else {
+        gemini_thinking_config(model_clean, &desired_effort)
+    };
     let client = llm.client_for(provider.use_proxy);
     let timeout = Duration::from_secs_f64(timeout_seconds.max(3.0));
     let started = std::time::Instant::now();
+    let tools_json = gemini_tools_json(tools);
+    let sys_inst = (!system_prompt.trim().is_empty())
+        .then(|| json!({ "parts": [{ "text": system_prompt.trim() }] }));
+    let none_tool_cfg = json!({ "functionCallingConfig": { "mode": "NONE" } });
+
+    #[derive(Serialize)]
+    struct GeminiToolReq<'a> {
+        contents: &'a [Value],
+        #[serde(rename = "generationConfig")]
+        generation_config: &'a Value,
+        #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
+        system_instruction: Option<&'a Value>,
+        tools: &'a Value,
+        #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
+        tool_config: Option<&'a Value>,
+    }
+
     let mut total_p: Option<i64> = None;
     let mut total_c: Option<i64> = None;
     let mut total_r: Option<i64> = None;
@@ -1447,6 +1507,7 @@ where
 
     for round in 0..=MAX_TOOL_ROUNDS {
         let mut resp_ok: Option<Value> = None;
+        let mut dropped_thinking = false;
         for attempt in 0..2 {
             let mut eff_max_out = max_tokens;
             if let Some(ref tc) = try_thinking {
@@ -1467,24 +1528,15 @@ where
             if let Some(ref tc) = try_thinking {
                 gen_cfg["thinkingConfig"] = tc.clone();
             }
-            let mut body = Map::new();
-            body.insert("contents".to_string(), Value::Array(contents.clone()));
-            body.insert("generationConfig".to_string(), gen_cfg);
-            if !system_prompt.trim().is_empty() {
-                body.insert(
-                    "systemInstruction".to_string(),
-                    json!({ "parts": [{ "text": system_prompt.trim() }] }),
-                );
-            }
-            // Keep `tools` on final round and disable further calls via toolConfig.functionCallingConfig.mode="NONE"
-            body.insert("tools".to_string(), gemini_tools_json(tools));
-            if round >= MAX_TOOL_ROUNDS {
-                body.insert(
-                    "toolConfig".to_string(),
-                    json!({ "functionCallingConfig": { "mode": "NONE" } }),
-                );
-            }
-            let payload = serde_json::to_vec(&body)
+            let req_body = GeminiToolReq {
+                contents: &contents,
+                generation_config: &gen_cfg,
+                system_instruction: sys_inst.as_ref(),
+                // Keep `tools` on final round and disable further calls via toolConfig.functionCallingConfig.mode="NONE"
+                tools: &tools_json,
+                tool_config: (round >= MAX_TOOL_ROUNDS).then_some(&none_tool_cfg),
+            };
+            let payload = serde_json::to_vec(&req_body)
                 .map_err(|e| LLMError::new(format!("请求序列化失败：{e}")))?;
             let resp = client
                 .post(&url)
@@ -1501,6 +1553,9 @@ where
             if status < 400 {
                 let data: Value = serde_json::from_str(&resp_text)
                     .map_err(|e| LLMError::new(format!("响应 JSON 解析失败：{e}")))?;
+                if dropped_thinking {
+                    llm.mark_thinking_unsupported(gem_tkey.clone());
+                }
                 resp_ok = Some(data);
                 break;
             }
@@ -1511,6 +1566,7 @@ where
                 && err_msg.to_ascii_lowercase().contains("thinking")
             {
                 try_thinking = None;
+                dropped_thinking = true;
                 continue;
             }
             if round == 0 && matches!(status, 400 | 422) && looks_like_tools_unsupported(&err_msg) {

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -332,22 +332,17 @@ pub fn extract_gif_first_frame(data: &[u8]) -> Option<Vec<u8>> {
 
 /// Download a remote image safely with manual hop-by-hop redirect SSRF validation,
 /// streaming size cap, MIME magic detection, and optional oversized-GIF frame-1 extraction.
-#[allow(clippy::too_many_arguments)]
-pub async fn download_image_as_input(
+async fn fetch_ssrf_safe(
     client: &Client,
     raw_url: &str,
-    declared_mime: &str,
-    filename: &str,
-    max_bytes: usize,
+    label: &str,
     timeout_secs: f64,
-    allow_gif_first_frame: bool,
     skip_ssrf_for_test: bool,
-) -> Result<ImageInput, MediaError> {
+) -> Result<(reqwest::Response, Url), MediaError> {
     let norm = normalize_attachment_url(raw_url);
     let mut cur_url =
-        Url::parse(&norm).map_err(|_| MediaError::Invalid("图片链接格式无效".to_string()))?;
+        Url::parse(&norm).map_err(|_| MediaError::Invalid(format!("{label}链接格式无效")))?;
 
-    let mut final_resp = None;
     for hop in 0..6 {
         if !matches!(cur_url.scheme(), "http" | "https") {
             return Err(MediaError::BlockedHost);
@@ -372,7 +367,7 @@ pub async fn download_image_as_input(
 
         if resp.status().is_redirection() {
             if hop >= 5 {
-                return Err(MediaError::Invalid("图片链接重定向次数过多".to_string()));
+                return Err(MediaError::Invalid(format!("{label}链接重定向次数过多")));
             }
             let loc = resp
                 .headers()
@@ -381,11 +376,11 @@ pub async fn download_image_as_input(
                 .map(str::trim)
                 .unwrap_or("");
             if loc.is_empty() {
-                return Err(MediaError::Invalid("图片重定向缺少目标地址".to_string()));
+                return Err(MediaError::Invalid(format!("{label}重定向缺少目标地址")));
             }
             cur_url = cur_url
                 .join(loc)
-                .map_err(|_| MediaError::Invalid("图片重定向地址无效".to_string()))?;
+                .map_err(|_| MediaError::Invalid(format!("{label}重定向地址无效")))?;
             continue;
         }
 
@@ -395,11 +390,25 @@ pub async fn download_image_as_input(
                 resp.status().as_u16()
             )));
         }
-        final_resp = Some(resp);
-        break;
+        return Ok((resp, cur_url));
     }
+    Err(MediaError::Invalid(format!("{label}下载未获得响应")))
+}
 
-    let resp = final_resp.ok_or_else(|| MediaError::Invalid("图片下载未获得响应".to_string()))?;
+/// Download a remote image safely as raw bytes (avoiding base64 encode/decode when callers need raw bytes).
+#[allow(clippy::too_many_arguments)]
+pub async fn download_image_bytes(
+    client: &Client,
+    raw_url: &str,
+    declared_mime: &str,
+    filename: &str,
+    max_bytes: usize,
+    timeout_secs: f64,
+    allow_gif_first_frame: bool,
+    skip_ssrf_for_test: bool,
+) -> Result<(Vec<u8>, &'static str, String), MediaError> {
+    let (resp, cur_url) =
+        fetch_ssrf_safe(client, raw_url, "图片", timeout_secs, skip_ssrf_for_test).await?;
     let resp_mime = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -436,7 +445,8 @@ pub async fn download_image_as_input(
         max_bytes
     };
 
-    let mut buf: Vec<u8> = Vec::new();
+    let init_cap = cl_len.unwrap_or(0).min(stream_cap).min(256 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(init_cap);
     let mut stream = resp.bytes_stream();
     let mut exceeded = false;
     let mut extracted = false;
@@ -509,6 +519,31 @@ pub async fn download_image_as_input(
             .to_string()
     };
 
+    Ok((buf, mime, final_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_image_as_input(
+    client: &Client,
+    raw_url: &str,
+    declared_mime: &str,
+    filename: &str,
+    max_bytes: usize,
+    timeout_secs: f64,
+    allow_gif_first_frame: bool,
+    skip_ssrf_for_test: bool,
+) -> Result<ImageInput, MediaError> {
+    let (buf, mime, final_name) = download_image_bytes(
+        client,
+        raw_url,
+        declared_mime,
+        filename,
+        max_bytes,
+        timeout_secs,
+        allow_gif_first_frame,
+        skip_ssrf_for_test,
+    )
+    .await?;
     Ok(ImageInput::from_bytes(&buf, mime, final_name))
 }
 
@@ -645,60 +680,8 @@ pub async fn download_audio_as_input(
     timeout_secs: f64,
     skip_ssrf_for_test: bool,
 ) -> Result<AudioInput, MediaError> {
-    let norm = normalize_attachment_url(raw_url);
-    let mut cur_url =
-        Url::parse(&norm).map_err(|_| MediaError::Invalid("语音链接格式无效".to_string()))?;
-
-    let mut final_resp = None;
-    for hop in 0..6 {
-        if !matches!(cur_url.scheme(), "http" | "https") {
-            return Err(MediaError::BlockedHost);
-        }
-        let host = cur_url.host_str().unwrap_or("");
-        if !skip_ssrf_for_test && is_disallowed_ip_host(host).await {
-            return Err(MediaError::BlockedHost);
-        }
-        let resp = client
-            .get(cur_url.clone())
-            .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)))
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    MediaError::Timeout
-                } else {
-                    MediaError::Network(e.to_string())
-                }
-            })?;
-        if resp.status().is_redirection() {
-            if hop >= 5 {
-                return Err(MediaError::Invalid("语音链接重定向次数过多".to_string()));
-            }
-            let loc = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .unwrap_or("");
-            if loc.is_empty() {
-                return Err(MediaError::Invalid("语音重定向缺少目标地址".to_string()));
-            }
-            cur_url = cur_url
-                .join(loc)
-                .map_err(|_| MediaError::Invalid("语音重定向地址无效".to_string()))?;
-            continue;
-        }
-        if resp.status().as_u16() >= 400 {
-            return Err(MediaError::Network(format!(
-                "HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        final_resp = Some(resp);
-        break;
-    }
-
-    let resp = final_resp.ok_or_else(|| MediaError::Invalid("语音下载未获得响应".to_string()))?;
+    let (resp, cur_url) =
+        fetch_ssrf_safe(client, raw_url, "语音", timeout_secs, skip_ssrf_for_test).await?;
     let resp_mime = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -819,6 +802,3 @@ pub fn should_recall_recent_image(text: &str) -> bool {
     });
     re.is_match(text)
 }
-
-#[allow(dead_code)]
-fn _assert_v6_helper(_: Ipv6Addr) {}

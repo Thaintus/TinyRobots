@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 /* -------------------- Dual-Theme Semantic Design Tokens -------------------- */
 
@@ -246,10 +245,6 @@ input[type="checkbox"] {
   background-color: var(--bg-recessed);
   border: 1px solid var(--border-subtle);
   border-radius: 0.75rem;
-}
-
-.ui-divider {
-  border-color: var(--border-subtle);
 }
 
 .ui-input {

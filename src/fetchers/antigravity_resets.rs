@@ -56,27 +56,46 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             .unwrap_or_default();
         let scope = models.join(" / ");
 
-        let title_raw = obj
+        let title_zh_opt = obj
             .get("summary")
-            .and_then(|s| s.get("zh-CN").or_else(|| s.get("en")))
+            .and_then(|s| s.get("zh-CN"))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let title = if !title_raw.trim().is_empty() {
-            clean_text(title_raw, 200)
+            .map(|s| clean_text(s, 200))
+            .filter(|s| !s.is_empty());
+        let title_en_opt = obj
+            .get("summary")
+            .and_then(|s| s.get("en"))
+            .and_then(|v| v.as_str())
+            .map(|s| clean_text(s, 200))
+            .filter(|s| !s.is_empty());
+        let title = if let Some(ref zh) = title_zh_opt {
+            zh.clone()
+        } else if let Some(ref en) = title_en_opt {
+            en.clone()
         } else if !scope.is_empty() {
             format!("Antigravity {scope} 额度重置")
         } else {
             "Antigravity 全局额度重置".to_string()
         };
 
-        let summary_raw = obj
+        let summary_zh_opt = obj
             .get("textI18n")
-            .and_then(|s| s.get("zh-CN").or_else(|| s.get("en")))
+            .and_then(|s| s.get("zh-CN"))
+            .and_then(|v| v.as_str())
+            .map(|s| clean_text(s, 450))
+            .filter(|s| !s.is_empty());
+        let summary_en_opt = obj
+            .get("textI18n")
+            .and_then(|s| s.get("en"))
             .and_then(|v| v.as_str())
             .or_else(|| obj.get("quoteText").and_then(|v| v.as_str()))
             .or_else(|| obj.get("text").and_then(|v| v.as_str()))
-            .unwrap_or("");
-        let summary = clean_text(summary_raw, 450);
+            .map(|s| clean_text(s, 450))
+            .filter(|s| !s.is_empty());
+        let summary = summary_zh_opt
+            .clone()
+            .or_else(|| summary_en_opt.clone())
+            .unwrap_or_default();
 
         let raw_url = obj
             .get("url")
@@ -113,6 +132,22 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
         let mut extra = Map::new();
         if let Some(tc) = obj.get("thanksCount") {
             extra.insert("thanks_count".to_string(), tc.clone());
+        }
+        if title_zh_opt.is_some() && !crate::formatter::needs_zh_translation(&title) {
+            if let Some(en) = title_en_opt
+                .as_deref()
+                .filter(|s| *s != title && crate::formatter::needs_zh_translation(s))
+            {
+                extra.insert("title_en".to_string(), Value::String(en.to_string()));
+            }
+        }
+        if summary_zh_opt.is_some() && !crate::formatter::needs_zh_translation(&summary) {
+            if let Some(en) = summary_en_opt
+                .as_deref()
+                .filter(|s| *s != summary && crate::formatter::needs_zh_translation(s))
+            {
+                extra.insert("summary_en".to_string(), Value::String(en.to_string()));
+            }
         }
 
         events.push(ResetEvent {

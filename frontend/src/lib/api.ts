@@ -20,6 +20,7 @@ import type {
   ReminderItem,
   RemoteMemeItem,
   SessionFamiliarity,
+  SessionNotes,
   SourceTestResult,
   UserMemoryItem,
   WeatherSubItem,
@@ -319,7 +320,12 @@ export const saveSessionNotes = (payload: {
   mood?: string;
   slang?: string[];
 }) =>
-  apiRequest<{ ok: boolean; notes: Record<string, unknown> }>('/api/chat/memories/notes', {
+  apiRequest<{
+    ok: boolean;
+    notes: SessionNotes;
+    checkin_enabled?: boolean;
+    last_checkin_at?: string;
+  }>('/api/chat/memories/notes', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });

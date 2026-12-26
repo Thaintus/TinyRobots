@@ -3,7 +3,6 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use lru::LruCache;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rand::seq::SliceRandom;
@@ -47,7 +46,7 @@ const BQB_SKIP_DIRS: &[&str] = &[
 const MEMECUB_CACHE_TTL: Duration = Duration::from_secs(600);
 const MEMECUB_429_COOLDOWN: Duration = Duration::from_secs(1800);
 const BQB_CATS_TTL: Duration = Duration::from_secs(21_600);
-const BQB_ITEMS_TTL: Duration = Duration::from_secs(7200);
+const BQB_ITEMS_TTL: Duration = Duration::from_secs(1800);
 const APPROVED_URL_TTL: Duration = Duration::from_secs(7200);
 
 #[derive(Debug, Error)]
@@ -156,7 +155,7 @@ impl RemoteMemeClient {
             memecub_cache: Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap())),
             memecub_cooldown: Mutex::new(HashMap::new()),
             bqb_cats_cache: Mutex::new(None),
-            bqb_items_cache: Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
+            bqb_items_cache: Mutex::new(LruCache::new(NonZeroUsize::new(3).unwrap())),
             approved_urls: Mutex::new(LruCache::new(NonZeroUsize::new(500).unwrap())),
         }
     }
@@ -831,22 +830,14 @@ impl RemoteMemeClient {
                 ));
             }
         }
-        let hint = resp
-            .content_length()
-            .unwrap_or(0)
-            .min(max_bytes as u64)
-            .min(256 * 1024) as usize;
-        let mut buf = Vec::with_capacity(hint);
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| RemoteMemeError::new(e.to_string(), 502))?;
-            if buf.len() + chunk.len() > max_bytes {
-                return Err(RemoteMemeError::new(
-                    format!("图片体积超过 {}MB 限制", max_bytes / (1024 * 1024)),
-                    400,
-                ));
-            }
-            buf.extend_from_slice(&chunk);
+        let (buf, truncated) = crate::net::bytes_capped(resp, max_bytes)
+            .await
+            .map_err(|e| RemoteMemeError::new(e.to_string(), 502))?;
+        if truncated {
+            return Err(RemoteMemeError::new(
+                format!("图片体积超过 {}MB 限制", max_bytes / (1024 * 1024)),
+                400,
+            ));
         }
         if buf.is_empty() {
             return Err(RemoteMemeError::new("远程图片内容为空", 502));

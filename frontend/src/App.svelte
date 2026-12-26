@@ -139,6 +139,7 @@
   }
 
   function applyProviderPatch(updated: Partial<ProviderPublic> & { id: number }) {
+    const activating = updated.is_active === true;
     providers = providers.map((p) =>
       p.id === updated.id
         ? {
@@ -147,8 +148,15 @@
             usage: updated.usage ?? p.usage,
             last_quota: updated.last_quota ?? p.last_quota,
           }
-        : p
+        : activating
+          ? { ...p, is_active: false }
+          : p
     );
+  }
+
+  function applyOverviewPatch(updater: (cur: MonitorOverview) => MonitorOverview) {
+    if (!overview) return;
+    overview = updater(overview);
   }
 
   function applySettingsBundle(bundle: ChatSettingsBundle) {
@@ -631,6 +639,7 @@
             <MonitorTab
               {overview}
               onrefresh={refreshMonitor}
+              onoverviewPatched={applyOverviewPatch}
               onsourcesReordered={applyMonitorSourcesOrder}
             />
           {:else}

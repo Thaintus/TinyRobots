@@ -69,9 +69,13 @@
 
   function handleActivate(p: ProviderPublic, model?: string) {
     withBusy(`act-${p.id}`, async () => {
-      await activateProvider(p.id, model);
+      const res = await activateProvider(p.id, model);
       toast.success(model ? `已切换到 ${p.name} / ${model}` : `已启用供应商 ${p.name}`);
-      await onrefresh();
+      if (onproviderPatched && res.provider) {
+        onproviderPatched(res.provider);
+      } else {
+        await onrefresh();
+      }
     });
   }
 

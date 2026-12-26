@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use tracing::debug;
 use url::Url;
 
-use crate::media::is_ip_global;
-use crate::models::{collapse_whitespace, truncate_chars};
+use crate::media::is_disallowed_ip_host;
+use crate::models::{collapse_whitespace, strip_speaker_prefix, truncate_chars};
 use crate::net::text_capped;
 
 const MAX_HTML_BYTES: usize = 512 * 1024;
@@ -80,10 +80,7 @@ pub fn extract_web_search_query(user_text: &str) -> Option<String> {
     static STRIP_LEAD_RE: OnceLock<Regex> = OnceLock::new();
     static STRIP_TAIL_RE: OnceLock<Regex> = OnceLock::new();
 
-    static SPEAKER_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let spk_re = SPEAKER_PREFIX_RE
-        .get_or_init(|| Regex::new(r"(?m)^\[发言人:\s*[^\]]+\]\s*").expect("regex"));
-    let stripped_speaker = spk_re.replace_all(user_text.trim(), "");
+    let stripped_speaker = strip_speaker_prefix(user_text.trim());
     let clean = stripped_speaker.trim();
     let len = clean.chars().count();
     if !(4..=240).contains(&len) {
@@ -163,123 +160,252 @@ async fn validate_url_ssrf(url_str: &str, skip_ssrf: bool) -> Result<Url, String
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL 缺少主机名".to_string())?;
-    let host_low = host.to_ascii_lowercase();
-    if host_low == "localhost"
-        || host_low.ends_with(".local")
-        || host_low.ends_with(".internal")
-        || host_low.ends_with(".localhost")
-    {
-        return Err("拒绝访问本机/内网域名".to_string());
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS 解析失败：{e}"))?;
-    let mut saw_any = false;
-    for sa in addrs {
-        saw_any = true;
-        if !is_ip_global(sa.ip()) {
-            return Err(format!("拒绝访问非公网 IP（{}）", sa.ip()));
-        }
-    }
-    if !saw_any {
-        return Err("DNS 未返回任何地址".to_string());
+    if is_disallowed_ip_host(host).await {
+        return Err("拒绝访问本机或非公网地址".to_string());
     }
     Ok(parsed)
 }
 
-/// Extract clean title & readable plain text from raw HTML without external DOM crates.
-pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
-    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
-    static SELF_CLOSING_NOISE_RE: OnceLock<Regex> = OnceLock::new();
-    static NOISE_TAG_RES: OnceLock<Vec<Regex>> = OnceLock::new();
-    static UNCLOSED_TAIL_RE: OnceLock<Regex> = OnceLock::new();
-    static BLOCK_TAG_RE: OnceLock<Regex> = OnceLock::new();
-    static ANY_TAG_RE: OnceLock<Regex> = OnceLock::new();
+fn is_noise_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "noscript" | "svg" | "iframe" | "nav" | "footer" | "aside"
+    )
+}
 
-    let title_re =
-        TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("regex"));
-    let self_closing_re = SELF_CLOSING_NOISE_RE.get_or_init(|| {
-        Regex::new(r"(?is)<(?:script|style|noscript|svg|iframe|nav|footer|aside)\b[^>]*/>")
-            .expect("regex")
-    });
-    let noise_res = NOISE_TAG_RES.get_or_init(|| {
-        [
-            "script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside",
-        ]
-        .iter()
-        .map(|tag| Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")).expect("regex"))
-        .collect()
-    });
-    let unclosed_tail_re = UNCLOSED_TAIL_RE
-        .get_or_init(|| Regex::new(r"(?is)<(?:script|style)\b[^>]*>.*$").expect("regex"));
-    let block_re = BLOCK_TAG_RE.get_or_init(|| {
-        Regex::new(r"(?i)</?(?:p|div|br|li|tr|h[1-6]|section|article|blockquote|pre)[^>]*>")
-            .expect("regex")
-    });
-    let tag_re = ANY_TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("regex"));
-
-    let raw_title = title_re
-        .captures(html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str())
-        .unwrap_or("");
-    let title_no_tags = tag_re.replace_all(raw_title, "");
-    let title_decoded = html_escape::decode_html_entities(&title_no_tags);
-    let title = truncate_chars(&collapse_whitespace(&title_decoded), 120);
-
-    // Avoid cloning the entire HTML buffer on regexes that don't match (`Cow::Borrowed`)
-    let mut stripped: std::borrow::Cow<'_, str> = self_closing_re.replace_all(html, " ");
-    for re in noise_res {
-        if let std::borrow::Cow::Owned(next) = re.replace_all(&stripped, " ") {
-            stripped = std::borrow::Cow::Owned(next);
+/// HTML5 raw-text scanner for `<script>` and `<style>` elements (cannot contain nested tags,
+/// HTML comments, or `<` comparisons interpreted as markup). Advances past the matching
+/// `</script ...>` or `</style ...>` closing tag, or to `bytes.len()` if unclosed.
+/// Always returns a valid UTF-8 byte boundary because every delimiter checked is ASCII.
+fn skip_raw_text_element(bytes: &[u8], mut i: usize, tag_lower: &[u8]) -> usize {
+    let len = bytes.len();
+    let tag_len = tag_lower.len();
+    while i + 2 + tag_len <= len {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let candidate = &bytes[i + 2..i + 2 + tag_len];
+            if candidate.eq_ignore_ascii_case(tag_lower) {
+                let after = i + 2 + tag_len;
+                let boundary_ok = after == len
+                    || matches!(
+                        bytes[after],
+                        b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'
+                    );
+                if boundary_ok {
+                    if let Some(rel_gt) = bytes[after..].iter().position(|&b| b == b'>') {
+                        return after + rel_gt + 1;
+                    }
+                    return len;
+                }
+            }
         }
+        i += 1;
     }
-    if let std::borrow::Cow::Owned(next) = unclosed_tail_re.replace(&stripped, " ") {
-        stripped = std::borrow::Cow::Owned(next);
-    }
-    let with_breaks = block_re.replace_all(&stripped, "\n");
-    let no_tags = tag_re.replace_all(&with_breaks, " ");
-    let decoded = html_escape::decode_html_entities(&no_tags);
+    len
+}
+
+fn is_block_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "br"
+            | "li"
+            | "tr"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "section"
+            | "article"
+            | "blockquote"
+            | "pre"
+    )
+}
+
+/// Single-pass streaming HTML-to-readable-text extractor (O(max_chars) heap, zero full-doc regexes).
+pub fn html_to_readable_text(html: &str, max_chars: usize) -> (String, String) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    let mut raw_title = String::new();
+    let mut has_title = false;
+    let mut in_title = false;
+    let mut skip_tag: Option<(&'static str, usize)> = None;
 
     let mut excerpt = String::with_capacity(max_chars.min(2048));
     let mut chars_written = 0usize;
-    if max_chars > 0 {
-        for line in decoded.lines() {
-            let mut wrote_word = false;
-            for word in line.split_whitespace() {
-                if !wrote_word {
-                    if chars_written > 0 {
-                        if chars_written >= max_chars {
-                            break;
-                        }
-                        excerpt.push('\n');
-                        chars_written += 1;
-                    }
-                    wrote_word = true;
-                } else {
-                    if chars_written >= max_chars {
-                        break;
-                    }
+    let mut need_newline = false;
+    let mut need_space = false;
+
+    let push_decoded_excerpt = |segment: &str,
+                                excerpt: &mut String,
+                                chars_written: &mut usize,
+                                need_newline: &mut bool,
+                                need_space: &mut bool| {
+        if max_chars == 0 || *chars_written >= max_chars || segment.is_empty() {
+            return;
+        }
+        let decoded = html_escape::decode_html_entities(segment);
+        for word in decoded.split_whitespace() {
+            if *chars_written >= max_chars {
+                break;
+            }
+            if *chars_written > 0 {
+                if *need_newline {
+                    excerpt.push('\n');
+                    *chars_written += 1;
+                } else if *need_space {
                     excerpt.push(' ');
-                    chars_written += 1;
-                }
-                for ch in word.chars() {
-                    if chars_written >= max_chars {
-                        break;
-                    }
-                    excerpt.push(ch);
-                    chars_written += 1;
-                }
-                if chars_written >= max_chars {
-                    break;
+                    *chars_written += 1;
                 }
             }
-            if chars_written >= max_chars {
+            *need_newline = false;
+            *need_space = true;
+            for ch in word.chars() {
+                if *chars_written >= max_chars {
+                    break;
+                }
+                excerpt.push(ch);
+                *chars_written += 1;
+            }
+        }
+    };
+
+    while pos < len {
+        if has_title && chars_written >= max_chars {
+            break;
+        }
+        if bytes[pos] == b'<' {
+            // HTML comments `<!-- ... -->`
+            if bytes[pos..].starts_with(b"<!--") {
+                if let Some(rel) = html[pos + 4..].find("-->") {
+                    pos = pos + 4 + rel + 3;
+                    continue;
+                }
                 break;
+            }
+            let Some(rel_end) = bytes[pos + 1..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            let tag_inner = html[pos + 1..pos + 1 + rel_end].trim();
+            pos = pos + 1 + rel_end + 1;
+
+            let is_closing = tag_inner.starts_with('/');
+            let self_closing = !is_closing && tag_inner.ends_with('/');
+            let name_start = if is_closing {
+                tag_inner[1..].trim_start()
+            } else {
+                tag_inner
+            };
+            let name_len = name_start
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
+            if name_len == 0 {
+                continue;
+            }
+            let mut tag_buf = [0u8; 16];
+            if name_len > tag_buf.len() {
+                continue;
+            }
+            for (i, b) in name_start.as_bytes()[..name_len].iter().enumerate() {
+                tag_buf[i] = b.to_ascii_lowercase();
+            }
+            let tag = std::str::from_utf8(&tag_buf[..name_len]).unwrap_or("");
+
+            // HTML5 raw-text elements (`<script>`, `<style>`) cannot contain child tags or comments;
+            // scan directly to their matching closing tag even when nested inside another skip tag
+            // (e.g. `<nav><script>if (a < b) { f('</nav>'); }</script></nav>`).
+            if !is_closing && !self_closing && (tag == "script" || tag == "style") {
+                pos = skip_raw_text_element(bytes, pos, tag.as_bytes());
+                continue;
+            }
+
+            if let Some((skip_name, ref mut depth)) = skip_tag {
+                if tag == skip_name {
+                    if is_closing {
+                        if *depth <= 1 {
+                            skip_tag = None;
+                        } else {
+                            *depth -= 1;
+                        }
+                    } else if !self_closing {
+                        *depth += 1;
+                    }
+                }
+                continue;
+            }
+
+            if tag == "title" {
+                if is_closing {
+                    if in_title {
+                        in_title = false;
+                        has_title = true;
+                    }
+                } else if !self_closing && !has_title {
+                    in_title = true;
+                }
+                continue;
+            }
+            if !is_closing && !self_closing && is_noise_html_tag(tag) {
+                let static_name = match tag {
+                    "noscript" => "noscript",
+                    "svg" => "svg",
+                    "iframe" => "iframe",
+                    "nav" => "nav",
+                    "footer" => "footer",
+                    _ => "aside",
+                };
+                skip_tag = Some((static_name, 1));
+                continue;
+            }
+            if is_block_html_tag(tag) {
+                if chars_written > 0 {
+                    need_newline = true;
+                }
+            } else if chars_written > 0 {
+                need_space = true;
+            }
+        } else {
+            let next_lt = bytes[pos..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map(|rel| pos + rel)
+                .unwrap_or(len);
+            let seg = &html[pos..next_lt];
+            pos = next_lt;
+
+            if skip_tag.is_some() {
+                continue;
+            }
+            if in_title {
+                if raw_title.len() < 1024 {
+                    raw_title.push_str(seg);
+                }
+                // Keep parity with legacy extractor: <title> text also appears before body if excerpt isn't full
+                push_decoded_excerpt(
+                    seg,
+                    &mut excerpt,
+                    &mut chars_written,
+                    &mut need_newline,
+                    &mut need_space,
+                );
+            } else {
+                push_decoded_excerpt(
+                    seg,
+                    &mut excerpt,
+                    &mut chars_written,
+                    &mut need_newline,
+                    &mut need_space,
+                );
             }
         }
     }
+
+    let title_decoded = html_escape::decode_html_entities(&raw_title);
+    let title = truncate_chars(&collapse_whitespace(&title_decoded), 120);
     (title, excerpt)
 }
 

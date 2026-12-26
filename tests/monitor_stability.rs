@@ -601,3 +601,222 @@ async fn test_qq_url_rejection_fallback_works_even_in_omit_mode_and_quiet_hours_
     assert_eq!(sum_a.dry_run_sent, 1);
     assert_eq!(store.count_pending_pushes().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn test_bilingual_reset_translation_and_original_url_fallback() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tinyrobots::formatter::{
+        defang_urls_for_qq, event_original_post_url, needs_zh_translation,
+    };
+    use tinyrobots::store::providers::ProviderInput;
+
+    // 1. Language detection heuristic
+    assert!(needs_zh_translation(
+        "How about I reset every single day for a few days."
+    ));
+    assert!(needs_zh_translation(
+        "Reset lands before 1pm PST today.（备注：已确认）"
+    ));
+    assert!(!needs_zh_translation("Antigravity 重置 Gemini 配额"));
+    assert!(!needs_zh_translation("Antigravity Gemini 3 Pro 额度重置"));
+    assert!(!needs_zh_translation("Codex 额度重置动态"));
+
+    // 2. Defanging preserves versions while neutralizing domains
+    assert_eq!(
+        defang_urls_for_qq(
+            "参考：https://x.com/thsottiaux/status/2136713824992731588 (GPT-6.3)"
+        ),
+        "参考：x[.]com/thsottiaux/status/2136713824992731588 (GPT-6.3)"
+    );
+
+    // 3. End-to-end flush_push_queue: 1 LLM translation shared across 2 targets + original URL
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let qq_sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reject_raw_first = Arc::new(AtomicUsize::new(1));
+
+    let lc = llm_calls.clone();
+    let qs = qq_sent.clone();
+    let rr = reject_raw_first.clone();
+    let app = Router::new()
+        .route(
+            "/token",
+            post(|| async { Json(json!({"access_token": "tok_bi", "expires_in": 7200})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let lc = lc.clone();
+                async move {
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "model": "gpt-test",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "{\"title_zh\":\"不如我这几天每天都重置一次吧。\",\"summary_zh\":\"不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。\"}"
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v2/users/{oid}/messages",
+            post(move |Json(body): Json<Value>| {
+                let qs = qs.clone();
+                let rr = rr.clone();
+                async move {
+                    let content = body
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    qs.lock().unwrap().push(content.clone());
+                    // Reject the very first raw https:// URL call with 40054005 to prove defang fallback
+                    if content.contains("https://") && rr.load(Ordering::SeqCst) > 0 {
+                        rr.fetch_sub(1, Ordering::SeqCst);
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"code": 40054005, "message": "not allow url"})),
+                        )
+                    } else {
+                        (StatusCode::OK, Json(json!({"id": "ok_bi"})))
+                    }
+                }
+            }),
+        );
+    let base = spawn_mock_server(app).await;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_config(&tmp, vec![], format!("{base}/token"));
+    cfg.qq.dry_run = false;
+    cfg.qq.app_id = "1001".into();
+    cfg.qq.client_secret = "sec".into();
+    cfg.qq.url_mode = "raw".into();
+    cfg.qq.fallback_without_url = true;
+
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    store
+        .create_provider(&ProviderInput {
+            name: "MockLLM".into(),
+            protocol: "openai".into(),
+            base_url: format!("{base}/v1"),
+            api_key: Some("sk-test".into()),
+            clear_api_key: false,
+            model: "gpt-test".into(),
+            models: vec!["gpt-test".into()],
+            extra_headers: HashMap::new(),
+            use_proxy: false,
+            set_active: Some(true),
+            thinking_enabled: Some(false),
+            thinking_effort: Some("medium".into()),
+            model_thinking: None,
+        })
+        .unwrap();
+
+    let hc = Client::builder().no_proxy().build().unwrap();
+    let qq = Arc::new(QQBotClient::with_client(
+        cfg.qq.clone(),
+        cfg.app.timezone.clone(),
+        hc.clone(),
+        Some(base.clone()),
+    ));
+    let weather = Arc::new(tinyrobots::weather::WeatherClient::new(hc.clone()));
+    let remote_memes = Arc::new(tinyrobots::meme_sources::RemoteMemeClient::new(hc.clone()));
+    let llm = Arc::new(tinyrobots::llm::LLMClient::with_clients(
+        "",
+        hc.clone(),
+        hc.clone(),
+        None,
+        None,
+    ));
+    let chat_svc = Arc::new(tinyrobots::llm::chat::ChatService::with_http_clients(
+        store.clone(),
+        llm,
+        Some(remote_memes.clone()),
+        hc.clone(),
+        hc.clone(),
+        cfg.app.timezone.clone(),
+    ));
+    let svc = MonitorService::with_components(
+        cfg,
+        store.clone(),
+        hc,
+        qq,
+        weather,
+        remote_memes,
+        chat_svc,
+    );
+
+    let ev = ResetEvent {
+        fingerprint: "resetbeacon_codex:bi1".into(),
+        source_name: "resetbeacon_codex".into(),
+        source_label: "Reset Beacon (Codex 专源)".into(),
+        tier: Tier::Official,
+        product: Product::Codex,
+        title: "How about I reset every single day for a few days.".into(),
+        summary: "How about I reset every single day for a few days. Also, merry Christmas Chubby. https://t.co/abc123".into(),
+        published_at: Utc::now(),
+        url: "https://resetbeacon.com/evidence/83c25ef0/".into(),
+        original_url: "https://x.com/thsottiaux/status/2136713824992731588".into(),
+        canonical_url: "https://x.com/thsottiaux/status/2136713824992731588".into(),
+        tweet_id: Some("2136713824992731588".into()),
+        author: "@thsottiaux".into(),
+        event_kind: "intent".into(),
+        scope: "全量额度".into(),
+        confidence: Confidence::High,
+        attribution: "Reset Beacon".into(),
+        published_is_fallback: false,
+        match_reasons: vec!["dedicated_tracker".into()],
+        extra: Map::new(),
+    };
+    assert_eq!(
+        event_original_post_url(&ev).as_deref(),
+        Some("https://x.com/thsottiaux/status/2136713824992731588")
+    );
+
+    let t1 = PushTarget::new(TargetType::C2c, "U1", "subscriber");
+    let t2 = PushTarget::new(TargetType::C2c, "U2", "subscriber");
+    store
+        .save_event_and_enqueue(&ev, &[t1, t2], Some(Utc::now()))
+        .unwrap();
+
+    let mut summary = tinyrobots::models::PollSummary::default();
+    svc.flush_push_queue(&mut summary, false, Utc::now()).await;
+    assert_eq!(summary.sent, 2);
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        1,
+        "must translate once per unique fingerprint across all targets"
+    );
+
+    let sent = qq_sent.lock().unwrap().clone();
+    // Target 1: attempt 1 (raw URL -> rejected 40054005) + attempt 2 (defanged URL -> OK)
+    // Target 2: attempt 1 (raw URL -> OK)
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].contains("标题：不如我这几天每天都重置一次吧。"));
+    assert!(sent[0].contains("（原文：How about I reset every single day for a few days.）"));
+    assert!(sent[0].contains("摘要：不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。"));
+    assert!(sent[0].contains("（原文：How about I reset every single day for a few days. Also, merry Christmas Chubby.）"));
+    assert!(!sent[0].contains("t.co/abc123"));
+    assert!(sent[0].contains("参考：https://x.com/thsottiaux/status/2136713824992731588"));
+    assert!(!sent[0].contains("resetbeacon.com"));
+    assert!(sent[1].contains("参考：x[.]com/thsottiaux/status/2136713824992731588"));
+    assert!(sent[2].contains("参考：https://x.com/thsottiaux/status/2136713824992731588"));
+
+    // Verify translation was persisted into SQLite seen_events.extra_json
+    let stored = store.get_latest_events(None, 5, false).unwrap();
+    let saved = stored
+        .iter()
+        .find(|e| e.fingerprint == "resetbeacon_codex:bi1")
+        .expect("saved event");
+    assert_eq!(
+        saved.extra.get("title_zh").and_then(|v| v.as_str()),
+        Some("不如我这几天每天都重置一次吧。")
+    );
+    assert_eq!(
+        saved.extra.get("summary_zh").and_then(|v| v.as_str()),
+        Some("不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。")
+    );
+}

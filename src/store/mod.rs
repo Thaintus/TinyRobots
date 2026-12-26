@@ -141,14 +141,14 @@ impl Store {
 
         let conn = Connection::open(&db_path)?;
         conn.busy_timeout(Duration::from_secs(15))?;
-        conn.set_prepared_statement_cache_capacity(64);
+        conn.set_prepared_statement_cache_capacity(96);
         conn.execute_batch(
             "
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA foreign_keys=ON;
-            PRAGMA cache_size=-4096;
-            PRAGMA temp_store=MEMORY;
+            PRAGMA cache_size=-2048;
+            PRAGMA temp_store=DEFAULT;
             PRAGMA mmap_size=0;
             PRAGMA wal_autocheckpoint=512;
             PRAGMA journal_size_limit=2097152;
@@ -337,7 +337,7 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS idx_llm_usage_provider_time ON llm_usage_logs(provider_id, created_at);
-            CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_logs(created_at);
+            DROP INDEX IF EXISTS idx_llm_usage_created;
             CREATE INDEX IF NOT EXISTS idx_llm_usage_created_tokens ON llm_usage_logs(created_at, total_tokens);
 
             CREATE TABLE IF NOT EXISTS user_memories (
@@ -877,7 +877,7 @@ impl Store {
         tz_name: &str,
         now: Option<DateTime<Utc>>,
     ) -> StoreResult<DailyState> {
-        let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = crate::models::collapse_whitespace(text);
         let clean = truncate_chars(collapsed.trim(), 180);
         if clean.is_empty() {
             return self.get_or_create_daily_state(tz_name, now, true);
