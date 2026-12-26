@@ -86,6 +86,8 @@ fn make_provider(protocol: &str, base_url: &str, model: &str, api_key: &str) -> 
         thinking_effort: "medium".to_string(),
         model_thinking: HashMap::new(),
         last_quota: None,
+        fallback_enabled: true,
+        priority: 100,
     }
 }
 

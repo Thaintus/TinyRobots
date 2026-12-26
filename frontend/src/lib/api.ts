@@ -1,10 +1,13 @@
 import type {
   AuthMeResponse,
+  BackupItem,
+  BookmarkItem,
   BqbCategory,
   ChatMessageItem,
   ChatSessionItem,
   ChatSettingsBundle,
   ChatSettingsPublic,
+  CustomToolItem,
   DailyState,
   MemePublic,
   MemeStats,
@@ -14,6 +17,7 @@ import type {
   ProviderPublic,
   ProviderTestResult,
   QuotaInfo,
+  ReminderItem,
   RemoteMemeItem,
   SessionFamiliarity,
   SourceTestResult,
@@ -110,6 +114,15 @@ export const updateProvider = (id: number, payload: Record<string, unknown>) =>
 
 export const patchProviderThinking = (id: number, payload: Record<string, unknown>) =>
   apiRequest<{ provider: ProviderPublic }>(`/api/providers/${id}/thinking`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+
+export const patchProviderFailover = (
+  id: number,
+  payload: { fallback_enabled?: boolean; priority?: number }
+) =>
+  apiRequest<{ provider: ProviderPublic }>(`/api/providers/${id}/failover`, {
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
@@ -290,6 +303,12 @@ export const compactMemories = (session_key: string) =>
     body: JSON.stringify({ session_key }),
   });
 
+export const reflectMemories = (session_key: string) =>
+  apiRequest<Record<string, unknown>>('/api/chat/memories/reflect', {
+    method: 'POST',
+    body: JSON.stringify({ session_key }),
+  });
+
 export const saveSessionNotes = (payload: {
   session_key: string;
   persona_note?: string;
@@ -297,11 +316,48 @@ export const saveSessionNotes = (payload: {
   reset_summary_cursor?: boolean;
   affinity?: number;
   checkin_enabled?: boolean;
+  mood?: string;
+  slang?: string[];
 }) =>
   apiRequest<{ ok: boolean; notes: Record<string, unknown> }>('/api/chat/memories/notes', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
+
+// -------------------- Bookmarks & Custom Webhook Tools --------------------
+
+export const fetchBookmarks = (session_key?: string, q?: string, signal?: AbortSignal) => {
+  const sp = new URLSearchParams();
+  if (session_key) sp.set('session_key', session_key);
+  if (q) sp.set('q', q);
+  const qs = sp.toString();
+  return apiRequest<{ bookmarks: BookmarkItem[] }>(`/api/chat/bookmarks${qs ? `?${qs}` : ''}`, {
+    signal,
+  });
+};
+
+export const deleteBookmark = (id: number) =>
+  apiRequest<{ ok: boolean }>(`/api/chat/bookmarks/${id}`, { method: 'DELETE' });
+
+export const fetchCustomTools = () =>
+  apiRequest<{ tools: CustomToolItem[] }>('/api/chat/tools');
+
+export const saveCustomTool = (payload: {
+  name: string;
+  description: string;
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  params_schema?: Record<string, unknown>;
+  enabled?: boolean;
+}) =>
+  apiRequest<{ ok: boolean; tool: CustomToolItem }>('/api/chat/tools', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const deleteCustomTool = (id: number) =>
+  apiRequest<{ ok: boolean }>(`/api/chat/tools/${id}`, { method: 'DELETE' });
 
 // -------------------- Memes --------------------
 
@@ -452,3 +508,54 @@ export const testWeatherSub = (session_key: string, send = true) =>
     '/api/weather/subscriptions/test',
     { method: 'POST', body: JSON.stringify({ session_key, send }) }
   );
+
+export const createMonitorSource = (payload: {
+  name: string;
+  label: string;
+  source_type: string;
+  tier: string;
+  url: string;
+  enabled: boolean;
+  interval_seconds: number;
+  options?: Record<string, unknown>;
+}) =>
+  apiRequest<{ ok: boolean }>('/api/monitor/sources', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+export const updateMonitorSource = (
+  name: string,
+  payload: {
+    label: string;
+    source_type: string;
+    tier: string;
+    url: string;
+    enabled: boolean;
+    interval_seconds: number;
+    options?: Record<string, unknown>;
+  }
+) =>
+  apiRequest<{ ok: boolean }>(`/api/monitor/sources/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+
+export const deleteMonitorSource = (name: string) =>
+  apiRequest<{ ok: boolean }>(`/api/monitor/sources/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
+
+export const createBackup = () =>
+  apiRequest<{ ok: boolean; backup: BackupItem; backups: BackupItem[] }>('/api/monitor/backups', {
+    method: 'POST',
+  });
+
+export const createReminder = (session_key: string, spec: string) =>
+  apiRequest<{ ok: boolean; reminder: ReminderItem }>('/api/reminders', {
+    method: 'POST',
+    body: JSON.stringify({ session_key, spec }),
+  });
+
+export const deleteReminder = (id: number) =>
+  apiRequest<{ ok: boolean }>(`/api/reminders/${id}`, { method: 'DELETE' });

@@ -4,9 +4,12 @@
   import Switch from './ui/Switch.svelte';
   import {
     clearPlayground,
+    deleteCustomTool,
+    fetchCustomTools,
     fetchPlayground,
     isAbortError,
     saveChatSettings,
+    saveCustomTool,
     sendPlayground,
     updateDailyState,
   } from '../lib/api';
@@ -15,6 +18,7 @@
   import type {
     ChatSettingsBundle,
     ChatSettingsPublic,
+    CustomToolItem,
     DailyState,
     PlaygroundMessage,
     ProviderPublic,
@@ -69,10 +73,39 @@
     'image_gen_enabled',
     'image_model',
     'daily_image_limit',
+    'failover_enabled',
+    'tool_calling_enabled',
+    'typing_delay_enabled',
+    'proactive_daily_limit',
+    'embedding_provider_id',
+    'embedding_model',
+    'night_reflection_enabled',
+    'voice_stt_enabled',
+    'stt_model',
+    'voice_tts_enabled',
+    'tts_model',
+    'tts_voice',
   ];
-  let form = $state<ChatSettingsPublic>(untrack(() => ({ ...settings })));
+  function normalizeSettings(s: ChatSettingsPublic): ChatSettingsPublic {
+    return {
+      ...s,
+      failover_enabled: s.failover_enabled ?? true,
+      tool_calling_enabled: s.tool_calling_enabled ?? true,
+      typing_delay_enabled: s.typing_delay_enabled ?? true,
+      proactive_daily_limit: s.proactive_daily_limit ?? 4,
+      embedding_provider_id: s.embedding_provider_id ?? null,
+      embedding_model: s.embedding_model ?? '',
+      night_reflection_enabled: s.night_reflection_enabled ?? true,
+      voice_stt_enabled: s.voice_stt_enabled ?? false,
+      stt_model: s.stt_model ?? '',
+      voice_tts_enabled: s.voice_tts_enabled ?? false,
+      tts_model: s.tts_model ?? '',
+      tts_voice: s.tts_voice ?? '',
+    };
+  }
+  let form = $state<ChatSettingsPublic>(untrack(() => normalizeSettings(settings)));
   let lastSettingsStamp = untrack(() => settings.updated_at);
-  let baseSettings = $state<ChatSettingsPublic>(untrack(() => ({ ...settings })));
+  let baseSettings = $state<ChatSettingsPublic>(untrack(() => normalizeSettings(settings)));
   const formDirty = $derived(
     SETTINGS_COMPARE_KEYS.some((k) => form[k] !== baseSettings[k])
   );
@@ -84,6 +117,62 @@
 
   let saving = $state(false);
   let dailySaving = $state(false);
+
+  // Custom Webhook Tools state (Item 2)
+  let customTools = $state<CustomToolItem[]>([]);
+  let toolName = $state('');
+  let toolDesc = $state('');
+  let toolMethod = $state<'GET' | 'POST'>('GET');
+  let toolUrl = $state('');
+  let toolSaving = $state(false);
+
+  async function loadCustomTools() {
+    try {
+      const res = await fetchCustomTools();
+      if (!destroyed) customTools = res.tools;
+    } catch {
+      // silent non-critical load
+    }
+  }
+
+  $effect(() => {
+    void loadCustomTools();
+  });
+
+  async function handleAddCustomTool(ev: SubmitEvent) {
+    ev.preventDefault();
+    if (!toolName.trim() || !toolDesc.trim() || !toolUrl.trim()) return;
+    toolSaving = true;
+    try {
+      await saveCustomTool({
+        name: toolName.trim(),
+        description: toolDesc.trim(),
+        method: toolMethod,
+        url: toolUrl.trim(),
+        enabled: true,
+      });
+      toolName = '';
+      toolDesc = '';
+      toolUrl = '';
+      toast.success('自定义 Webhook 工具已保存');
+      await loadCustomTools();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存工具失败');
+    } finally {
+      toolSaving = false;
+    }
+  }
+
+  async function handleDeleteCustomTool(t: CustomToolItem) {
+    if (!confirm(`确定删除自定义工具「${t.name}」吗？`)) return;
+    try {
+      await deleteCustomTool(t.id);
+      toast.success(`已删除工具 ${t.name}`);
+      await loadCustomTools();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除工具失败');
+    }
+  }
 
   // Playground state
   let pgSeq = 0;
@@ -110,16 +199,17 @@
   $effect(() => {
     const stamp = settings.updated_at;
     if (!formDirty && stamp !== lastSettingsStamp) {
-      form = { ...settings };
-      baseSettings = { ...settings };
+      form = normalizeSettings(settings);
+      baseSettings = normalizeSettings(settings);
       lastSettingsStamp = stamp;
     }
   });
 
   $effect(() => {
     const serverMemPid = settings.memory_provider_id;
+    const serverEmbPid = settings.embedding_provider_id ?? null;
     const validIds = new Set(providers.map((p) => p.id));
-    const canValidate = serverMemPid === null || providers.length > 0;
+    const canValidate = (serverMemPid === null && serverEmbPid === null) || providers.length > 0;
     if (!canValidate) return;
     untrack(() => {
       if (
@@ -130,6 +220,15 @@
       }
       if (form.memory_provider_id != null && !validIds.has(form.memory_provider_id)) {
         form = { ...form, memory_provider_id: null };
+      }
+      if (
+        baseSettings.embedding_provider_id != null &&
+        !validIds.has(baseSettings.embedding_provider_id)
+      ) {
+        baseSettings = { ...baseSettings, embedding_provider_id: null };
+      }
+      if (form.embedding_provider_id != null && !validIds.has(form.embedding_provider_id)) {
+        form = { ...form, embedding_provider_id: null };
       }
     });
   });
@@ -236,10 +335,23 @@
         image_gen_enabled: form.image_gen_enabled,
         image_model: form.image_model,
         daily_image_limit: toInt(form.daily_image_limit, settings.daily_image_limit),
+        failover_enabled: form.failover_enabled,
+        tool_calling_enabled: form.tool_calling_enabled,
+        typing_delay_enabled: form.typing_delay_enabled,
+        proactive_daily_limit: toInt(form.proactive_daily_limit, settings.proactive_daily_limit),
+        embedding_provider_id: form.embedding_provider_id,
+        embedding_model: form.embedding_model,
+        night_reflection_enabled: form.night_reflection_enabled,
+        voice_stt_enabled: form.voice_stt_enabled,
+        stt_model: form.stt_model,
+        voice_tts_enabled: form.voice_tts_enabled,
+        tts_model: form.tts_model,
+        tts_voice: form.tts_voice,
       });
       if (destroyed) return;
-      form = { ...res.settings };
-      baseSettings = { ...res.settings };
+      const norm = normalizeSettings(res.settings);
+      form = norm;
+      baseSettings = { ...norm };
       lastSettingsStamp = res.settings.updated_at;
       toast.success('聊天设置已保存');
       if (onbundleUpdated) {
@@ -511,6 +623,22 @@
             <span class="text-xs text-[var(--text-secondary)]">启用 AI 画图 / 改图</span>
             <Switch bind:checked={form.image_gen_enabled} label="启用画图改图" />
           </div>
+          <div class="ui-well flex items-center justify-between px-3 py-2">
+            <span class="text-xs text-[var(--text-secondary)]">拟人打字节奏（气泡停顿）</span>
+            <Switch bind:checked={form.typing_delay_enabled} label="拟人打字节奏" />
+          </div>
+          <div class="ui-well flex items-center justify-between px-3 py-2">
+            <span class="text-xs text-[var(--text-secondary)]">原生工具调用（天气/提醒/搜网/收藏）</span>
+            <Switch bind:checked={form.tool_calling_enabled} label="原生工具调用" />
+          </div>
+          <div class="ui-well flex items-center justify-between px-3 py-2">
+            <span class="text-xs text-[var(--text-secondary)]">主备模型自动故障转移</span>
+            <Switch bind:checked={form.failover_enabled} label="主备模型自动故障转移" />
+          </div>
+          <div class="ui-well flex items-center justify-between px-3 py-2">
+            <span class="text-xs text-[var(--text-secondary)]">夜间反思（Sleep-Time Compute）</span>
+            <Switch bind:checked={form.night_reflection_enabled} label="夜间记忆反思" />
+          </div>
         </div>
 
         <!-- Daily State Box -->
@@ -667,18 +795,33 @@
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
-          <div class="flex items-center gap-2">
-            <label for="cfg-tlim" class="text-xs text-[var(--text-muted)]">
-              全服日 Token 熔断 (0=不限)
-            </label>
-            <input
-              id="cfg-tlim"
-              type="number"
-              min="0"
-              step="10000"
-              bind:value={form.daily_token_limit}
-              class="ui-input w-36 px-2.5 py-1.5 text-sm"
-            />
+          <div class="flex flex-wrap items-center gap-3">
+            <div class="flex items-center gap-2">
+              <label for="cfg-tlim" class="text-xs text-[var(--text-muted)]">
+                全服日 Token 熔断 (0=不限)
+              </label>
+              <input
+                id="cfg-tlim"
+                type="number"
+                min="0"
+                step="10000"
+                bind:value={form.daily_token_limit}
+                class="ui-input w-32 px-2.5 py-1.5 text-sm"
+              />
+            </div>
+            <div class="flex items-center gap-2" title="按优先级（重置 > 提醒 > 天气 > 惦记）控制每个会话每日主动推送条数，0=不限">
+              <label for="cfg-plim" class="text-xs text-[var(--text-muted)]">
+                主动推送日配额
+              </label>
+              <input
+                id="cfg-plim"
+                type="number"
+                min="0"
+                max="50"
+                bind:value={form.proactive_daily_limit}
+                class="ui-input w-20 px-2.5 py-1.5 text-sm"
+              />
+            </div>
           </div>
           <button
             type="button"
@@ -691,6 +834,170 @@
             {/if}
             <span>{saving ? '保存中…' : formDirty ? '保存未提交的更改' : '保存全部聊天设置'}</span>
           </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Embeddings, Voice (STT/TTS) & Custom Webhook Tools -->
+    <section class="ui-panel p-5">
+      <div class="mb-3.5">
+        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          向量语义召回、语音交互与自定义工具
+        </h2>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+          均按需启用，未填写 Embedding 模型或关闭语音时零额外开销
+        </p>
+      </div>
+
+      <div class="space-y-4">
+        <!-- Lightweight Embedding Vector Recall -->
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <span class="mb-1 block text-xs text-[var(--text-muted)]">Embedding 向量供应商</span>
+            <CustomSelect
+              options={memProviderOptions}
+              value={form.embedding_provider_id ? String(form.embedding_provider_id) : ''}
+              onchange={(v) => {
+                form.embedding_provider_id = v ? Number(v) : null;
+              }}
+            />
+          </div>
+          <div>
+            <label for="cfg-emb-model" class="mb-1 block text-xs text-[var(--text-muted)]">
+              Embedding 模型（留空关闭向量 RRF）
+            </label>
+            <input
+              id="cfg-emb-model"
+              type="text"
+              bind:value={form.embedding_model}
+              placeholder="如 text-embedding-3-small / text-embedding-004"
+              class="ui-input w-full px-2.5 py-2 font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <!-- Voice STT / TTS -->
+        <div class="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3.5 sm:grid-cols-2">
+          <div class="ui-well space-y-2 p-3">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-medium text-[var(--text-primary)]">语音听写 (STT)</span>
+              <Switch bind:checked={form.voice_stt_enabled} label="启用 QQ 语音听写" />
+            </div>
+            <input
+              type="text"
+              bind:value={form.stt_model}
+              aria-label="STT 转写模型"
+              placeholder="gpt-4o-mini-transcribe / whisper-1"
+              class="ui-input w-full bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs"
+            />
+          </div>
+          <div class="ui-well space-y-2 p-3">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-medium text-[var(--text-primary)]">按需语音回复 (TTS)</span>
+              <Switch bind:checked={form.voice_tts_enabled} label="启用按需 TTS 语音回复" />
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                bind:value={form.tts_model}
+                aria-label="TTS 语音模型"
+                placeholder="gpt-4o-mini-tts"
+                class="ui-input w-full bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-xs"
+              />
+              <input
+                type="text"
+                bind:value={form.tts_voice}
+                aria-label="TTS 音色"
+                placeholder="alloy"
+                class="ui-input w-full bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-xs"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-1">
+          {#if formDirty}
+            <span class="text-[11px] text-[var(--tone-amber-text)]">上方向量/语音配置有未保存更改</span>
+          {/if}
+          <button
+            type="button"
+            disabled={saving}
+            onclick={handleSaveSettings}
+            class="ui-btn-primary px-3.5 py-1.5 text-xs"
+          >
+            {saving ? '保存中…' : '保存聊天配置'}
+          </button>
+        </div>
+
+        <!-- Custom Webhook Tools -->
+        <div class="space-y-2.5 border-t border-[var(--border-subtle)] pt-3.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-[var(--text-secondary)]">
+              自定义 HTTP Webhook 工具 ({customTools.length})
+            </span>
+            <span class="text-[11px] text-[var(--text-faint)]">供模型原生 Tool Calling 按需调用（带 SSRF 防护）</span>
+          </div>
+          {#if customTools.length > 0}
+            <div class="space-y-1.5">
+              {#each customTools as t (t.id)}
+                <div class="ui-well flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-mono font-semibold text-[var(--accent-text)]">{t.name}</span>
+                      <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[10px]">{t.method}</span>
+                      <span class="truncate text-[var(--text-secondary)]">{t.description}</span>
+                    </div>
+                    <div class="mt-0.5 truncate font-mono text-[10px] text-[var(--text-faint)]">{t.url}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onclick={() => handleDeleteCustomTool(t)}
+                    class="ui-btn-danger shrink-0 px-2 py-0.5 text-[11px]"
+                  >
+                    删除
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          <form onsubmit={handleAddCustomTool} class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <input
+              type="text"
+              bind:value={toolName}
+              placeholder="工具名 (如 check_vps)"
+              class="ui-input px-2.5 py-1.5 font-mono text-xs sm:col-span-3"
+            />
+            <div class="sm:col-span-2">
+              <CustomSelect
+                size="sm"
+                options={[
+                  { value: 'GET', label: 'GET' },
+                  { value: 'POST', label: 'POST' },
+                ]}
+                value={toolMethod}
+                onchange={(v) => (toolMethod = v as 'GET' | 'POST')}
+              />
+            </div>
+            <input
+              type="text"
+              bind:value={toolUrl}
+              placeholder="https://api.example.com/status"
+              class="ui-input px-2.5 py-1.5 font-mono text-xs sm:col-span-7"
+            />
+            <input
+              type="text"
+              bind:value={toolDesc}
+              placeholder="工具用途说明（模型据此判断何时调用）"
+              class="ui-input px-2.5 py-1.5 text-xs sm:col-span-9"
+            />
+            <button
+              type="submit"
+              disabled={toolSaving || !toolName.trim() || !toolDesc.trim() || !toolUrl.trim()}
+              class="ui-btn-accent-soft px-3 py-1.5 text-xs sm:col-span-3"
+            >
+              {toolSaving ? '添加中…' : '+ 添加工具'}
+            </button>
+          </form>
         </div>
       </div>
     </section>

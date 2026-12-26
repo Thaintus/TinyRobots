@@ -4,6 +4,11 @@
   import Modal from './ui/Modal.svelte';
   import Switch from './ui/Switch.svelte';
   import {
+    createBackup,
+    createMonitorSource,
+    createReminder,
+    deleteMonitorSource,
+    deleteReminder,
     deleteWeatherSub,
     saveMonitorSourcesOrder,
     testMonitorSource,
@@ -11,9 +16,10 @@
     toggleMonitorSource,
     triggerMonitorCheck,
     triggerTestPush,
+    updateMonitorSource,
     updateWeatherSub,
   } from '../lib/api';
-  import { safeExternalUrl, shortId } from '../lib/format';
+  import { formatBytes, safeExternalUrl, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type {
     MonitorOverview,
@@ -37,6 +43,132 @@
   let testingSourceName = $state<string | null>(null);
   let sourceBusy = $state<Record<string, boolean>>({});
   let sourceTestModal = $state<SourceTestResult | null>(null);
+
+  // Custom Monitor Source Modal (Item 7c)
+  let customSrcOpen = $state(false);
+  let editingCustomSrcName = $state<string | null>(null);
+  let csName = $state('');
+  let csLabel = $state('');
+  let csType = $state('rss');
+  let csTier = $state<'community' | 'official'>('community');
+  let csUrl = $state('');
+  let csInterval = $state(180);
+  let csEnabled = $state(true);
+  let csSaving = $state(false);
+
+  // Reminders & Hot Backup state (Items 1 & 7b)
+  let remSession = $state('');
+  let remSpec = $state('');
+  let remSaving = $state(false);
+  let backupCreating = $state(false);
+
+  function openNewCustomSource() {
+    editingCustomSrcName = null;
+    csName = '';
+    csLabel = '';
+    csType = 'rss';
+    csTier = 'community';
+    csUrl = '';
+    csInterval = 180;
+    csEnabled = true;
+    customSrcOpen = true;
+  }
+
+  function openEditCustomSource(s: MonitorSource) {
+    editingCustomSrcName = s.name;
+    csName = s.name;
+    csLabel = s.label;
+    csType = s.type;
+    csTier = s.tier;
+    csUrl = s.url;
+    csInterval = s.interval_seconds;
+    csEnabled = s.enabled;
+    customSrcOpen = true;
+  }
+
+  async function handleSaveCustomSource() {
+    csSaving = true;
+    try {
+      const payload = {
+        label: csLabel.trim() || csName.trim(),
+        source_type: csType,
+        tier: csTier,
+        url: csUrl.trim(),
+        enabled: csEnabled,
+        interval_seconds: Math.max(30, Math.round(Number(csInterval) || 180)),
+      };
+      if (editingCustomSrcName) {
+        await updateMonitorSource(editingCustomSrcName, payload);
+        toast.success(`已更新数据源 ${editingCustomSrcName}`);
+      } else {
+        await createMonitorSource({ name: csName.trim(), ...payload });
+        toast.success(`已新增自定义数据源 ${csName.trim()}`);
+      }
+      customSrcOpen = false;
+      await onrefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存数据源失败');
+    } finally {
+      csSaving = false;
+    }
+  }
+
+  async function handleDeleteCustomSource(s: MonitorSource) {
+    if (!confirm(`确定删除自定义监控源「${s.label} (${s.name})」吗？`)) return;
+    try {
+      await deleteMonitorSource(s.name);
+      toast.success(`已删除数据源 ${s.name}`);
+      await onrefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除数据源失败');
+    }
+  }
+
+  async function handleCreateBackup() {
+    backupCreating = true;
+    try {
+      const res = await createBackup();
+      toast.success(`已生成热备：${res.backup.filename} (${formatBytes(res.backup.size_bytes)})`);
+      await onrefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '热备失败');
+    } finally {
+      backupCreating = false;
+    }
+  }
+
+  async function handleCreateReminder(ev: SubmitEvent) {
+    ev.preventDefault();
+    const sk =
+      remSession.trim() ||
+      (overview.targets[0] ? `${overview.targets[0].target_type}:${overview.targets[0].target_id}` : '');
+    if (!sk) {
+      toast.error('请先填写目标会话标识（如 c2c:xxx）或至少有一个已订阅推送对象');
+      return;
+    }
+    if (!remSpec.trim()) return;
+    remSaving = true;
+    try {
+      await createReminder(sk, remSpec.trim());
+      remSpec = '';
+      toast.success('已创建定时提醒');
+      await onrefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '创建提醒失败');
+    } finally {
+      remSaving = false;
+    }
+  }
+
+  async function handleDeleteReminder(id: number) {
+    try {
+      await deleteReminder(id);
+      toast.success(`已删除提醒 #${id}`);
+      await onrefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除提醒失败');
+    }
+  }
 
   // Long-press drag-and-drop reorder state for monitor sources
   const LONG_PRESS_MS = 280;
@@ -639,6 +771,9 @@
           >
             {s.tier === 'official' ? '权威' : '社区'}
           </span>
+          {#if s.is_custom}
+            <span class="ui-badge ui-badge-violet shrink-0 px-1.5 py-0.5 text-[10px]">自定义</span>
+          {/if}
         </div>
         <div class="mt-0.5 font-mono text-[10px] text-[var(--text-faint)]">
           {s.name} · {s.type} · 每 {s.interval_seconds}s
@@ -704,14 +839,32 @@
     {#if isOverlay}
       <span class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]">单源测试</span>
     {:else}
-      <button
-        type="button"
-        disabled={testingSourceName === s.name}
-        onclick={() => handleTestSource(s.name)}
-        class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]"
-      >
-        {testingSourceName === s.name ? '探测中…' : '单源测试'}
-      </button>
+      <div class="flex items-center gap-1">
+        {#if s.is_custom}
+          <button
+            type="button"
+            onclick={() => openEditCustomSource(s)}
+            class="ui-btn-secondary px-2 py-0.5 text-[11px]"
+          >
+            编辑
+          </button>
+          <button
+            type="button"
+            onclick={() => handleDeleteCustomSource(s)}
+            class="ui-btn-danger px-2 py-0.5 text-[11px]"
+          >
+            删
+          </button>
+        {/if}
+        <button
+          type="button"
+          disabled={testingSourceName === s.name}
+          onclick={() => handleTestSource(s.name)}
+          class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]"
+        >
+          {testingSourceName === s.name ? '探测中…' : '单源测试'}
+        </button>
+      </div>
     {/if}
   </div>
 {/snippet}
@@ -739,6 +892,14 @@
               {st}: {cnt}
             </span>
           {/each}
+          {#if overview.last_failover}
+            <span
+              class="ui-badge ui-badge-amber rounded-full px-2 py-0.5 text-[10px]"
+              title={overview.last_failover.reason}
+            >
+              最近备援：{overview.last_failover.from} → {overview.last_failover.to}
+            </span>
+          {/if}
         </div>
         <div class="flex flex-wrap gap-1.5 pt-0.5">
           {#if overview.targets.length === 0}
@@ -856,6 +1017,118 @@
     {/if}
   </section>
 
+  <!-- Scheduled Reminders & SQLite Hot Backups (Items 1 & 7b) -->
+  <div class="grid grid-cols-1 gap-5 xl:grid-cols-2">
+    <section class="ui-panel p-4">
+      <div class="mb-3">
+        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          定时提醒与个人备忘 ({(overview.reminders || []).length})
+        </h2>
+        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+          支持 QQ 聊天随口说或 /remind 设提醒，60 分钟内短时提醒自动复用被动 msg_id 零配额消耗
+        </p>
+      </div>
+      <form onsubmit={handleCreateReminder} class="mb-3 flex flex-wrap gap-2">
+        <input
+          type="text"
+          bind:value={remSession}
+          aria-label="提醒目标会话标识"
+          placeholder={overview.targets[0]
+            ? `默认 ${overview.targets[0].target_type}:${shortId(overview.targets[0].target_id)}`
+            : '会话 key（如 c2c:xxx）'}
+          class="ui-input w-44 px-2.5 py-1.5 font-mono text-xs"
+        />
+        <input
+          type="text"
+          bind:value={remSpec}
+          aria-label="提醒时间与内容"
+          placeholder="如：20分钟后 拿快递 / 每周五 17:00 写周报"
+          class="ui-input min-w-[12rem] flex-1 px-2.5 py-1.5 text-xs"
+        />
+        <button
+          type="submit"
+          disabled={remSaving || !remSpec.trim() || (!remSession.trim() && overview.targets.length === 0)}
+          class="ui-btn-accent-soft px-3 py-1.5 text-xs"
+        >
+          {remSaving ? '创建中…' : '+ 新增'}
+        </button>
+      </form>
+      {#if (overview.reminders || []).length === 0}
+        <p class="py-3 text-center text-xs text-[var(--text-faint)]">暂无待执行提醒</p>
+      {:else}
+        <div class="max-h-56 space-y-2 overflow-y-auto">
+          {#each overview.reminders || [] as r (r.id)}
+            <div class="ui-well flex items-center justify-between gap-2 px-3 py-2 text-xs">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-medium text-[var(--text-primary)]">{r.content}</span>
+                  <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[10px]">{r.repeat_label}</span>
+                  {#if r.has_passive_reply}
+                    <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[10px]">零配额被动</span>
+                  {/if}
+                </div>
+                <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  #{r.id} · {r.fire_local} · {r.label || shortId(r.session_key)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onclick={() => handleDeleteReminder(r.id)}
+                class="ui-btn-danger shrink-0 px-2 py-0.5 text-[11px]"
+              >
+                删
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    <section class="ui-panel p-4">
+      <div class="mb-3 flex items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+            数据库在线热备 ({(overview.backups || []).length} / 7)
+          </h2>
+          <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+            每日凌晨自动 SQLite VACUUM INTO 滚动保留 7 份，支持随时一键热备并下载
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={backupCreating}
+          onclick={handleCreateBackup}
+          class="ui-btn-accent-soft shrink-0 px-3 py-1.5 text-xs"
+        >
+          {backupCreating ? '热备中…' : '立即热备'}
+        </button>
+      </div>
+      {#if (overview.backups || []).length === 0}
+        <p class="py-6 text-center text-xs text-[var(--text-faint)]">
+          尚未生成热备文件，点击右上角「立即热备」即可一键打包当前完整记忆与配置
+        </p>
+      {:else}
+        <div class="max-h-56 space-y-1.5 overflow-y-auto">
+          {#each overview.backups || [] as b (b.filename)}
+            <div class="ui-well flex items-center justify-between gap-2 px-3 py-2 text-xs">
+              <div class="min-w-0">
+                <div class="truncate font-mono font-medium text-[var(--text-primary)]">{b.filename}</div>
+                <div class="text-[10px] text-[var(--text-muted)]">{formatBytes(b.size_bytes)}</div>
+              </div>
+              <a
+                href={`/api/monitor/backups/${encodeURIComponent(b.filename)}`}
+                download={b.filename}
+                class="ui-btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
+              >
+                下载
+              </a>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  </div>
+
   <!-- Monitoring Sources -->
   <section class="ui-panel p-4">
     <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
@@ -883,6 +1156,13 @@
             恢复默认排序
           </button>
         {/if}
+        <button
+          type="button"
+          onclick={openNewCustomSource}
+          class="ui-btn-accent-soft px-2.5 py-1 text-[11px]"
+        >
+          + 新增自定义源
+        </button>
       </div>
     </div>
 
@@ -1204,6 +1484,113 @@
       class="ui-btn-primary px-4 py-1.5 text-xs"
     >
       {wSaving ? '保存中…' : '保存订阅'}
+    </button>
+  {/snippet}
+</Modal>
+
+<!-- Custom Monitor Source Modal (Item 7c) -->
+<Modal
+  open={customSrcOpen}
+  title={editingCustomSrcName ? `编辑自定义数据源 · ${editingCustomSrcName}` : '新增自定义监控数据源'}
+  maxWidth="max-w-md"
+  onclose={() => (customSrcOpen = false)}
+>
+  <div class="space-y-3 text-xs">
+    {#if !editingCustomSrcName}
+      <div>
+        <label for="cs-name" class="mb-1 block font-medium text-[var(--text-secondary)]">
+          唯一标识（字母/数字/下划线）
+        </label>
+        <input
+          id="cs-name"
+          type="text"
+          bind:value={csName}
+          placeholder="如 my_rss_feed"
+          class="ui-input w-full px-3 py-1.5 font-mono text-sm"
+        />
+      </div>
+    {/if}
+    <div>
+      <label for="cs-label" class="mb-1 block font-medium text-[var(--text-secondary)]">显示名称</label>
+      <input
+        id="cs-label"
+        type="text"
+        bind:value={csLabel}
+        placeholder="如 OpenAI 官方博客 RSS"
+        class="ui-input w-full px-3 py-1.5 text-sm"
+      />
+    </div>
+    <div class="grid grid-cols-2 gap-3">
+      <div>
+        <span class="mb-1 block font-medium text-[var(--text-secondary)]">抓取器类型</span>
+        <CustomSelect
+          options={[
+            { value: 'rss', label: 'RSS / Atom' },
+            { value: 'json_api', label: 'JSON API' },
+            { value: 'v2ex', label: 'V2EX' },
+            { value: 'aihot', label: 'AIHOT' },
+            { value: 'resetbeacon', label: 'ResetBeacon' },
+            { value: 'antigravity_resets', label: 'Antigravity Resets' },
+          ]}
+          value={csType}
+          onchange={(v) => (csType = v)}
+        />
+      </div>
+      <div>
+        <span class="mb-1 block font-medium text-[var(--text-secondary)]">权威级别</span>
+        <CustomSelect
+          options={[
+            { value: 'community', label: '社区 (community)' },
+            { value: 'official', label: '权威 (official)' },
+          ]}
+          value={csTier}
+          onchange={(v) => (csTier = v as 'community' | 'official')}
+        />
+      </div>
+    </div>
+    <div>
+      <label for="cs-url" class="mb-1 block font-medium text-[var(--text-secondary)]">数据源 URL</label>
+      <input
+        id="cs-url"
+        type="text"
+        bind:value={csUrl}
+        placeholder="https://example.com/feed.xml"
+        class="ui-input w-full px-3 py-1.5 font-mono text-xs"
+      />
+    </div>
+    <div class="grid grid-cols-2 gap-3">
+      <div>
+        <label for="cs-int" class="mb-1 block font-medium text-[var(--text-secondary)]">轮询间隔 (秒)</label>
+        <input
+          id="cs-int"
+          type="number"
+          min="30"
+          max="86400"
+          bind:value={csInterval}
+          class="ui-input w-full px-3 py-1.5 text-sm"
+        />
+      </div>
+      <div class="ui-well flex items-center justify-between px-3 py-2 self-end">
+        <span class="text-[var(--text-secondary)]">启用</span>
+        <Switch bind:checked={csEnabled} label="启用数据源" />
+      </div>
+    </div>
+  </div>
+  {#snippet footer()}
+    <button
+      type="button"
+      onclick={() => (customSrcOpen = false)}
+      class="ui-btn-secondary px-3.5 py-1.5 text-xs"
+    >
+      取消
+    </button>
+    <button
+      type="button"
+      disabled={csSaving || (!editingCustomSrcName && !csName.trim()) || !csUrl.trim()}
+      onclick={handleSaveCustomSource}
+      class="ui-btn-primary px-4 py-1.5 text-xs"
+    >
+      {csSaving ? '保存中…' : '保存数据源'}
     </button>
   {/snippet}
 </Modal>

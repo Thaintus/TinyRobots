@@ -22,7 +22,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
-use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
+use tower_http::compression::predicate::{
+    DefaultPredicate, NotForContentType, Predicate, SizeAbove,
+};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tracing::{error, info, warn};
 
@@ -446,6 +448,10 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             patch(providers::patch_provider_thinking),
         )
         .route(
+            "/api/providers/{provider_id}/failover",
+            patch(providers::patch_provider_failover),
+        )
+        .route(
             "/api/providers/{provider_id}/quota",
             post(providers::fetch_provider_quota),
         )
@@ -487,6 +493,10 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             "/api/chat/memories/compact",
             post(chat::compact_chat_memories),
         )
+        .route(
+            "/api/chat/memories/reflect",
+            post(chat::reflect_chat_memories),
+        )
         .route("/api/chat/memories/notes", put(chat::put_chat_memory_notes))
         .route(
             "/api/chat/memories/{memory_id}",
@@ -498,6 +508,19 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
                 .post(chat::send_playground_message)
                 .delete(chat::clear_playground_history)
                 .layer(DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route("/api/chat/bookmarks", get(chat::list_bookmarks))
+        .route(
+            "/api/chat/bookmarks/{bookmark_id}",
+            delete(chat::delete_bookmark),
+        )
+        .route(
+            "/api/chat/tools",
+            get(chat::list_custom_tools).post(chat::upsert_custom_tool),
+        )
+        .route(
+            "/api/chat/tools/{tool_id}",
+            delete(chat::delete_custom_tool),
         )
         // Meme Library & Remote Sources
         .route(
@@ -530,15 +553,18 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
             "/api/memes/{meme_id}",
             patch(memes::patch_meme).delete(memes::remove_meme),
         )
-        // Monitor Overview & Weather Subscriptions
+        // Monitor Overview, Custom Sources, Backups, Reminders & Weather Subscriptions
         .route("/api/monitor/overview", get(monitor::monitor_overview))
+        .route("/api/monitor/sources", post(monitor::create_monitor_source))
         .route(
             "/api/monitor/sources/order",
             put(monitor::save_monitor_sources_order),
         )
         .route(
             "/api/monitor/sources/{source_name}",
-            patch(monitor::toggle_monitor_source),
+            patch(monitor::toggle_monitor_source)
+                .put(monitor::update_monitor_source)
+                .delete(monitor::delete_monitor_source),
         )
         .route(
             "/api/monitor/sources/{source_name}/test",
@@ -546,6 +572,22 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
         )
         .route("/api/monitor/check", post(monitor::monitor_check))
         .route("/api/monitor/test-push", post(monitor::monitor_test_push))
+        .route(
+            "/api/monitor/backups",
+            get(monitor::list_backups).post(monitor::create_backup),
+        )
+        .route(
+            "/api/monitor/backups/{filename}",
+            get(monitor::download_backup),
+        )
+        .route(
+            "/api/reminders",
+            get(monitor::list_reminders).post(monitor::create_reminder),
+        )
+        .route(
+            "/api/reminders/{reminder_id}",
+            delete(monitor::delete_reminder),
+        )
         .route(
             "/api/weather/subscriptions",
             get(monitor::list_weather_subs)
@@ -564,7 +606,11 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
 
     let compression = CompressionLayer::new()
         .quality(CompressionLevel::Fastest)
-        .compress_when(DefaultPredicate::new().and(SizeAbove::new(1024)));
+        .compress_when(
+            DefaultPredicate::new()
+                .and(SizeAbove::new(1024))
+                .and(NotForContentType::const_new("application/octet-stream")),
+        );
 
     router
         .layer(middleware::from_fn(csrf_origin_middleware))

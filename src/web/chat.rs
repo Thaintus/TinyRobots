@@ -6,9 +6,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::formatter::get_zone;
-use crate::media::{parse_data_url_image, ImageInput, MAX_IMAGES_PER_MESSAGE};
-use crate::models::{truncate_chars, ChatSettings, UserMemory, DEFAULT_IMAGE_MODEL};
-use crate::store::StoreError;
+use crate::media::{is_disallowed_ip_host, parse_data_url_image, ImageInput, MAX_IMAGES_PER_MESSAGE};
+use crate::models::{
+    truncate_chars, ChatSettings, UserMemory, DEFAULT_IMAGE_MODEL, DEFAULT_STT_MODEL,
+    DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE,
+};
+use crate::store::{CustomToolInput, StoreError};
 use crate::web::{
     format_iso_local_parts_tz, format_iso_local_tz, require_auth, split_session_key, ApiError,
     ApiResult, WebState, PLAYGROUND_SESSION_KEY,
@@ -74,10 +77,40 @@ pub struct ChatSettingsWriteRequest {
     pub image_model: String,
     #[serde(default = "default_img_limit")]
     pub daily_image_limit: i64,
+    #[serde(default)]
+    pub failover_enabled: Option<bool>,
+    #[serde(default)]
+    pub tool_calling_enabled: Option<bool>,
+    #[serde(default)]
+    pub typing_delay_enabled: Option<bool>,
+    #[serde(default)]
+    pub proactive_daily_limit: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_nullable_i64")]
+    pub embedding_provider_id: Option<Option<i64>>,
+    #[serde(default)]
+    pub embedding_model: Option<String>,
+    #[serde(default)]
+    pub night_reflection_enabled: Option<bool>,
+    #[serde(default)]
+    pub voice_stt_enabled: Option<bool>,
+    #[serde(default)]
+    pub stt_model: Option<String>,
+    #[serde(default)]
+    pub voice_tts_enabled: Option<bool>,
+    #[serde(default)]
+    pub tts_model: Option<String>,
+    #[serde(default)]
+    pub tts_voice: Option<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+fn deserialize_opt_nullable_i64<'de, D>(de: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<i64>::deserialize(de)?))
 }
 fn default_temp() -> f64 {
     0.9
@@ -212,6 +245,37 @@ pub struct SessionNotesWriteRequest {
     pub affinity: Option<i32>,
     #[serde(default)]
     pub checkin_enabled: Option<bool>,
+    #[serde(default)]
+    pub mood: Option<String>,
+    #[serde(default)]
+    pub slang: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BookmarksListQuery {
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CustomToolWriteRequest {
+    pub name: String,
+    pub description: String,
+    #[serde(default = "default_get_method")]
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub params_schema: Option<Value>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_get_method() -> String {
+    "GET".to_string()
 }
 
 fn sanitize_event_date_input(raw: &str) -> Result<String, ApiError> {
@@ -345,6 +409,61 @@ pub async fn put_chat_settings(
         image_gen_enabled: body.image_gen_enabled,
         image_model: body.image_model,
         daily_image_limit: body.daily_image_limit,
+        failover_enabled: body.failover_enabled.unwrap_or(existing.failover_enabled),
+        tool_calling_enabled: body
+            .tool_calling_enabled
+            .unwrap_or(existing.tool_calling_enabled),
+        typing_delay_enabled: body
+            .typing_delay_enabled
+            .unwrap_or(existing.typing_delay_enabled),
+        proactive_daily_limit: body
+            .proactive_daily_limit
+            .unwrap_or(existing.proactive_daily_limit),
+        embedding_provider_id: match body.embedding_provider_id {
+            Some(opt_id) => opt_id.filter(|&id| id > 0),
+            None => existing.embedding_provider_id.filter(|&id| id > 0),
+        },
+        embedding_model: body
+            .embedding_model
+            .unwrap_or(existing.embedding_model),
+        night_reflection_enabled: body
+            .night_reflection_enabled
+            .unwrap_or(existing.night_reflection_enabled),
+        voice_stt_enabled: body.voice_stt_enabled.unwrap_or(existing.voice_stt_enabled),
+        stt_model: match body.stt_model {
+            Some(s) if s.trim().is_empty() => DEFAULT_STT_MODEL.to_string(),
+            Some(s) => s.trim().to_string(),
+            None => {
+                if existing.stt_model.is_empty() {
+                    DEFAULT_STT_MODEL.to_string()
+                } else {
+                    existing.stt_model
+                }
+            }
+        },
+        voice_tts_enabled: body.voice_tts_enabled.unwrap_or(existing.voice_tts_enabled),
+        tts_model: match body.tts_model {
+            Some(s) if s.trim().is_empty() => DEFAULT_TTS_MODEL.to_string(),
+            Some(s) => s.trim().to_string(),
+            None => {
+                if existing.tts_model.is_empty() {
+                    DEFAULT_TTS_MODEL.to_string()
+                } else {
+                    existing.tts_model
+                }
+            }
+        },
+        tts_voice: match body.tts_voice {
+            Some(s) if s.trim().is_empty() => DEFAULT_TTS_VOICE.to_string(),
+            Some(s) => s.trim().to_string(),
+            None => {
+                if existing.tts_voice.is_empty() {
+                    DEFAULT_TTS_VOICE.to_string()
+                } else {
+                    existing.tts_voice
+                }
+            }
+        },
         updated_at: String::new(),
     };
     let saved = state
@@ -698,6 +817,22 @@ pub async fn compact_chat_memories(
     Ok(Json(res))
 }
 
+pub async fn reflect_chat_memories(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<UserMemoryCurateRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let skey = validate_session_key(&body.session_key)?;
+    let res = state
+        .service
+        .chat_service
+        .run_night_reflection(&skey, true)
+        .await
+        .map_err(|e| ApiError::bad_gateway(e.to_string()))?;
+    Ok(Json(res))
+}
+
 pub async fn put_chat_memory_notes(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -723,8 +858,31 @@ pub async fn put_chat_memory_notes(
         )
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(en) = body.checkin_enabled {
-        let _ = state.service.store.set_checkin_enabled(&skey, en);
+        state
+            .service
+            .store
+            .set_checkin_enabled(&skey, en)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
     }
+    if let Some(ref m) = body.mood {
+        state
+            .service
+            .store
+            .update_session_mood(&skey, m, None)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    if let Some(ref sl) = body.slang {
+        state
+            .service
+            .store
+            .set_session_slang(&skey, sl)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    let refreshed_notes = state
+        .service
+        .store
+        .get_session_notes(&skey)
+        .unwrap_or(notes);
     let (checkin_enabled, last_checkin_at, _) = state
         .service
         .store
@@ -732,7 +890,7 @@ pub async fn put_chat_memory_notes(
         .unwrap_or((false, String::new(), 0));
     Ok(Json(json!({
         "ok": true,
-        "notes": notes,
+        "notes": refreshed_notes,
         "checkin_enabled": checkin_enabled,
         "last_checkin_at": last_checkin_at,
     })))
@@ -958,4 +1116,226 @@ pub async fn clear_playground_history(
         .chat
         .clear_recent_images(Some(PLAYGROUND_SESSION_KEY));
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+// -------------------- Read-Later Bookmarks (Item 6) --------------------
+
+pub async fn list_bookmarks(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<BookmarksListQuery>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let tz = state.tz;
+    let skey = q
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_txt = q.q.as_deref().map(str::trim).unwrap_or("");
+    let rows = if !query_txt.is_empty() {
+        state
+            .service
+            .store
+            .search_bookmarks(skey, query_txt, None, 50)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        state
+            .service
+            .store
+            .list_bookmarks(skey, 100)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    };
+    let labels = state.service.store.get_session_labels().unwrap_or_default();
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|b| {
+            let updated_local = format_iso_local_tz(&b.updated_at, tz);
+            json!({
+                "id": b.id,
+                "session_key": b.session_key,
+                "label": labels.get(&b.session_key).cloned().unwrap_or_default(),
+                "url": b.url,
+                "title": b.title,
+                "summary": b.summary,
+                "tags": b.tags,
+                "created_at": b.created_at,
+                "updated_at": b.updated_at,
+                "updated_local": updated_local,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "bookmarks": items })))
+}
+
+pub async fn delete_bookmark(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(bookmark_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let ok = state
+        .service
+        .store
+        .delete_bookmark(bookmark_id, None)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !ok {
+        return Err(ApiError::not_found("收藏条目不存在"));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+// -------------------- Custom Webhook Tools (Item 2) --------------------
+
+pub async fn list_custom_tools(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let tools: Vec<Value> = state
+        .service
+        .store
+        .list_custom_tools(false)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .into_iter()
+        .map(|t| t.to_public_value())
+        .collect();
+    Ok(Json(json!({ "tools": tools })))
+}
+
+pub async fn upsert_custom_tool(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<CustomToolWriteRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let url_trimmed = body.url.trim();
+    if url_trimmed.len() > 2048 {
+        return Err(ApiError::bad_request("工具 URL 长度不能超过 2048 字符"));
+    }
+    let parsed =
+        url::Url::parse(url_trimmed).map_err(|_| ApiError::bad_request("工具 URL 格式无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request("工具 URL 仅支持 http/https"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::bad_request("工具 URL 缺少主机名"))?;
+    if !state.service.skip_ssrf_for_test && is_disallowed_ip_host(host).await {
+        return Err(ApiError::bad_request("工具 URL 指向受限/内网地址，已拒绝"));
+    }
+    let existing_tool = state
+        .service
+        .store
+        .list_custom_tools(false)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|t| t.name == body.name.trim());
+    let clean_hdrs = match body.headers {
+        Some(hdrs) => {
+            if hdrs.len() > 16 {
+                return Err(ApiError::bad_request("自定义请求头最多 16 个"));
+            }
+            const FORBIDDEN_HDRS: &[&str] = &[
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "keep-alive",
+                "proxy-authorization",
+                "te",
+                "trailer",
+                "upgrade",
+            ];
+            let mut out = std::collections::HashMap::with_capacity(hdrs.len());
+            for (k, v) in hdrs {
+                let kt = k.trim();
+                let vt = v.trim();
+                if kt.is_empty() {
+                    continue;
+                }
+                if kt.len() > 100
+                    || vt.len() > 1000
+                    || kt.contains('\r')
+                    || kt.contains('\n')
+                    || vt.contains('\r')
+                    || vt.contains('\n')
+                {
+                    return Err(ApiError::bad_request("自定义请求头键名或值格式无效或超长"));
+                }
+                if FORBIDDEN_HDRS.iter().any(|f| kt.eq_ignore_ascii_case(f)) {
+                    return Err(ApiError::bad_request(format!("不允许覆盖受限请求头：{kt}")));
+                }
+                // Preserve real stored secret if caller round-tripped the masked value from GET /api/chat/tools
+                let final_v = if crate::models::is_sensitive_header_name(kt) {
+                    if let Some(old_v) = existing_tool.as_ref().and_then(|t| t.headers.get(kt)) {
+                        if vt == crate::models::mask_api_key(old_v) {
+                            old_v.clone()
+                        } else {
+                            vt.to_string()
+                        }
+                    } else {
+                        vt.to_string()
+                    }
+                } else {
+                    vt.to_string()
+                };
+                out.insert(kt.to_string(), final_v);
+            }
+            out
+        }
+        None => existing_tool
+            .as_ref()
+            .map(|t| t.headers.clone())
+            .unwrap_or_default(),
+    };
+    let schema = match body.params_schema {
+        Some(ps) if ps.is_object() => {
+            let raw_len = serde_json::to_string(&ps).map(|s| s.len()).unwrap_or(0);
+            if raw_len > 16 * 1024 {
+                return Err(ApiError::bad_request("参数 Schema 大小不能超过 16 KiB"));
+            }
+            ps
+        }
+        Some(_) => json!({ "type": "object", "properties": {} }),
+        None => existing_tool
+            .as_ref()
+            .map(|t| t.params_schema.clone())
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+    };
+    let input = CustomToolInput {
+        name: body.name,
+        description: body.description,
+        method: body.method,
+        url: url_trimmed.to_string(),
+        headers: clean_hdrs,
+        params_schema: schema,
+        enabled: body.enabled,
+    };
+    let tool = state
+        .service
+        .store
+        .upsert_custom_tool(&input)
+        .map_err(|e| match e {
+            StoreError::Validation(msg) => ApiError::bad_request(msg),
+            other => ApiError::internal(other.to_string()),
+        })?;
+    Ok(Json(json!({ "ok": true, "tool": tool.to_public_value() })))
+}
+
+pub async fn delete_custom_tool(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(tool_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let ok = state
+        .service
+        .store
+        .delete_custom_tool(tool_id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !ok {
+        return Err(ApiError::not_found("自定义工具不存在"));
+    }
+    Ok(Json(json!({ "ok": true })))
 }

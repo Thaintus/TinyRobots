@@ -9,13 +9,15 @@ use tracing::{info, warn};
 
 use crate::chat_hook::ChatBackend;
 use crate::config::{Config, SourceConfig};
-use crate::fetchers::fetch_source;
-use crate::formatter::get_zone;
+use crate::formatter::{get_zone, strip_all_domains_for_qq};
 use crate::llm::chat::ChatService;
 use crate::llm::LLMClient;
 use crate::meme_sources::RemoteMemeClient;
-use crate::models::{FetchResult, PollSummary, Product, PushTarget, ResetEvent, TargetType, Tier};
+use crate::models::{
+    FetchResult, PollSummary, ProactiveKind, Product, PushTarget, ResetEvent, TargetType, Tier,
+};
 use crate::qq::client::QQBotClient;
+use crate::reminders::{compute_next_fire_at, format_reminder_push};
 use crate::store::Store;
 use crate::weather::{
     format_weather_push, summarize_day, weather_weekdays_contains, WeatherClient, WeatherReport,
@@ -41,11 +43,15 @@ pub struct MonitorService {
     pub llm: Arc<LLMClient>,
     pub chat_service: Arc<ChatService>,
     pub chat: Arc<dyn ChatBackend>,
+    pub skip_ssrf_for_test: bool,
     poll_lock: AsyncMutex<()>,
     weather_lock: AsyncMutex<()>,
+    reminder_lock: AsyncMutex<()>,
     last_weather_tick: StdMutex<Option<Instant>>,
     last_checkin_tick: StdMutex<Option<Instant>>,
     last_prune_tick: StdMutex<Option<Instant>>,
+    last_backup_tick: StdMutex<Option<Instant>>,
+    last_reflect_tick: StdMutex<Option<Instant>>,
     weather_fail_until: StdMutex<HashMap<String, Instant>>,
     weather_push_attempts: StdMutex<HashMap<String, (String, u8)>>,
     checkin_fail_until: StdMutex<HashMap<String, Instant>>,
@@ -129,11 +135,15 @@ impl MonitorService {
             llm,
             chat_service,
             chat,
+            skip_ssrf_for_test: false,
             poll_lock: AsyncMutex::new(()),
             weather_lock: AsyncMutex::new(()),
+            reminder_lock: AsyncMutex::new(()),
             last_weather_tick: StdMutex::new(None),
             last_checkin_tick: StdMutex::new(None),
             last_prune_tick: StdMutex::new(None),
+            last_backup_tick: StdMutex::new(None),
+            last_reflect_tick: StdMutex::new(None),
             weather_fail_until: StdMutex::new(HashMap::new()),
             weather_push_attempts: StdMutex::new(HashMap::new()),
             checkin_fail_until: StdMutex::new(HashMap::new()),
@@ -186,22 +196,57 @@ impl MonitorService {
             llm,
             chat_service,
             chat,
+            skip_ssrf_for_test: false,
             poll_lock: AsyncMutex::new(()),
             weather_lock: AsyncMutex::new(()),
+            reminder_lock: AsyncMutex::new(()),
             last_weather_tick: StdMutex::new(None),
             last_checkin_tick: StdMutex::new(None),
             last_prune_tick: StdMutex::new(None),
+            last_backup_tick: StdMutex::new(None),
+            last_reflect_tick: StdMutex::new(None),
             weather_fail_until: StdMutex::new(HashMap::new()),
             weather_push_attempts: StdMutex::new(HashMap::new()),
             checkin_fail_until: StdMutex::new(HashMap::new()),
         }
     }
 
+    pub fn with_skip_ssrf_for_test(mut self, skip: bool) -> Self {
+        self.skip_ssrf_for_test = skip;
+        self
+    }
+
     pub fn close(&self) {
         self.store.close();
     }
 
-    // -------------------- Source Overrides & Targets --------------------
+    // -------------------- Source Overrides, Custom Sources & Targets --------------------
+
+    /// Unified list of configured + SQLite custom sources (`(source, is_custom)`).
+    pub fn all_sources(&self) -> Vec<(SourceConfig, bool)> {
+        let mut out: Vec<(SourceConfig, bool)> = self
+            .config
+            .sources
+            .iter()
+            .cloned()
+            .map(|s| (s, false))
+            .collect();
+        let builtin_names: HashSet<String> = out.iter().map(|(s, _)| s.name.clone()).collect();
+        if let Ok(customs) = self.store.list_custom_sources() {
+            for c in customs {
+                if !builtin_names.contains(&c.name) {
+                    out.push((c, true));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn find_source(&self, name: &str) -> Option<(SourceConfig, bool)> {
+        self.all_sources()
+            .into_iter()
+            .find(|(s, _)| s.name == name)
+    }
 
     pub fn is_source_enabled(&self, src: &SourceConfig) -> bool {
         let overrides = self.store.get_source_overrides().unwrap_or_default();
@@ -210,11 +255,10 @@ impl MonitorService {
 
     pub fn get_enabled_sources(&self) -> Vec<SourceConfig> {
         let overrides = self.store.get_source_overrides().unwrap_or_default();
-        self.config
-            .sources
-            .iter()
+        self.all_sources()
+            .into_iter()
+            .map(|(s, _)| s)
             .filter(|s| overrides.get(&s.name).copied().unwrap_or(s.enabled))
-            .cloned()
             .collect()
     }
 
@@ -337,13 +381,18 @@ impl MonitorService {
         let mut summary = PollSummary::default();
 
         let all_states = self.store.list_source_states().unwrap_or_default();
-        let enabled = self.get_enabled_sources();
+        let overrides = self.store.get_source_overrides().unwrap_or_default();
+        let enabled: Vec<(SourceConfig, bool)> = self
+            .all_sources()
+            .into_iter()
+            .filter(|(s, _)| overrides.get(&s.name).copied().unwrap_or(s.enabled))
+            .collect();
         let filter_set: Option<HashSet<&str>> =
             source_names.map(|list| list.iter().map(String::as_str).collect());
 
-        let due_sources: Vec<SourceConfig> = enabled
+        let due_sources: Vec<(SourceConfig, bool)> = enabled
             .into_iter()
-            .filter(|s| {
+            .filter(|(s, _)| {
                 if let Some(ref set) = filter_set {
                     if !set.contains(s.name.as_str()) {
                         return false;
@@ -362,9 +411,14 @@ impl MonitorService {
         if !due_sources.is_empty() {
             let sem = Arc::new(Semaphore::new(self.config.app.max_concurrency.max(1)));
             let mut futs = Vec::new();
-            for src in due_sources {
+            for (src, is_custom) in due_sources {
                 let sem_c = sem.clone();
-                let client = self.fetch_client.clone();
+                let enforce_ssrf = is_custom && !self.skip_ssrf_for_test;
+                let client = if enforce_ssrf {
+                    self.no_redir_client.clone()
+                } else {
+                    self.fetch_client.clone()
+                };
                 let st = all_states.get(&src.name).cloned();
                 let timeout = self.config.app.http_timeout_seconds;
                 // Bypass stale ETag/Last-Modified validators after >= 2 consecutive errors so a source self-heals
@@ -372,7 +426,15 @@ impl MonitorService {
                 let use_cache = !seed_only && !stale_errors;
                 futs.push(async move {
                     let _permit = sem_c.acquire_owned().await;
-                    let res = fetch_source(&client, &src, st.as_ref(), use_cache, timeout).await;
+                    let res = crate::fetchers::fetch_source_guarded(
+                        &client,
+                        &src,
+                        st.as_ref(),
+                        use_cache,
+                        timeout,
+                        enforce_ssrf,
+                    )
+                    .await;
                     (src, st, res)
                 });
             }
@@ -391,13 +453,28 @@ impl MonitorService {
                 summary.sources_checked += 1;
                 if let Some(err) = &res.error {
                     summary.sources_failed += 1;
+                    let new_consecutive = prev_state
+                        .as_ref()
+                        .map(|s| s.consecutive_errors)
+                        .unwrap_or(0)
+                        + 1;
                     let _ = self
                         .store
                         .record_source_error(&src.name, now, err, res.duration_ms);
                     warn!(
-                        "Source [{}] failed ({}ms): {err}",
+                        "Source [{}] failed ({}ms, streak={new_consecutive}): {err}",
                         src.name, res.duration_ms
                     );
+                    if !seed_only {
+                        self.maybe_alert_source_failure(
+                            &src,
+                            new_consecutive,
+                            err,
+                            now,
+                            effective_dry,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 if res.not_modified {
@@ -533,6 +610,14 @@ impl MonitorService {
                     let _ = self
                         .store
                         .mark_push_sent(item.queue_id, effective_dry, Some(now));
+                    if !effective_dry {
+                        let today_str = now
+                            .with_timezone(&get_zone(&self.config.app.timezone))
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        self.store
+                            .increment_proactive_count_today(&item.target.session_key(), &today_str);
+                    }
                     if effective_dry {
                         summary.dry_run_sent += 1;
                     } else {
@@ -570,18 +655,20 @@ impl MonitorService {
         &self,
         source_name: &str,
     ) -> Option<(SourceConfig, FetchResult)> {
-        let src = self
-            .config
-            .sources
-            .iter()
-            .find(|s| s.name == source_name)?
-            .clone();
-        let res = fetch_source(
-            &self.fetch_client,
+        let (src, is_custom) = self.find_source(source_name)?;
+        let enforce_ssrf = is_custom && !self.skip_ssrf_for_test;
+        let client = if enforce_ssrf {
+            &self.no_redir_client
+        } else {
+            &self.fetch_client
+        };
+        let res = crate::fetchers::fetch_source_guarded(
+            client,
             &src,
             None,
             false,
             self.config.app.http_timeout_seconds,
+            enforce_ssrf,
         )
         .await;
         Some((src, res))
@@ -591,26 +678,41 @@ impl MonitorService {
         &self,
         source_names: Option<&[String]>,
     ) -> Vec<(SourceConfig, FetchResult)> {
-        let targets: Vec<SourceConfig> = if let Some(names) = source_names {
+        let overrides = self.store.get_source_overrides().unwrap_or_default();
+        let targets: Vec<(SourceConfig, bool)> = if let Some(names) = source_names {
             let set: HashSet<&str> = names.iter().map(String::as_str).collect();
-            self.config
-                .sources
-                .iter()
-                .filter(|s| set.contains(s.name.as_str()))
-                .cloned()
+            self.all_sources()
+                .into_iter()
+                .filter(|(s, _)| set.contains(s.name.as_str()))
                 .collect()
         } else {
-            self.get_enabled_sources()
+            self.all_sources()
+                .into_iter()
+                .filter(|(s, _)| overrides.get(&s.name).copied().unwrap_or(s.enabled))
+                .collect()
         };
         let sem = Arc::new(Semaphore::new(self.config.app.max_concurrency.max(1)));
         let mut futs = Vec::new();
-        for src in targets {
+        for (src, is_custom) in targets {
             let sem_c = sem.clone();
-            let client = self.fetch_client.clone();
+            let enforce_ssrf = is_custom && !self.skip_ssrf_for_test;
+            let client = if enforce_ssrf {
+                self.no_redir_client.clone()
+            } else {
+                self.fetch_client.clone()
+            };
             let timeout = self.config.app.http_timeout_seconds;
             futs.push(async move {
                 let _p = sem_c.acquire_owned().await;
-                let res = fetch_source(&client, &src, None, false, timeout).await;
+                let res = crate::fetchers::fetch_source_guarded(
+                    &client,
+                    &src,
+                    None,
+                    false,
+                    timeout,
+                    enforce_ssrf,
+                )
+                .await;
                 (src, res)
             });
         }
@@ -766,6 +868,33 @@ impl MonitorService {
                 continue;
             }
 
+            let Some(ttype) = TargetType::from_str_strict(&sub.target_type) else {
+                stats.failed += 1;
+                continue;
+            };
+            let daily_cap = self
+                .store
+                .get_chat_settings()
+                .map(|s| s.proactive_daily_limit)
+                .unwrap_or(4);
+            if !force
+                && !self.store.allow_proactive_push(
+                    &sub.session_key,
+                    &today_str,
+                    ProactiveKind::Weather,
+                    daily_cap,
+                )
+            {
+                let _ = self.store.mark_weather_checked(
+                    &sub.session_key,
+                    &today_str,
+                    None,
+                    "今日主动推送配额已满（优先保留给重置与提醒）",
+                );
+                stats.skipped += 1;
+                continue;
+            }
+
             let fallback_msg = format_weather_push(&report, &sub.mode);
             let msg = self
                 .chat
@@ -780,10 +909,6 @@ impl MonitorService {
                 )
                 .await;
 
-            let Some(ttype) = TargetType::from_str_strict(&sub.target_type) else {
-                stats.failed += 1;
-                continue;
-            };
             let target = PushTarget::new(ttype, sub.target_id.clone(), "subscriber");
             match self
                 .qq_client
@@ -797,6 +922,10 @@ impl MonitorService {
                 .await
             {
                 Ok(_) => {
+                    if !(dry_run || self.config.qq.effective_dry_run()) {
+                        self.store
+                            .increment_proactive_count_today(&sub.session_key, &today_str);
+                    }
                     {
                         let mut att = self
                             .weather_push_attempts
@@ -938,6 +1067,25 @@ impl MonitorService {
             let Some(ttype) = TargetType::from_str_strict(tt_raw) else {
                 continue;
             };
+            let today_str = now_utc
+                .with_timezone(&get_zone(tz_name))
+                .format("%Y-%m-%d")
+                .to_string();
+            let daily_cap = self
+                .store
+                .get_chat_settings()
+                .map(|s| s.proactive_daily_limit)
+                .unwrap_or(4);
+            if !force
+                && !self.store.allow_proactive_push(
+                    &skey,
+                    &today_str,
+                    ProactiveKind::Checkin,
+                    daily_cap,
+                )
+            {
+                continue;
+            }
             let Some(msg) = self.chat.compose_proactive_checkin(&skey, &ep).await else {
                 continue;
             };
@@ -954,6 +1102,9 @@ impl MonitorService {
                 .await
             {
                 Ok(_) => {
+                    if !(dry_run || self.config.qq.effective_dry_run()) {
+                        self.store.increment_proactive_count_today(&skey, &today_str);
+                    }
                     {
                         let mut fails = self
                             .checkin_fail_until
@@ -1017,6 +1168,359 @@ impl MonitorService {
         }
     }
 
+    // -------------------- Consecutive Source Failure Ops Alert (Item 7c) --------------------
+
+    async fn maybe_alert_source_failure(
+        &self,
+        src: &SourceConfig,
+        consecutive_errors: i64,
+        err: &str,
+        now: DateTime<Utc>,
+        dry_run: bool,
+    ) {
+        let is_schema_err = err.starts_with("Schema anomaly");
+        let opt_notify = crate::fetchers::opt_bool(src, "notify_on_error", false);
+        let should_watch = src.tier == Tier::Official || opt_notify;
+        if !should_watch || (consecutive_errors < 3 && !is_schema_err) {
+            return;
+        }
+        if self.is_in_quiet_hours(Some(now)) {
+            return;
+        }
+        let meta_key = format!("source_alert_last:{}", src.name);
+        if let Ok(Some(prev_s)) = self.store.get_meta(&meta_key) {
+            if let Some(prev_dt) = crate::models::parse_iso_utc(Some(&prev_s)) {
+                if (now - prev_dt).num_hours() < 12 {
+                    return;
+                }
+            }
+        }
+        // Prefer configured owner/static targets for ops failure alerts so internal error snippets don't leak to every subscriber group
+        let static_t = self.config.qq.static_targets();
+        let targets = if !static_t.is_empty() {
+            static_t
+        } else {
+            self.get_push_targets()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let safe_err = strip_all_domains_for_qq(&crate::models::truncate_chars(err, 140));
+        let msg = format!(
+            "【监控源故障告警】{}（{}）已连续失败 {} 次\n原因：{}\n建议到 Web 控制台监控概览检查或单源测试。",
+            src.label, src.name, consecutive_errors, safe_err
+        );
+        let mut any_sent = false;
+        let dry_override = if dry_run { Some(true) } else { None };
+        for t in targets {
+            match self
+                .qq_client
+                .send_text(&t, &msg, None, None, dry_override)
+                .await
+            {
+                Ok(_) => any_sent = true,
+                Err(send_err) if send_err.looks_like_url_rejection() => {
+                    let fallback = strip_all_domains_for_qq(&msg);
+                    if self
+                        .qq_client
+                        .send_text(&t, &fallback, None, None, dry_override)
+                        .await
+                        .is_ok()
+                    {
+                        any_sent = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if any_sent && !dry_run {
+            let _ = self.store.set_meta(&meta_key, &crate::models::iso_utc(now));
+            warn!(
+                "Sent source failure alert for [{}] (streak={consecutive_errors})",
+                src.name
+            );
+        }
+    }
+
+    // -------------------- Scheduled Reminders with Passive msg_id Reuse (Item 1) --------------------
+
+    pub async fn check_due_reminders(&self, now: Option<DateTime<Utc>>, dry_run: bool) -> usize {
+        let _rguard = self.reminder_lock.lock().await;
+        let now_utc = now.unwrap_or_else(Utc::now);
+        let due = self.store.fetch_due_reminders(now_utc, 20).unwrap_or_default();
+        if due.is_empty() {
+            return 0;
+        }
+        let tz_name = &self.config.app.timezone;
+        let today_str = now_utc
+            .with_timezone(&get_zone(tz_name))
+            .format("%Y-%m-%d")
+            .to_string();
+        let daily_cap = self
+            .store
+            .get_chat_settings()
+            .map(|s| s.proactive_daily_limit)
+            .unwrap_or(4);
+        let effective_dry = dry_run || self.config.qq.effective_dry_run();
+        let dry_override = if dry_run { Some(true) } else { None };
+        let mut fired = 0usize;
+
+        for rem in due {
+            let next_fire = if !rem.repeat_rule.is_empty() {
+                compute_next_fire_at(&rem.repeat_rule, &rem.notify_time, now_utc, tz_name)
+            } else {
+                None
+            };
+            // Drop/advance reminders that are >2h overdue (e.g., prolonged downtime) so they don't spam stale alerts or starve the queue
+            if let Some(fire_dt) = crate::models::parse_iso_utc(Some(&rem.fire_at)) {
+                if (now_utc - fire_dt).num_minutes() > 120 {
+                    let _ = self.store.record_reminder_failure(rem.id, now_utc, 1, next_fire);
+                    warn!(
+                        "Reminder #{} expired (>2h overdue, fire_at={})",
+                        rem.id, rem.fire_at
+                    );
+                    continue;
+                }
+            }
+            let msg = format_reminder_push(&rem.content, &rem.repeat_rule);
+            if rem.target_type == "web" {
+                let _ = self.store.mark_reminder_fired(rem.id, next_fire, now_utc);
+                let _ = self.store.append_chat_message(
+                    &rem.session_key,
+                    "assistant",
+                    &msg,
+                    "定时提醒",
+                    "reminder",
+                    2000,
+                );
+                fired += 1;
+                continue;
+            }
+            let Some(ttype) = TargetType::from_str_strict(&rem.target_type) else {
+                let _ = self.store.mark_reminder_fired(rem.id, None, now_utc);
+                continue;
+            };
+            let target = PushTarget::new(ttype, rem.target_id.clone(), "subscriber");
+            let passive_ttl_mins = if ttype == TargetType::Channel { 4 } else { 55 };
+
+            // Prefer passive msg_id reply within QQ's reply window (zero proactive quota burn!)
+            let passive_mid: Option<String> = {
+                let stored_valid = !rem.reply_msg_id.is_empty()
+                    && crate::models::parse_iso_utc(Some(&rem.reply_msg_expires_at))
+                        .map(|exp| now_utc < exp)
+                        .unwrap_or(false);
+                if stored_valid {
+                    Some(rem.reply_msg_id.clone())
+                } else {
+                    self.store
+                        .get_fresh_passive_msg_id(&rem.session_key, now_utc, passive_ttl_mins)
+                        .map(|(m, _)| m)
+                }
+            };
+
+            let mut delivered = false;
+            let mut used_proactive = false;
+
+            if let Some(ref mid) = passive_mid {
+                // Bump msg_seq above 100 for persisted reminders to avoid restart msg_seq=1 collision
+                self.qq_client
+                    .ensure_min_msg_seq(mid, 100 + ((rem.id.unsigned_abs() % 8000) as u32));
+                match self
+                    .qq_client
+                    .send_text(&target, &msg, Some(mid.as_str()), None, dry_override)
+                    .await
+                {
+                    Ok(_) => delivered = true,
+                    Err(err) if err.looks_like_url_rejection() => {
+                        let stripped = strip_all_domains_for_qq(&msg);
+                        if self
+                            .qq_client
+                            .send_text(&target, &stripped, Some(mid.as_str()), None, dry_override)
+                            .await
+                            .is_ok()
+                        {
+                            delivered = true;
+                        }
+                    }
+                    Err(_) => {
+                        // Passive msg_id likely expired or reached reply cap; clear cached ID so next reminder won't waste a call
+                        self.store.clear_session_last_msg(&rem.session_key);
+                    }
+                }
+            }
+
+            if !delivered {
+                if !self.store.allow_proactive_push(
+                    &rem.session_key,
+                    &today_str,
+                    ProactiveKind::Reminder,
+                    daily_cap,
+                ) {
+                    warn!(
+                        "Reminder #{} skipped proactive send for {} (daily cap={daily_cap})",
+                        rem.id, rem.session_key
+                    );
+                    let _ = self.store.mark_reminder_fired(rem.id, next_fire, now_utc);
+                    continue;
+                }
+                match self
+                    .qq_client
+                    .send_text(&target, &msg, None, None, dry_override)
+                    .await
+                {
+                    Ok(_) => {
+                        delivered = true;
+                        used_proactive = true;
+                    }
+                    Err(err) if err.looks_like_url_rejection() => {
+                        let stripped = strip_all_domains_for_qq(&msg);
+                        match self
+                            .qq_client
+                            .send_text(&target, &stripped, None, None, dry_override)
+                            .await
+                        {
+                            Ok(_) => {
+                                delivered = true;
+                                used_proactive = true;
+                            }
+                            Err(e2) => {
+                                warn!("Reminder #{} fallback send failed for {}: {e2}", rem.id, rem.session_key);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Reminder #{} send failed for {}: {err}", rem.id, rem.session_key);
+                    }
+                }
+            }
+
+            if delivered {
+                if used_proactive && !effective_dry {
+                    self.store
+                        .increment_proactive_count_today(&rem.session_key, &today_str);
+                }
+                let _ = self.store.mark_reminder_fired(rem.id, next_fire, now_utc);
+                let _ = self.store.append_chat_message(
+                    &rem.session_key,
+                    "assistant",
+                    &msg,
+                    "定时提醒",
+                    "reminder",
+                    2000,
+                );
+                fired += 1;
+                info!(
+                    "Fired reminder #{} -> {} (passive={})",
+                    rem.id, rem.session_key, !used_proactive
+                );
+            } else {
+                // Bounded retry backoff (5m -> 15m -> max 3 attempts) prevents head-of-line queue starvation
+                let exhausted = self
+                    .store
+                    .record_reminder_failure(rem.id, now_utc, 3, next_fire)
+                    .unwrap_or(false);
+                if exhausted {
+                    warn!(
+                        "Reminder #{} exhausted 3 delivery attempts for {} (marked failed/advanced)",
+                        rem.id, rem.session_key
+                    );
+                }
+            }
+        }
+        fired
+    }
+
+    // -------------------- Sleep-Time Night Reflection Scheduler (Item 3) --------------------
+
+    async fn maybe_run_night_reflection(&self) {
+        let now_inst = Instant::now();
+        {
+            let mut last = self
+                .last_reflect_tick
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *last {
+                if now_inst.duration_since(prev) < Duration::from_secs(1800) {
+                    return;
+                }
+            }
+            *last = Some(now_inst);
+        }
+        let settings = self.store.get_chat_settings().unwrap_or_default();
+        if !settings.memory_enabled || !settings.night_reflection_enabled {
+            return;
+        }
+        let tz = get_zone(&self.config.app.timezone);
+        let now_utc = Utc::now();
+        let local_now = now_utc.with_timezone(&tz);
+        let hhmm = local_now.format("%H:%M").to_string();
+        // Low-peak Sleep-Time Compute window: 02:30 - 04:30 local time
+        if hhmm.as_str() < "02:30" || hhmm.as_str() > "04:30" {
+            return;
+        }
+        if settings.daily_token_limit > 0
+            && self
+                .store
+                .get_today_total_tokens(&self.config.app.timezone, Some(now_utc))
+                .unwrap_or(0)
+                >= settings.daily_token_limit
+        {
+            return;
+        }
+        let today_str = local_now.format("%Y-%m-%d").to_string();
+        let since = now_utc - ChronoDuration::hours(24);
+        let due = self
+            .store
+            .list_sessions_due_for_reflection(&today_str, since, 3)
+            .unwrap_or_default();
+        for skey in due {
+            let _ = self.chat_service.run_night_reflection(&skey, false).await;
+        }
+    }
+
+    // -------------------- Daily Scheduled SQLite Hot Backup (Item 7b) --------------------
+
+    async fn maybe_hot_backup_db(&self) {
+        let now_inst = Instant::now();
+        {
+            let mut last = self
+                .last_backup_tick
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *last {
+                if now_inst.duration_since(prev) < Duration::from_secs(1800) {
+                    return;
+                }
+            }
+            *last = Some(now_inst);
+        }
+        let tz_name = self.config.app.timezone.clone();
+        let local_now = Utc::now().with_timezone(&get_zone(&tz_name));
+        let cur_hhmm = local_now.format("%H:%M").to_string();
+        if cur_hhmm.as_str() < "03:00" {
+            return;
+        }
+        let today_str = local_now.format("%Y-%m-%d").to_string();
+        if self.store.get_meta("last_auto_backup_date").ok().flatten().as_deref()
+            == Some(today_str.as_str())
+        {
+            return;
+        }
+        let store_bg = self.store.clone();
+        let tz_bg = tz_name.clone();
+        match tokio::task::spawn_blocking(move || store_bg.create_hot_backup(&tz_bg, 7)).await {
+            Ok(Ok(info_b)) => {
+                let _ = self.store.set_meta("last_auto_backup_date", &today_str);
+                info!(
+                    "Created scheduled SQLite hot backup {} ({} bytes)",
+                    info_b.filename, info_b.size_bytes
+                );
+            }
+            Ok(Err(e)) => warn!("Scheduled SQLite hot backup failed: {e}"),
+            Err(e) => warn!("Scheduled SQLite hot backup join error: {e}"),
+        }
+    }
+
     // -------------------- Background Poll Loop --------------------
 
     pub async fn run_poll_loop(&self, mut stop_rx: watch::Receiver<bool>, dry_run: bool) {
@@ -1031,9 +1535,12 @@ impl MonitorService {
         while !*stop_rx.borrow() {
             self.chat.purge_expired_images();
             let _ = self.chat.schedule_idle_curation();
+            let _ = self.check_due_reminders(None, dry_run).await;
             let _ = self.poll_once(false, false, dry_run, None).await;
             let _ = self.check_weather_reminders(None, dry_run, false).await;
             let _ = self.check_proactive_checkins(None, dry_run, false).await;
+            self.maybe_run_night_reflection().await;
+            self.maybe_hot_backup_db().await;
             self.maybe_prune_old_rows().await;
 
             tokio::select! {

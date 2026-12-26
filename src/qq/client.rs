@@ -168,6 +168,18 @@ impl QQBotClient {
         next
     }
 
+    /// Ensure subsequent passive replies for `msg_id` start above `min_seq` (prevents restart `msg_seq=1` collisions).
+    pub fn ensure_min_msg_seq(&self, msg_id: &str, min_seq: u32) {
+        if msg_id.is_empty() || min_seq == 0 {
+            return;
+        }
+        let mut cache = self.msg_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = cache.get(msg_id).copied().unwrap_or(0);
+        if cur < min_seq {
+            cache.put(msg_id.to_string(), min_seq);
+        }
+    }
+
     fn get_cached_media(&self, target: &PushTarget, cache_key: &str) -> Option<String> {
         if cache_key.is_empty() {
             return None;
@@ -531,6 +543,74 @@ impl QQBotClient {
             }
         }
         Err(QQApiError::new("图片发送失败", 500, None))
+    }
+
+    /// Upload voice media (`file_type: 3`, SILK format expected by live QQ API v2) and send as `msg_type: 7`.
+    pub async fn send_voice(
+        &self,
+        target: &PushTarget,
+        voice_bytes: &[u8],
+        msg_id: Option<&str>,
+        dry_run_override: Option<bool>,
+    ) -> Result<Value, QQApiError> {
+        if voice_bytes.is_empty() {
+            return Err(QQApiError::new("待发送语音内容为空", 400, None));
+        }
+        if self.is_dry_run(dry_run_override) {
+            info!(
+                "[DRY-RUN] QQ send_voice -> {}:{} ({} bytes)",
+                target.target_type,
+                target.target_id,
+                voice_bytes.len()
+            );
+            return Ok(json!({"dry_run": true, "target": target.session_key()}));
+        }
+        let (upload_path, send_path) = match target.target_type {
+            TargetType::C2c => (
+                format!("/v2/users/{}/files", target.target_id),
+                format!("/v2/users/{}/messages", target.target_id),
+            ),
+            TargetType::Group => (
+                format!("/v2/groups/{}/files", target.target_id),
+                format!("/v2/groups/{}/messages", target.target_id),
+            ),
+            TargetType::Channel => {
+                return Err(QQApiError::new(
+                    "QQ 频道暂不支持富媒体语音接口发送",
+                    400,
+                    None,
+                ));
+            }
+        };
+
+        self.limiter.acquire(target.key()).await;
+
+        let b64_len = voice_bytes.len().div_ceil(3) * 4;
+        let mut json_buf = String::with_capacity(64 + b64_len);
+        json_buf.push_str("{\"file_type\":3,\"file_data\":\"");
+        BASE64.encode_string(voice_bytes, &mut json_buf);
+        json_buf.push_str("\",\"srv_send_msg\":false}");
+        let raw_json = axum::body::Bytes::from(json_buf.into_bytes());
+        let data = self
+            .request_raw_json(Method::POST, &upload_path, Some(raw_json), 30.0)
+            .await?;
+        let file_info = data
+            .get("file_info")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| QQApiError::new("QQ 上传语音未返回 file_info", 502, None))?
+            .to_string();
+
+        let mut payload = Map::new();
+        payload.insert("msg_type".to_string(), json!(7));
+        payload.insert("media".to_string(), json!({ "file_info": file_info }));
+        if let Some(mid) = msg_id.filter(|s| !s.is_empty()) {
+            payload.insert("msg_id".to_string(), json!(mid));
+            payload.insert("msg_seq".to_string(), json!(self.next_msg_seq(mid)));
+        }
+        self.request(Method::POST, &send_path, Some(&Value::Object(payload)), 15.0)
+            .await
     }
 
     pub async fn send_event(

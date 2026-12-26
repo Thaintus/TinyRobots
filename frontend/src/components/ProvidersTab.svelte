@@ -7,6 +7,7 @@
     clearProviderUsage,
     deleteProvider,
     fetchProviderQuota,
+    patchProviderFailover,
     patchProviderThinking,
     testProvider,
   } from '../lib/api';
@@ -106,6 +107,49 @@
         onproviderPatched(res.provider);
       } else {
         await onrefresh();
+      }
+    });
+  }
+
+  function handleFailoverToggle(p: ProviderPublic, enabled: boolean) {
+    withBusy(`fb-${p.id}`, async () => {
+      const res = await patchProviderFailover(p.id, { fallback_enabled: enabled });
+      toast.success(enabled ? `${p.name} 已加入自动备援链` : `${p.name} 已移出自动备援链`);
+      if (onproviderPatched && res.provider) {
+        onproviderPatched(res.provider);
+      } else {
+        await onrefresh();
+      }
+    });
+  }
+
+  function handlePriorityChange(p: ProviderPublic, el: HTMLInputElement) {
+    const fallbackVal = p.priority ?? 100;
+    const raw = el.value.trim();
+    if (!raw) {
+      el.value = String(fallbackVal);
+      return;
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num)) {
+      el.value = String(fallbackVal);
+      return;
+    }
+    const prio = Math.max(1, Math.min(999, Math.round(num)));
+    el.value = String(prio);
+    if (prio === fallbackVal) return;
+    withBusy(`fb-${p.id}`, async () => {
+      try {
+        const res = await patchProviderFailover(p.id, { priority: prio });
+        toast.success(`${p.name} 备援优先级已设为 ${prio}`);
+        if (onproviderPatched && res.provider) {
+          onproviderPatched(res.provider);
+        } else {
+          await onrefresh();
+        }
+      } catch (err) {
+        el.value = String(fallbackVal);
+        throw err;
       }
     });
   }
@@ -280,9 +324,30 @@
                       />
                     </div>
                   </div>
-                  <span class="ui-badge ui-badge-neutral px-2 py-0.5 text-[11px]">
-                    当前：{p.effective_thinking === 'off' ? '已关闭' : p.effective_thinking}
-                  </span>
+                  <div class="flex items-center gap-2">
+                    <div class="flex items-center gap-1.5" title="主供应商 429/5xx/超时时自动切换到备援供应商（优先级数字越小越先尝试）">
+                      <Switch
+                        checked={p.fallback_enabled !== false}
+                        disabled={busyMap[`fb-${p.id}`]}
+                        label="允许作为备援供应商"
+                        onchange={(v) => handleFailoverToggle(p, v)}
+                      />
+                      <span class="text-[11px] text-[var(--text-muted)]">备援</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="999"
+                        value={p.priority ?? 100}
+                        aria-label="备援优先级"
+                        disabled={busyMap[`fb-${p.id}`]}
+                        onchange={(e) => handlePriorityChange(p, e.currentTarget as HTMLInputElement)}
+                        class="ui-input w-14 px-1.5 py-0.5 text-center font-mono text-[11px]"
+                      />
+                    </div>
+                    <span class="ui-badge ui-badge-neutral px-2 py-0.5 text-[11px]">
+                      思考：{p.effective_thinking === 'off' ? '已关闭' : p.effective_thinking}
+                    </span>
+                  </div>
                 </div>
 
                 {#if p.models.length > 0}

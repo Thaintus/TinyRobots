@@ -91,11 +91,20 @@
       if (!authenticated) return;
       providers = res.providers;
       proxyConfigured = res.proxy_configured;
-      if (
-        chatSettings?.memory_provider_id != null &&
-        !res.providers.some((p) => p.id === chatSettings?.memory_provider_id)
-      ) {
-        chatSettings = { ...chatSettings, memory_provider_id: null };
+      if (chatSettings) {
+        const memGone =
+          chatSettings.memory_provider_id != null &&
+          !res.providers.some((p) => p.id === chatSettings?.memory_provider_id);
+        const embGone =
+          chatSettings.embedding_provider_id != null &&
+          !res.providers.some((p) => p.id === chatSettings?.embedding_provider_id);
+        if (memGone || embGone) {
+          chatSettings = {
+            ...chatSettings,
+            ...(memGone ? { memory_provider_id: null } : {}),
+            ...(embGone ? { embedding_provider_id: null } : {}),
+          };
+        }
       }
     } catch (err) {
       if (!authenticated) return;

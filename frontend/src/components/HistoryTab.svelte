@@ -1,16 +1,19 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import MemoryDrawer from './MemoryDrawer.svelte';
+  import Modal from './ui/Modal.svelte';
   import {
     clearChatSession,
+    deleteBookmark,
+    fetchBookmarks,
     fetchChatMessages,
     fetchChatSessions,
     isAbortError,
     updateSessionLabel,
   } from '../lib/api';
-  import { copyText, extractMemeIds, sessionTypeBadge, shortId } from '../lib/format';
+  import { copyText, extractMemeIds, safeExternalUrl, sessionTypeBadge, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
-  import type { ChatMessageItem, ChatSessionItem } from '../lib/types';
+  import type { BookmarkItem, ChatMessageItem, ChatSessionItem } from '../lib/types';
 
   let {
     active = true,
@@ -45,6 +48,64 @@
   let streamEl = $state<HTMLDivElement | null>(null);
   let showScrollBottom = $state(false);
   let pendingScrollBottom = false;
+
+  // Read-Later Bookmarks Modal (Item 6)
+  let bookmarksOpen = $state(false);
+  let bookmarks = $state<BookmarkItem[]>([]);
+  let bmQuery = $state('');
+  let bmLoading = $state(false);
+  let bmReqSeq = 0;
+  let bmCtrl: AbortController | null = null;
+
+  async function loadBookmarks() {
+    bmCtrl?.abort();
+    const ctrl = new AbortController();
+    bmCtrl = ctrl;
+    const seq = ++bmReqSeq;
+    bmLoading = true;
+    try {
+      const res = await fetchBookmarks(
+        selectedSessionKey || undefined,
+        bmQuery.trim() || undefined,
+        ctrl.signal
+      );
+      if (destroyed || seq !== bmReqSeq || ctrl.signal.aborted) return;
+      bookmarks = res.bookmarks;
+    } catch (err) {
+      if (destroyed || seq !== bmReqSeq || isAbortError(err)) return;
+      toast.error(err instanceof Error ? err.message : '加载收藏夹失败');
+    } finally {
+      if (seq === bmReqSeq && bmCtrl === ctrl) bmLoading = false;
+    }
+  }
+
+  function closeBookmarks() {
+    bookmarksOpen = false;
+    bmCtrl?.abort();
+    bmCtrl = null;
+    bmLoading = false;
+  }
+
+  function resetBookmarksState() {
+    closeBookmarks();
+    bmQuery = '';
+    bookmarks = [];
+  }
+
+  function openBookmarks() {
+    bookmarksOpen = true;
+    void loadBookmarks();
+  }
+
+  async function handleDeleteBookmark(id: number) {
+    try {
+      await deleteBookmark(id);
+      bookmarks = bookmarks.filter((b) => b.id !== id);
+      toast.success('已删除收藏');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除收藏失败');
+    }
+  }
 
   const ROLE_FILTERS: { value: string; label: string }[] = [
     { value: '', label: '全部' },
@@ -86,6 +147,7 @@
   let destroyed = false;
   $effect(() => () => {
     destroyed = true;
+    bmCtrl?.abort();
   });
 
   function resetMessages() {
@@ -110,6 +172,7 @@
         selectedSessionKey = '';
         editingLabel = false;
         resetMessages();
+        resetBookmarksState();
         deselected = true;
       }
       if (pendingMsgReload || deselected) {
@@ -217,6 +280,7 @@
   function selectSession(skey: string) {
     if (skey !== selectedSessionKey) {
       resetMessages();
+      resetBookmarksState();
     }
     selectedSessionKey = skey;
     editingLabel = false;
@@ -465,13 +529,22 @@
           </span>
         </div>
 
-        <button
-          type="button"
-          onclick={handleClearSession}
-          class="ui-btn-danger shrink-0 px-2.5 py-1 text-[11px]"
-        >
-          {activeSession ? '清空此会话' : '清空全部'}
-        </button>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onclick={openBookmarks}
+            class="ui-btn-secondary px-2.5 py-1 text-[11px]"
+          >
+            稍后看收藏
+          </button>
+          <button
+            type="button"
+            onclick={handleClearSession}
+            class="ui-btn-danger px-2.5 py-1 text-[11px]"
+          >
+            {activeSession ? '清空此会话' : '清空全部'}
+          </button>
+        </div>
       </div>
 
       <!-- Row 2: Search + Instant Segmented Role Filter -->
@@ -675,3 +748,79 @@
     {/if}
   </div>
 </section>
+
+<!-- Read-Later Bookmarks Modal (Item 6) -->
+<Modal
+  open={bookmarksOpen}
+  title={activeSession ? `稍后看收藏 · ${activeSession.label || shortId(activeSession.target_id)}` : '全部稍后看收藏'}
+  maxWidth="max-w-2xl"
+  onclose={closeBookmarks}
+>
+  <div class="space-y-3 text-xs">
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        void loadBookmarks();
+      }}
+      class="flex items-center gap-2"
+    >
+      <input
+        type="text"
+        bind:value={bmQuery}
+        placeholder="搜索收藏标题、要点或标签…"
+        class="ui-input flex-1 px-3 py-1.5 text-xs"
+      />
+      <button type="submit" disabled={bmLoading} class="ui-btn-secondary px-3 py-1.5 text-xs">
+        {bmLoading ? '搜索中…' : '检索'}
+      </button>
+    </form>
+
+    {#if bookmarks.length === 0}
+      <p class="py-8 text-center text-[var(--text-muted)]">
+        {bmLoading ? '加载中…' : '暂无收藏链接（QQ 发 /bookmark <链接> 或聊天直接说“帮我收藏这个链接”即可存入）'}
+      </p>
+    {:else}
+      <div class="max-h-96 space-y-2 overflow-y-auto">
+        {#each bookmarks as bm (bm.id)}
+          {@const href = safeExternalUrl(bm.url)}
+          <div class="ui-well p-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if href}
+                    <a
+                      {href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="font-semibold text-[var(--tone-sky-text)] hover:underline"
+                    >
+                      {bm.title || bm.url}
+                    </a>
+                  {:else}
+                    <span class="font-semibold text-[var(--text-primary)]">{bm.title || bm.url}</span>
+                  {/if}
+                  {#if bm.tags}
+                    <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[10px]">{bm.tags}</span>
+                  {/if}
+                </div>
+                {#if bm.summary}
+                  <p class="mt-1 leading-relaxed text-[var(--text-secondary)]">{bm.summary}</p>
+                {/if}
+                <div class="mt-1 text-[10px] text-[var(--text-faint)]">
+                  #{bm.id} · {bm.label || bm.session_key} · {bm.updated_local}
+                </div>
+              </div>
+              <button
+                type="button"
+                onclick={() => handleDeleteBookmark(bm.id)}
+                class="ui-btn-danger shrink-0 px-2 py-0.5 text-[11px]"
+              >
+                删
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+</Modal>

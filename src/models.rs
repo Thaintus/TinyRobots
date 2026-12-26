@@ -18,6 +18,10 @@ pub const MEME_MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MEME_MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 pub const MEME_MAX_COUNT: usize = 300;
 pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2.6-flare";
+pub const DEFAULT_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+pub const DEFAULT_TTS_MODEL: &str = "gpt-4o-mini-tts";
+pub const DEFAULT_TTS_VOICE: &str = "alloy";
+pub const MOOD_DECAY_HOURS: i64 = 4;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "你是用户的 QQ 熟人“坤坤”，平时一起摸鱼闲聊、互相调侃，也顺手帮忙盯着 Codex 和 Antigravity 的额度重置。\n",
@@ -337,6 +341,8 @@ pub struct LLMProvider {
     pub thinking_effort: String,
     pub model_thinking: HashMap<String, String>,
     pub last_quota: Option<Value>,
+    pub fallback_enabled: bool,
+    pub priority: i64,
 }
 
 impl LLMProvider {
@@ -367,6 +373,8 @@ impl LLMProvider {
             "model_thinking": self.model_thinking,
             "effective_thinking": self.effective_thinking(None),
             "last_quota": self.last_quota,
+            "fallback_enabled": self.fallback_enabled,
+            "priority": self.priority,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         })
@@ -403,6 +411,18 @@ pub struct ChatSettings {
     pub image_gen_enabled: bool,
     pub image_model: String,
     pub daily_image_limit: i64,
+    pub failover_enabled: bool,
+    pub tool_calling_enabled: bool,
+    pub typing_delay_enabled: bool,
+    pub proactive_daily_limit: i64,
+    pub embedding_provider_id: Option<i64>,
+    pub embedding_model: String,
+    pub night_reflection_enabled: bool,
+    pub voice_stt_enabled: bool,
+    pub stt_model: String,
+    pub voice_tts_enabled: bool,
+    pub tts_model: String,
+    pub tts_voice: String,
     pub updated_at: String,
 }
 
@@ -437,6 +457,18 @@ impl Default for ChatSettings {
             image_gen_enabled: true,
             image_model: DEFAULT_IMAGE_MODEL.to_string(),
             daily_image_limit: 10,
+            failover_enabled: true,
+            tool_calling_enabled: true,
+            typing_delay_enabled: true,
+            proactive_daily_limit: 4,
+            embedding_provider_id: None,
+            embedding_model: String::new(),
+            night_reflection_enabled: true,
+            voice_stt_enabled: false,
+            stt_model: DEFAULT_STT_MODEL.to_string(),
+            voice_tts_enabled: false,
+            tts_model: DEFAULT_TTS_MODEL.to_string(),
+            tts_voice: DEFAULT_TTS_VOICE.to_string(),
             updated_at: String::new(),
         }
     }
@@ -444,38 +476,19 @@ impl Default for ChatSettings {
 
 impl ChatSettings {
     pub fn to_public_value(&self) -> Value {
-        json!({
-            "enabled": self.enabled,
-            "system_prompt": self.system_prompt,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            "history_turns": self.history_turns,
-            "timeout_seconds": self.timeout_seconds,
-            "inject_reset_context": self.inject_reset_context,
-            "human_mode": self.human_mode,
-            "split_bubbles": self.split_bubbles,
-            "memory_enabled": self.memory_enabled,
-            "meme_enabled": self.meme_enabled,
-            "meme_cooldown_turns": self.meme_cooldown_turns,
-            "meme_online_search": self.meme_online_search,
-            "meme_auto_save_online": self.meme_auto_save_online,
-            "has_memecub_api_key": !self.memecub_api_key.is_empty(),
-            "memecub_api_key_masked": mask_api_key(&self.memecub_api_key),
-            "memory_provider_id": self.memory_provider_id,
-            "memory_model": self.memory_model,
-            "memory_batch_messages": self.memory_batch_messages,
-            "memory_idle_minutes": self.memory_idle_minutes,
-            "memory_recall_enabled": self.memory_recall_enabled,
-            "memory_familiarity_enabled": self.memory_familiarity_enabled,
-            "debounce_seconds": self.debounce_seconds,
-            "daily_state_enabled": self.daily_state_enabled,
-            "daily_user_limit": self.daily_user_limit,
-            "daily_token_limit": self.daily_token_limit,
-            "image_gen_enabled": self.image_gen_enabled,
-            "image_model": self.image_model,
-            "daily_image_limit": self.daily_image_limit,
-            "updated_at": self.updated_at,
-        })
+        let mut val = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("memecub_api_key");
+            obj.insert(
+                "has_memecub_api_key".to_string(),
+                Value::Bool(!self.memecub_api_key.is_empty()),
+            );
+            obj.insert(
+                "memecub_api_key_masked".to_string(),
+                Value::String(mask_api_key(&self.memecub_api_key)),
+            );
+        }
+        val
     }
 }
 
@@ -524,6 +537,12 @@ pub struct SessionNotes {
     pub affinity: i32,
     pub affinity_tier: String,
     pub affinity_label: String,
+    #[serde(default)]
+    pub mood: String,
+    #[serde(default)]
+    pub mood_updated_at: String,
+    #[serde(default)]
+    pub slang: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +560,12 @@ pub struct SessionFamiliarity {
     pub affinity: i32,
     pub affinity_tier: String,
     pub affinity_label: String,
+    #[serde(default)]
+    pub mood: String,
+    #[serde(default)]
+    pub mood_updated_at: String,
+    #[serde(default)]
+    pub slang: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overflow_count: Option<i64>,
 }
@@ -662,6 +687,108 @@ pub struct WeatherSubscription {
     pub last_checked_date: String,
     pub last_summary: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProactiveKind {
+    Reset,
+    Reminder,
+    Weather,
+    Checkin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reminder {
+    pub id: i64,
+    pub session_key: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub content: String,
+    pub fire_at: String,
+    pub repeat_rule: String,
+    pub notify_time: String,
+    pub reply_msg_id: String,
+    pub reply_msg_expires_at: String,
+    pub status: String,
+    pub created_at: String,
+    pub fired_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: i64,
+    pub session_key: String,
+    pub url: String,
+    pub title: String,
+    pub summary: String,
+    pub tags: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomTool {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub method: String,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub params_schema: Value,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    [
+        "authorization",
+        "cookie",
+        "token",
+        "key",
+        "secret",
+        "password",
+        "credential",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+pub fn mask_sensitive_headers(headers: &HashMap<String, String>) -> HashMap<String, String> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let masked = if is_sensitive_header_name(k) && !v.trim().is_empty() {
+                mask_api_key(v)
+            } else {
+                v.clone()
+            };
+            (k.clone(), masked)
+        })
+        .collect()
+}
+
+impl CustomTool {
+    pub fn to_public_value(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "method": self.method,
+            "url": self.url,
+            "headers": mask_sensitive_headers(&self.headers),
+            "params_schema": self.params_schema,
+            "enabled": self.enabled,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at: String,
 }
 
 // -------------------- Pure utility helpers --------------------

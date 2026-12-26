@@ -12,6 +12,7 @@ use url::Url;
 
 pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const GIF_FIRST_FRAME_SCAN_CAP: usize = 4 * 1024 * 1024; // 4 MiB
 
 #[derive(Debug, Error)]
@@ -173,9 +174,9 @@ pub fn is_ip_global(ip: IpAddr) -> bool {
             {
                 return false;
             }
-            // Reject documentation (2001:db8::/32) and IPv4-compatible ::/96
+            // Reject documentation (2001:db8::/32), Teredo (2001::/32), 6to4 (2002::/16), and IPv4-compatible ::/96
             let segs = v6.segments();
-            if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+            if (segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000)) || segs[0] == 0x2002 {
                 return false;
             }
             // Only global unicast 2000::/3
@@ -220,10 +221,18 @@ fn is_ipv4_global(v4: Ipv4Addr) -> bool {
     true
 }
 
-/// Returns true if the host is localhost, a disallowed literal IP, or resolves via DNS to any non-global IP.
+/// Returns true if the host is localhost/internal, a disallowed literal IP, fails DNS resolution
+/// (fail-closed against proxy DNS bypass), or resolves to any non-global IP.
 pub async fn is_disallowed_ip_host(hostname: &str) -> bool {
     let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host == "localhost" || host == "localhost.localdomain" {
+    if host.is_empty()
+        || host == "localhost"
+        || host == "localhost.localdomain"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
         return true;
     }
     // Strip IPv6 brackets if present
@@ -234,20 +243,22 @@ pub async fn is_disallowed_ip_host(hostname: &str) -> bool {
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return !is_ip_global(ip);
     }
-    // DNS lookup off async worker thread (if DNS fails, return false so reqwest raises a normal network error)
+    // Fail-closed DNS lookup: unresolvable or empty DNS blocks fetch (prevents proxy-only internal host bypass)
     let lookup_host = unbracketed.to_string();
     let disallowed = match tokio::net::lookup_host((lookup_host.as_str(), 443)).await {
         Ok(addrs) => {
+            let mut saw_any = false;
             let mut bad = false;
             for sa in addrs {
+                saw_any = true;
                 if !is_ip_global(sa.ip()) {
                     bad = true;
                     break;
                 }
             }
-            bad
+            !saw_any || bad
         }
-        Err(_) => false,
+        Err(_) => true,
     };
     disallowed
 }
@@ -589,6 +600,213 @@ pub fn parse_data_url_image(
         filename: filename.to_string(),
         size_bytes: raw.len(),
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioInput {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub filename: String,
+}
+
+pub fn looks_like_audio_attachment(content_type: &str, filename: &str, url: &str) -> bool {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct.starts_with("audio/") || ct == "voice" {
+        return true;
+    }
+    let fn_low = filename.to_ascii_lowercase();
+    let url_path = Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|| url.to_ascii_lowercase());
+    let exts = [
+        ".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".webm", ".amr", ".silk", ".slk", ".flac",
+    ];
+    exts.iter()
+        .any(|ext| fn_low.ends_with(ext) || url_path.ends_with(ext))
+}
+
+pub fn is_silk_bytes(raw: &[u8]) -> bool {
+    raw.starts_with(b"\x02#!SILK_V3") || raw.starts_with(b"#!SILK_V3")
+}
+
+/// Download a remote audio attachment safely with hop-by-hop redirect SSRF validation and bounded size.
+pub async fn download_audio_as_input(
+    client: &Client,
+    raw_url: &str,
+    declared_mime: &str,
+    filename: &str,
+    max_bytes: usize,
+    timeout_secs: f64,
+    skip_ssrf_for_test: bool,
+) -> Result<AudioInput, MediaError> {
+    let norm = normalize_attachment_url(raw_url);
+    let mut cur_url =
+        Url::parse(&norm).map_err(|_| MediaError::Invalid("语音链接格式无效".to_string()))?;
+
+    let mut final_resp = None;
+    for hop in 0..6 {
+        if !matches!(cur_url.scheme(), "http" | "https") {
+            return Err(MediaError::BlockedHost);
+        }
+        let host = cur_url.host_str().unwrap_or("");
+        if !skip_ssrf_for_test && is_disallowed_ip_host(host).await {
+            return Err(MediaError::BlockedHost);
+        }
+        let resp = client
+            .get(cur_url.clone())
+            .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    MediaError::Timeout
+                } else {
+                    MediaError::Network(e.to_string())
+                }
+            })?;
+        if resp.status().is_redirection() {
+            if hop >= 5 {
+                return Err(MediaError::Invalid("语音链接重定向次数过多".to_string()));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            if loc.is_empty() {
+                return Err(MediaError::Invalid("语音重定向缺少目标地址".to_string()));
+            }
+            cur_url = cur_url
+                .join(loc)
+                .map_err(|_| MediaError::Invalid("语音重定向地址无效".to_string()))?;
+            continue;
+        }
+        if resp.status().as_u16() >= 400 {
+            return Err(MediaError::Network(format!(
+                "HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.ok_or_else(|| MediaError::Invalid("语音下载未获得响应".to_string()))?;
+    let resp_mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let (buf, truncated) = crate::net::bytes_capped(resp, max_bytes)
+        .await
+        .map_err(|e| MediaError::Network(e.to_string()))?;
+    if truncated {
+        return Err(MediaError::Invalid(format!(
+            "语音文件过大（超过 {}MB 限制）",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    if buf.is_empty() {
+        return Err(MediaError::Invalid("语音内容为空".to_string()));
+    }
+    let (magic_mime, magic_ext) = detect_audio_magic(&buf);
+    let clean_decl = declared_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let usable_decl = if clean_decl.starts_with("audio/") && clean_decl != "audio/octet-stream" {
+        Some(clean_decl.as_str())
+    } else {
+        None
+    };
+    let clean_resp = resp_mime.to_ascii_lowercase();
+    let usable_resp = if clean_resp.starts_with("audio/") {
+        Some(clean_resp.as_str())
+    } else {
+        None
+    };
+    let mime_type = magic_mime
+        .or(usable_resp)
+        .or(usable_decl)
+        .unwrap_or("audio/mpeg")
+        .to_string();
+    let default_ext = magic_ext.unwrap_or(match mime_type.as_str() {
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/flac" => "flac",
+        "audio/mp4" | "audio/x-m4a" | "audio/aac" => "m4a",
+        "audio/amr" => "amr",
+        "audio/silk" => "silk",
+        _ => "mp3",
+    });
+
+    let raw_name = if !filename.trim().is_empty() {
+        filename.trim().to_string()
+    } else {
+        cur_url
+            .path_segments()
+            .and_then(|mut segs| segs.next_back())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("voice")
+            .to_string()
+    };
+    let low_name = raw_name.to_ascii_lowercase();
+    let has_audio_ext = [
+        ".mp3", ".wav", ".ogg", ".opus", ".m4a", ".mp4", ".webm", ".flac", ".amr", ".silk", ".slk",
+    ]
+    .iter()
+    .any(|ext| low_name.ends_with(ext));
+    let final_name = if has_audio_ext {
+        raw_name
+    } else {
+        format!("{raw_name}.{default_ext}")
+    };
+    Ok(AudioInput {
+        bytes: buf,
+        mime_type,
+        filename: final_name,
+    })
+}
+
+fn detect_audio_magic(bytes: &[u8]) -> (Option<&'static str>, Option<&'static str>) {
+    if is_silk_bytes(bytes) {
+        return (Some("audio/silk"), Some("silk"));
+    }
+    if bytes.starts_with(b"OggS") {
+        return (Some("audio/ogg"), Some("ogg"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return (Some("audio/wav"), Some("wav"));
+    }
+    if bytes.starts_with(b"fLaC") {
+        return (Some("audio/flac"), Some("flac"));
+    }
+    if bytes.starts_with(b"#!AMR") {
+        return (Some("audio/amr"), Some("amr"));
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return (Some("audio/mp4"), Some("m4a"));
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return (Some("audio/mpeg"), Some("mp3"));
+    }
+    (None, None)
 }
 
 pub fn should_recall_recent_image(text: &str) -> bool {

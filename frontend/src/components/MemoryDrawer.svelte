@@ -11,6 +11,7 @@
     fetchMemories,
     isAbortError,
     patchMemory,
+    reflectMemories,
     saveSessionNotes,
   } from '../lib/api';
   import { affinityBadgeClass, affinityTierInfo, copyText } from '../lib/format';
@@ -52,6 +53,9 @@
 
   let curating = $state(false);
   let compacting = $state(false);
+  let reflecting = $state(false);
+  let slangSaving = $state(false);
+  let newSlang = $state('');
   let expanded = $state(false);
   let busyIds = $state<Record<number, boolean>>({});
   let destroyed = false;
@@ -298,6 +302,92 @@
     }
   }
 
+  async function handleReflect() {
+    reflecting = true;
+    try {
+      const res = await reflectMemories(sessionKey);
+      if (destroyed) return;
+      if (res.skipped) {
+        toast.info(`跳过反思：${skipReasonLabel(res.reason, '消息不足')}`);
+      } else {
+        toast.success(
+          `夜间反思完成：印象${res.persona_updated ? '已更新' : '保持'} / +${res.slang_added ?? 0} 黑话 / 归档 ${res.archived_stale ?? 0}`
+        );
+      }
+      await load();
+      if (!destroyed) onchanged?.();
+    } catch (err) {
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '夜间反思失败');
+    } finally {
+      if (!destroyed) reflecting = false;
+    }
+  }
+
+  async function handleAddSlang(ev: SubmitEvent) {
+    ev.preventDefault();
+    const item = newSlang.trim();
+    if (!item || !familiarity || slangSaving) return;
+    if (Array.from(item).length < 2) {
+      toast.error('黑话/共同梗至少需要 2 个字符');
+      return;
+    }
+    const existing = familiarity.slang || [];
+    if (existing.some((s) => s.toLowerCase() === item.toLowerCase())) {
+      toast.info('这条黑话已经在列表里啦');
+      return;
+    }
+    if (existing.length >= 12) {
+      toast.error('单个会话最多保留 12 条黑话/共同梗，请先移除旧条目');
+      return;
+    }
+    slangSaving = true;
+    const next = [...existing, item];
+    try {
+      const res = await saveSessionNotes({ session_key: sessionKey, slang: next });
+      if (destroyed) return;
+      const savedSlang = Array.isArray(res.notes?.slang)
+        ? (res.notes.slang as string[])
+        : next;
+      newSlang = '';
+      familiarity = { ...familiarity, slang: savedSlang };
+      toast.success('已添加熟人黑话');
+    } catch (err) {
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '保存黑话失败');
+    } finally {
+      if (!destroyed) slangSaving = false;
+    }
+  }
+
+  async function handleRemoveSlang(item: string) {
+    if (!familiarity || slangSaving) return;
+    slangSaving = true;
+    const next = (familiarity.slang || []).filter((s) => s !== item);
+    try {
+      const res = await saveSessionNotes({ session_key: sessionKey, slang: next });
+      if (destroyed) return;
+      const savedSlang = Array.isArray(res.notes?.slang)
+        ? (res.notes.slang as string[])
+        : next;
+      familiarity = { ...familiarity, slang: savedSlang };
+    } catch (err) {
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '移除黑话失败');
+    } finally {
+      if (!destroyed) slangSaving = false;
+    }
+  }
+
+  async function handleClearMood() {
+    if (!familiarity) return;
+    try {
+      await saveSessionNotes({ session_key: sessionKey, mood: '' });
+      if (destroyed) return;
+      familiarity = { ...familiarity, mood: '' };
+      toast.success('已重置短期心情');
+    } catch (err) {
+      if (!destroyed) toast.error(err instanceof Error ? err.message : '重置心情失败');
+    }
+  }
+
   async function handleCopyMarkdown() {
     try {
       const res = await exportMemoriesMarkdown(sessionKey);
@@ -393,6 +483,16 @@
         >
           {familiarity.affinity_label} · {familiarity.affinity}
         </button>
+        {#if familiarity.mood}
+          <button
+            type="button"
+            onclick={handleClearMood}
+            title="当前短期心情（4小时自动回落，点击重置为平静）"
+            class="ui-badge ui-badge-fuchsia cursor-pointer rounded-full px-2 py-0.5 text-[11px]"
+          >
+            心情：{familiarity.mood} ×
+          </button>
+        {/if}
         {#if loading}
           <span class="text-[10px] text-[var(--text-faint)]">同步中…</span>
         {:else if familiarity.uncurated_count > 0}
@@ -438,6 +538,15 @@
           {compacting
             ? '压缩中…'
             : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
+        </button>
+        <button
+          type="button"
+          disabled={reflecting}
+          onclick={handleReflect}
+          title="执行夜间反思：融合近期语气到人格印象、提炼黑话并归档旧日记"
+          class="ui-btn-secondary px-2 py-1 text-[11px]"
+        >
+          {reflecting ? '反思中…' : '夜间反思'}
         </button>
         <button
           type="button"
@@ -711,6 +820,43 @@
               </span>
             {/if}
           {/each}
+        </div>
+      {/if}
+
+      <!-- Shared Slang / Inside Jokes (Item 4) -->
+      {#if familiarity}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] font-medium text-[var(--text-muted)]">黑话/梗：</span>
+          {#each familiarity.slang || [] as s (s)}
+            <span class="ui-badge ui-badge-violet rounded-full px-2.5 py-0.5 text-[11px]">
+              <span>{s}</span>
+              <button
+                type="button"
+                onclick={() => handleRemoveSlang(s)}
+                aria-label="移除黑话"
+                class="ml-0.5 cursor-pointer opacity-75 hover:opacity-100"
+              >
+                ×
+              </button>
+            </span>
+          {/each}
+          <form onsubmit={handleAddSlang} class="inline-flex items-center gap-1">
+            <input
+              type="text"
+              bind:value={newSlang}
+              disabled={slangSaving}
+              aria-label="新增熟人黑话或共同梗"
+              placeholder="新增黑话/专属外号…"
+              class="ui-input w-32 bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+            />
+            <button
+              type="submit"
+              disabled={slangSaving || Array.from(newSlang.trim()).length < 2}
+              class="ui-btn-secondary px-2 py-0.5 text-[11px]"
+            >
+              +
+            </button>
+          </form>
         </div>
       {/if}
 

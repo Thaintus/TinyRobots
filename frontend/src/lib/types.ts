@@ -71,6 +71,8 @@ export interface ProviderPublic {
   model_thinking: Record<string, ThinkingEffort>;
   effective_thinking: ThinkingEffort;
   last_quota: QuotaInfo | null;
+  fallback_enabled?: boolean;
+  priority?: number;
   usage?: ProviderUsageSummary;
   created_at: string;
   updated_at: string;
@@ -118,6 +120,18 @@ export interface ChatSettingsPublic {
   image_gen_enabled: boolean;
   image_model: string;
   daily_image_limit: number;
+  failover_enabled: boolean;
+  tool_calling_enabled: boolean;
+  typing_delay_enabled: boolean;
+  proactive_daily_limit: number;
+  embedding_provider_id: number | null;
+  embedding_model: string;
+  night_reflection_enabled: boolean;
+  voice_stt_enabled: boolean;
+  stt_model: string;
+  voice_tts_enabled: boolean;
+  tts_model: string;
+  tts_voice: string;
   updated_at: string;
 }
 
@@ -202,6 +216,9 @@ export interface SessionFamiliarity {
   affinity: number;
   affinity_tier: string;
   affinity_label: string;
+  mood?: string;
+  mood_updated_at?: string;
+  slang?: string[];
   overflow_count?: number;
   checkin_enabled?: boolean;
   last_checkin_at?: string;
@@ -270,7 +287,9 @@ export interface MonitorSource {
   enabled: boolean;
   default_enabled: boolean;
   overridden: boolean;
+  is_custom?: boolean;
   interval_seconds: number;
+  options?: Record<string, unknown>;
   last_checked_at: string | null;
   last_error: string | null;
   consecutive_errors: number;
@@ -325,6 +344,59 @@ export interface WeatherSubItem {
   label: string;
 }
 
+export interface ReminderItem {
+  id: number;
+  session_key: string;
+  label: string;
+  content: string;
+  fire_at: string;
+  fire_local: string;
+  repeat_rule: string;
+  repeat_label: string;
+  notify_time: string;
+  has_passive_reply: boolean;
+  status: string;
+}
+
+export interface BackupItem {
+  filename: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface FailoverEventInfo {
+  from: string;
+  to: string;
+  model: string;
+  reason: string;
+  at: string;
+}
+
+export interface BookmarkItem {
+  id: number;
+  session_key: string;
+  label: string;
+  url: string;
+  title: string;
+  summary: string;
+  tags: string;
+  created_at: string;
+  updated_at: string;
+  updated_local: string;
+}
+
+export interface CustomToolItem {
+  id: number;
+  name: string;
+  description: string;
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  params_schema: Record<string, unknown>;
+  enabled: boolean;
+  updated_at: string;
+}
+
 export interface MonitorOverview {
   qq_mode: string;
   qq_dry_run: boolean;
@@ -338,6 +410,9 @@ export interface MonitorOverview {
   source_order_custom?: boolean;
   latest_events: ResetEventItem[];
   weather_subscriptions: WeatherSubItem[];
+  reminders?: ReminderItem[];
+  backups?: BackupItem[];
+  last_failover?: FailoverEventInfo | null;
 }
 
 export interface SourceTestResult {

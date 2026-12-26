@@ -1,18 +1,26 @@
 use std::collections::{HashMap, HashSet};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tracing::info;
 
 use crate::config::SourceConfig;
 use crate::formatter::{format_local_time, get_zone};
-use crate::models::{event_kind_label, PushTarget, TargetType, WeatherSubscription};
+use crate::media::is_disallowed_ip_host;
+use crate::models::{
+    event_kind_label, is_sensitive_header_name, mask_api_key, PushTarget, TargetType, Tier,
+    WeatherSubscription,
+};
+use crate::reminders::{format_repeat_label, parse_reminder_spec};
 use crate::store::weather::WeatherSubPatch;
+use crate::store::{CustomSourceInput, StoreError};
 use crate::weather::{
     format_weather_push, normalize_notify_time, normalize_paused_until, normalize_weather_mode,
     normalize_weather_weekdays, weather_weekdays_label,
@@ -31,36 +39,93 @@ pub struct SourceOrderRequest {
 }
 
 fn order_configured_sources<'a>(
-    sources: &'a [SourceConfig],
+    sources: &'a [(SourceConfig, bool)],
     saved_order: &[String],
-) -> (Vec<&'a SourceConfig>, bool) {
+) -> (Vec<&'a (SourceConfig, bool)>, bool) {
     if saved_order.is_empty() {
         return (sources.iter().collect(), false);
     }
-    let by_name: HashMap<&str, &'a SourceConfig> =
-        sources.iter().map(|s| (s.name.as_str(), s)).collect();
+    let by_name: HashMap<&str, &'a (SourceConfig, bool)> =
+        sources.iter().map(|s| (s.0.name.as_str(), s)).collect();
     let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
-    let mut ordered: Vec<&'a SourceConfig> = Vec::with_capacity(sources.len());
+    let mut ordered: Vec<&'a (SourceConfig, bool)> = Vec::with_capacity(sources.len());
 
     for raw in saved_order {
         let name = raw.trim();
         if let Some(&src) = by_name.get(name) {
-            if seen.insert(src.name.as_str()) {
+            if seen.insert(src.0.name.as_str()) {
                 ordered.push(src);
             }
         }
     }
     for src in sources {
-        if seen.insert(src.name.as_str()) {
+        if seen.insert(src.0.name.as_str()) {
             ordered.push(src);
         }
     }
 
     let is_custom = ordered
         .iter()
-        .map(|s| s.name.as_str())
-        .ne(sources.iter().map(|s| s.name.as_str()));
+        .map(|s| s.0.name.as_str())
+        .ne(sources.iter().map(|s| s.0.name.as_str()));
     (ordered, is_custom)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CustomSourceWriteRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_rss_type")]
+    pub source_type: String,
+    #[serde(default = "default_comm_tier")]
+    pub tier: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_interval")]
+    pub interval_seconds: u64,
+    #[serde(default)]
+    pub options: Option<Map<String, Value>>,
+}
+
+fn mask_source_options(opts: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = opts.clone();
+    if let Some(Value::Object(hdrs)) = out.get_mut("headers") {
+        for (k, v) in hdrs.iter_mut() {
+            if is_sensitive_header_name(k) {
+                if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                    *v = Value::String(mask_api_key(s));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn default_rss_type() -> String {
+    "rss".to_string()
+}
+fn default_comm_tier() -> String {
+    "community".to_string()
+}
+fn default_interval() -> u64 {
+    180
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReminderCreateRequest {
+    pub session_key: String,
+    pub spec: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReminderListQuery {
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub include_done: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -137,12 +202,13 @@ pub async fn monitor_overview(
         let chat_settings = svc.store.get_chat_settings().unwrap_or_default();
         let overrides = svc.store.get_source_overrides().unwrap_or_default();
         let saved_order = svc.store.get_source_order().unwrap_or_default();
+        let all_sources = svc.all_sources();
         let (ordered_sources, source_order_custom) =
-            order_configured_sources(&svc.config.sources, &saved_order);
+            order_configured_sources(&all_sources, &saved_order);
 
         let sources_out: Vec<Value> = ordered_sources
             .into_iter()
-            .map(|src| {
+            .map(|(src, is_custom)| {
                 let st = states.get(&src.name);
                 let eff_enabled = overrides.get(&src.name).copied().unwrap_or(src.enabled);
                 let overridden = overrides
@@ -158,7 +224,9 @@ pub async fn monitor_overview(
                     "enabled": eff_enabled,
                     "default_enabled": src.enabled,
                     "overridden": overridden,
+                    "is_custom": is_custom,
                     "interval_seconds": src.interval_seconds,
+                    "options": mask_source_options(&src.options),
                     "last_checked_at": st.and_then(|s| s.last_checked_at).map(|dt| format_local_time(dt, tz)),
                     "last_error": st.and_then(|s| s.last_error.clone()),
                     "consecutive_errors": st.map(|s| s.consecutive_errors).unwrap_or(0),
@@ -229,6 +297,44 @@ pub async fn monitor_overview(
             .map(|w| weather_sub_with_label(w, &session_labels, &today_str))
             .collect();
 
+        let reminders: Vec<Value> = svc
+            .store
+            .list_reminders(None, true, 50)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let fire_local = crate::models::parse_iso_utc(Some(&r.fire_at))
+                    .map(|dt| format_local_time(dt, tz))
+                    .unwrap_or_else(|| r.fire_at.clone());
+                let lbl = session_labels
+                    .get(&r.session_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let repeat_label = format_repeat_label(&r.repeat_rule, &r.notify_time);
+                json!({
+                    "id": r.id,
+                    "session_key": r.session_key,
+                    "label": lbl,
+                    "content": r.content,
+                    "fire_at": r.fire_at,
+                    "fire_local": fire_local,
+                    "repeat_rule": r.repeat_rule,
+                    "repeat_label": repeat_label,
+                    "notify_time": r.notify_time,
+                    "has_passive_reply": !r.reply_msg_id.is_empty(),
+                    "status": r.status,
+                })
+            })
+            .collect();
+
+        let backups = svc.store.list_hot_backups().unwrap_or_default();
+        let last_failover: Option<Value> = svc
+            .store
+            .get_meta("last_llm_failover")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
         json!({
             "qq_mode": svc.config.qq.mode,
             "qq_dry_run": svc.config.qq.effective_dry_run(),
@@ -242,6 +348,9 @@ pub async fn monitor_overview(
             "source_order_custom": source_order_custom,
             "latest_events": latest_events,
             "weather_subscriptions": weather_subs,
+            "reminders": reminders,
+            "backups": backups,
+            "last_failover": last_failover,
         })
     })
     .await
@@ -257,12 +366,9 @@ pub async fn toggle_monitor_source(
     Json(body): Json<SourceToggleRequest>,
 ) -> ApiResult<Json<Value>> {
     require_auth(&state, &headers)?;
-    let src = state
+    let (src, _is_custom) = state
         .service
-        .config
-        .sources
-        .iter()
-        .find(|s| s.name == source_name)
+        .find_source(&source_name)
         .ok_or_else(|| ApiError::not_found(format!("数据源不存在: {source_name}")))?;
     state
         .service
@@ -283,6 +389,197 @@ pub async fn toggle_monitor_source(
     })))
 }
 
+async fn validate_custom_source_url(raw_url: &str, skip_ssrf: bool) -> ApiResult<String> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| ApiError::bad_request("数据源 URL 格式无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::bad_request("数据源 URL 仅支持 http/https"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::bad_request("数据源 URL 缺少域名"))?;
+    if !skip_ssrf && is_disallowed_ip_host(host).await {
+        return Err(ApiError::bad_request("数据源 URL 指向受限/内网地址，已拒绝"));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub async fn create_monitor_source(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<CustomSourceWriteRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let name = body.name.trim();
+    if name.eq_ignore_ascii_case("order") {
+        return Err(ApiError::bad_request(
+            "数据源标识 'order' 为系统保留路径，请换一个标识",
+        ));
+    }
+    if state
+        .service
+        .config
+        .sources
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(name))
+    {
+        return Err(ApiError::conflict(format!(
+            "数据源标识 '{name}' 与内置配置重名，请换一个标识"
+        )));
+    }
+    if state
+        .service
+        .store
+        .list_custom_sources()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(name))
+    {
+        return Err(ApiError::conflict(format!(
+            "自定义数据源 '{name}' 已存在，请使用编辑功能或更换标识"
+        )));
+    }
+    let clean_url =
+        validate_custom_source_url(&body.url, state.service.skip_ssrf_for_test).await?;
+    let input = CustomSourceInput {
+        name: name.to_string(),
+        label: body.label,
+        source_type: body.source_type,
+        tier: Tier::from_str_lossy(&body.tier),
+        url: clean_url,
+        enabled: body.enabled,
+        interval_seconds: body.interval_seconds,
+        options: body.options.unwrap_or_default(),
+    };
+    let saved = state
+        .service
+        .store
+        .upsert_custom_source(&input)
+        .map_err(|e| match e {
+            StoreError::Validation(msg) => ApiError::bad_request(msg),
+            other => ApiError::internal(other.to_string()),
+        })?;
+    let _ = state.service.store.clear_source_override(&saved.name);
+    info!("Created custom source [{}] ({})", saved.name, saved.source_type);
+    Ok(Json(json!({
+        "ok": true,
+        "source": {
+            "name": saved.name,
+            "label": saved.label,
+            "type": saved.source_type,
+            "tier": saved.tier.as_str(),
+            "url": saved.url,
+            "enabled": saved.enabled,
+            "interval_seconds": saved.interval_seconds,
+            "is_custom": true,
+        }
+    })))
+}
+
+pub async fn update_monitor_source(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(source_name): Path<String>,
+    Json(body): Json<CustomSourceWriteRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    if state
+        .service
+        .config
+        .sources
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(&source_name))
+    {
+        return Err(ApiError::bad_request(
+            "内置 config.yaml 数据源仅支持开关与排序，不可在此修改定义",
+        ));
+    }
+    let existing = state
+        .service
+        .store
+        .list_custom_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.name == source_name)
+        .ok_or_else(|| ApiError::not_found("自定义数据源不存在"))?;
+    let clean_url =
+        validate_custom_source_url(&body.url, state.service.skip_ssrf_for_test).await?;
+    let merged_options = match body.options {
+        Some(mut incoming) => {
+            // Preserve existing secret headers when client round-trips masked header values
+            if let (Some(Value::Object(inc_h)), Some(Value::Object(old_h))) = (
+                incoming.get_mut("headers"),
+                existing.options.get("headers"),
+            ) {
+                for (k, v) in inc_h.iter_mut() {
+                    if is_sensitive_header_name(k) {
+                        if let (Some(inc_s), Some(old_s)) =
+                            (v.as_str(), old_h.get(k).and_then(|ov| ov.as_str()))
+                        {
+                            if inc_s == mask_api_key(old_s) {
+                                *v = Value::String(old_s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            incoming
+        }
+        None => existing.options,
+    };
+    let input = CustomSourceInput {
+        name: existing.name,
+        label: body.label,
+        source_type: body.source_type,
+        tier: Tier::from_str_lossy(&body.tier),
+        url: clean_url,
+        enabled: body.enabled,
+        interval_seconds: body.interval_seconds,
+        // Preserve existing options when UI omits `options` on edit
+        options: merged_options,
+    };
+    let saved = state
+        .service
+        .store
+        .upsert_custom_source(&input)
+        .map_err(|e| match e {
+            StoreError::Validation(msg) => ApiError::bad_request(msg),
+            other => ApiError::internal(other.to_string()),
+        })?;
+    let _ = state.service.store.clear_source_override(&saved.name);
+    Ok(Json(json!({ "ok": true, "name": saved.name })))
+}
+
+pub async fn delete_monitor_source(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(source_name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    if state
+        .service
+        .config
+        .sources
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(&source_name))
+    {
+        return Err(ApiError::bad_request(
+            "内置 config.yaml 数据源不可删除，可直接关闭开关",
+        ));
+    }
+    let ok = state
+        .service
+        .store
+        .delete_custom_source(&source_name)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !ok {
+        return Err(ApiError::not_found("自定义数据源不存在"));
+    }
+    info!("Deleted custom monitor source [{source_name}]");
+    Ok(Json(json!({ "ok": true })))
+}
+
 pub async fn save_monitor_sources_order(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -295,8 +592,9 @@ pub async fn save_monitor_sources_order(
     let svc = state.service.clone();
     let req_order = body.order;
     let (canonical, is_custom) = tokio::task::spawn_blocking(move || {
-        let (ordered, is_custom) = order_configured_sources(&svc.config.sources, &req_order);
-        let canonical: Vec<String> = ordered.into_iter().map(|s| s.name.clone()).collect();
+        let all_sources = svc.all_sources();
+        let (ordered, is_custom) = order_configured_sources(&all_sources, &req_order);
+        let canonical: Vec<String> = ordered.into_iter().map(|(s, _)| s.name.clone()).collect();
         if is_custom {
             svc.store.set_source_order(&canonical)?;
         } else {
@@ -646,4 +944,198 @@ pub async fn test_weather_sub(
         "is_rain_or_snow": report.today.is_rain_or_snow(),
         "message": msg,
     })))
+}
+
+// -------------------- SQLite Online Hot Backups (Item 7b) --------------------
+
+pub async fn list_backups(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let backups = state
+        .service
+        .store
+        .list_hot_backups()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(json!({ "backups": backups })))
+}
+
+pub async fn create_backup(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let store = state.service.store.clone();
+    let tz = state.service.config.app.timezone.clone();
+    let (created, backups) = tokio::task::spawn_blocking(move || {
+        let info = store.create_hot_backup(&tz, 7)?;
+        let list = store.list_hot_backups()?;
+        Ok::<_, StoreError>((info, list))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    info!(
+        "Created manual SQLite hot backup {} ({} bytes)",
+        created.filename, created.size_bytes
+    );
+    Ok(Json(json!({ "ok": true, "backup": created, "backups": backups })))
+}
+
+pub async fn download_backup(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(filename): Path<String>,
+) -> ApiResult<Response> {
+    require_auth(&state, &headers)?;
+    let path = state
+        .service
+        .store
+        .resolve_backup_path(&filename)
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    // Defense-in-depth canonical containment check inside backups_dir()
+    let dir_canon = std::fs::canonicalize(state.service.store.backups_dir())
+        .map_err(|_| ApiError::not_found("备份目录不存在"))?;
+    let path_canon =
+        std::fs::canonicalize(&path).map_err(|_| ApiError::not_found("备份文件不存在"))?;
+    if !path_canon.starts_with(&dir_canon) {
+        return Err(ApiError::not_found("备份文件不存在"));
+    }
+    // ponytail: in-memory read for compact personal SQLite DB (<20MB); switch to ReaderStream if DB exceeds ~50MB
+    let bytes = tokio::fs::read(&path_canon)
+        .await
+        .map_err(|e| ApiError::internal(format!("读取备份文件失败：{e}")))?;
+    let clean_name = path_canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tinyrobots.db");
+    let disp = format!("attachment; filename=\"{clean_name}\"");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_DISPOSITION, disp)
+        .header(CACHE_CONTROL, "private, no-store")
+        .body(Body::from(bytes))
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+// -------------------- Scheduled Reminders (Item 1) --------------------
+
+pub async fn list_reminders(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<ReminderListQuery>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let tz = &state.service.config.app.timezone;
+    let labels = state.service.store.get_session_labels().unwrap_or_default();
+    let rows = state
+        .service
+        .store
+        .list_reminders(q.session_key.as_deref(), !q.include_done, 100)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let fire_local = crate::models::parse_iso_utc(Some(&r.fire_at))
+                .map(|dt| format_local_time(dt, tz))
+                .unwrap_or_else(|| r.fire_at.clone());
+            json!({
+                "id": r.id,
+                "session_key": r.session_key,
+                "label": labels.get(&r.session_key).cloned().unwrap_or_default(),
+                "content": r.content,
+                "fire_at": r.fire_at,
+                "fire_local": fire_local,
+                "repeat_rule": r.repeat_rule,
+                "repeat_label": format_repeat_label(&r.repeat_rule, &r.notify_time),
+                "notify_time": r.notify_time,
+                "has_passive_reply": !r.reply_msg_id.is_empty(),
+                "status": r.status,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "reminders": items })))
+}
+
+pub async fn create_reminder(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ReminderCreateRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let skey = body.session_key.trim();
+    if skey.is_empty() || skey.len() > 200 || skey.chars().any(|c| c.is_control()) {
+        return Err(ApiError::bad_request("无效的会话标识"));
+    }
+    if body.spec.chars().count() > 500 {
+        return Err(ApiError::bad_request("提醒描述过长（最多 500 字符）"));
+    }
+    let Some((tt, tid)) = skey.split_once(':') else {
+        return Err(ApiError::bad_request("无效的会话标识（格式如 c2c:xxx）"));
+    };
+    if !matches!(tt, "c2c" | "group" | "channel" | "web") || tid.trim().is_empty() {
+        return Err(ApiError::bad_request("无效的会话目标类型"));
+    }
+    let tz = &state.service.config.app.timezone;
+    let parsed = parse_reminder_spec(&body.spec, tz, Utc::now()).map_err(ApiError::bad_request)?;
+    let rem = state
+        .service
+        .store
+        .create_reminder(
+            skey,
+            tt,
+            tid.trim(),
+            &parsed.content,
+            parsed.fire_at,
+            &parsed.repeat_rule,
+            &parsed.notify_time,
+            None,
+        )
+        .map_err(|e| match e {
+            StoreError::Validation(msg) => ApiError::bad_request(msg),
+            other => ApiError::internal(other.to_string()),
+        })?;
+    let fire_local = format_local_time(parsed.fire_at, tz);
+    let label = state
+        .service
+        .store
+        .get_session_label(&rem.session_key)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "reminder": {
+            "id": rem.id,
+            "session_key": rem.session_key,
+            "label": label,
+            "content": rem.content,
+            "fire_at": rem.fire_at,
+            "fire_local": fire_local,
+            "repeat_rule": rem.repeat_rule,
+            "repeat_label": format_repeat_label(&rem.repeat_rule, &rem.notify_time),
+            "notify_time": rem.notify_time,
+            "has_passive_reply": !rem.reply_msg_id.is_empty(),
+            "status": rem.status,
+        }
+    })))
+}
+
+pub async fn delete_reminder(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(reminder_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let ok = state
+        .service
+        .store
+        .delete_reminder(reminder_id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !ok {
+        return Err(ApiError::not_found("提醒不存在"));
+    }
+    Ok(Json(json!({ "ok": true })))
 }

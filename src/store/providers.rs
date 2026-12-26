@@ -8,7 +8,8 @@ use crate::formatter::get_zone;
 use crate::models::{
     iso_utc, normalize_model_thinking, normalize_thinking_effort, now_iso_utc, truncate_chars,
     ChatSettings, LLMProvider, ModelUsageEntry, ProviderUsageSummary, TodayUsageStats,
-    DEFAULT_IMAGE_MODEL, DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_IMAGE_MODEL, DEFAULT_STT_MODEL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
 };
 use crate::store::{Store, StoreError, StoreResult};
 
@@ -62,6 +63,8 @@ fn row_to_provider(r: &Row<'_>) -> rusqlite::Result<LLMProvider> {
         thinking_effort: normalize_thinking_effort(Some(&eff_raw), "medium"),
         model_thinking: normalize_model_thinking(&mt_parsed),
         last_quota,
+        fallback_enabled: r.get::<_, i64>("fallback_enabled").unwrap_or(1) != 0,
+        priority: r.get::<_, i64>("priority").unwrap_or(100),
     })
 }
 
@@ -101,12 +104,57 @@ impl Store {
 
     pub fn list_providers(&self) -> StoreResult<Vec<LLMProvider>> {
         let conn = self.lock_conn();
-        let mut stmt =
-            conn.prepare("SELECT * FROM llm_providers ORDER BY is_active DESC, id ASC")?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM llm_providers ORDER BY is_active DESC, priority ASC, id ASC")?;
         let rows = stmt
             .query_map([], row_to_provider)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_failover_providers(&self, exclude_id: i64) -> StoreResult<Vec<LLMProvider>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM llm_providers WHERE id != ? AND fallback_enabled != 0 ORDER BY priority ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![exclude_id], row_to_provider)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|p| {
+                !p.base_url.trim().is_empty()
+                    && !p.model.trim().is_empty()
+                    && (!p.api_key.trim().is_empty()
+                        || p.base_url.contains("127.0.0.1")
+                        || p.base_url.contains("localhost"))
+            })
+            .collect())
+    }
+
+    pub fn update_provider_failover(
+        &self,
+        provider_id: i64,
+        fallback_enabled: Option<bool>,
+        priority: Option<i64>,
+    ) -> StoreResult<Option<LLMProvider>> {
+        let Some(existing) = self.get_provider(provider_id)? else {
+            return Ok(None);
+        };
+        let new_fb = fallback_enabled.unwrap_or(existing.fallback_enabled);
+        let new_prio = priority.unwrap_or(existing.priority).clamp(1, 999);
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE llm_providers SET fallback_enabled = ?, priority = ?, updated_at = ? WHERE id = ?",
+            params![if new_fb { 1 } else { 0 }, new_prio, now_iso_utc(), provider_id],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT * FROM llm_providers WHERE id = ?",
+                params![provider_id],
+                row_to_provider,
+            )
+            .optional()?)
     }
 
     pub fn get_provider(&self, provider_id: i64) -> StoreResult<Option<LLMProvider>> {
@@ -419,6 +467,10 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE chat_settings SET memory_provider_id = NULL WHERE memory_provider_id = ?",
+            params![provider_id],
+        )?;
+        tx.execute(
+            "UPDATE chat_settings SET embedding_provider_id = NULL WHERE embedding_provider_id = ?",
             params![provider_id],
         )?;
         if existing.is_active {
@@ -749,6 +801,45 @@ impl Store {
                         .get::<_, i64>("daily_image_limit")
                         .unwrap_or(10)
                         .clamp(0, 200),
+                    failover_enabled: r.get::<_, i64>("failover_enabled").unwrap_or(1) != 0,
+                    tool_calling_enabled: r.get::<_, i64>("tool_calling_enabled").unwrap_or(1) != 0,
+                    typing_delay_enabled: r.get::<_, i64>("typing_delay_enabled").unwrap_or(1) != 0,
+                    proactive_daily_limit: r
+                        .get::<_, i64>("proactive_daily_limit")
+                        .unwrap_or(4)
+                        .clamp(0, 50),
+                    embedding_provider_id: r.get("embedding_provider_id").unwrap_or(None),
+                    embedding_model: r.get("embedding_model").unwrap_or_default(),
+                    night_reflection_enabled: r
+                        .get::<_, i64>("night_reflection_enabled")
+                        .unwrap_or(1)
+                        != 0,
+                    voice_stt_enabled: r.get::<_, i64>("voice_stt_enabled").unwrap_or(0) != 0,
+                    stt_model: {
+                        let m: String = r.get("stt_model").unwrap_or_default();
+                        if m.trim().is_empty() {
+                            DEFAULT_STT_MODEL.to_string()
+                        } else {
+                            m.trim().to_string()
+                        }
+                    },
+                    voice_tts_enabled: r.get::<_, i64>("voice_tts_enabled").unwrap_or(0) != 0,
+                    tts_model: {
+                        let m: String = r.get("tts_model").unwrap_or_default();
+                        if m.trim().is_empty() {
+                            DEFAULT_TTS_MODEL.to_string()
+                        } else {
+                            m.trim().to_string()
+                        }
+                    },
+                    tts_voice: {
+                        let v: String = r.get("tts_voice").unwrap_or_default();
+                        if v.trim().is_empty() {
+                            DEFAULT_TTS_VOICE.to_string()
+                        } else {
+                            v.trim().to_string()
+                        }
+                    },
                     updated_at: r.get("updated_at")?,
                 })
             })
@@ -775,7 +866,32 @@ impl Store {
             }
         };
         let mem_pid = s.memory_provider_id.filter(|&id| id > 0);
+        let emb_pid = s.embedding_provider_id.filter(|&id| id > 0);
         let debounce = (s.debounce_seconds.clamp(0.0, 8.0) * 10.0).round() / 10.0;
+        let stt_model = {
+            let t = s.stt_model.trim();
+            if t.is_empty() {
+                DEFAULT_STT_MODEL.to_string()
+            } else {
+                truncate_chars(t, 120)
+            }
+        };
+        let tts_model = {
+            let t = s.tts_model.trim();
+            if t.is_empty() {
+                DEFAULT_TTS_MODEL.to_string()
+            } else {
+                truncate_chars(t, 120)
+            }
+        };
+        let tts_voice = {
+            let t = s.tts_voice.trim();
+            if t.is_empty() {
+                DEFAULT_TTS_VOICE.to_string()
+            } else {
+                truncate_chars(t, 64)
+            }
+        };
 
         let conn = self.lock_conn();
         conn.execute(
@@ -788,9 +904,12 @@ impl Store {
                 memory_batch_messages, memory_idle_minutes, memory_recall_enabled,
                 memory_familiarity_enabled, debounce_seconds, daily_state_enabled,
                 daily_user_limit, daily_token_limit, image_gen_enabled, image_model,
-                daily_image_limit, updated_at
+                daily_image_limit, failover_enabled, tool_calling_enabled, typing_delay_enabled,
+                proactive_daily_limit, embedding_provider_id, embedding_model,
+                night_reflection_enabled, voice_stt_enabled, stt_model,
+                voice_tts_enabled, tts_model, tts_voice, updated_at
             ) VALUES (
-                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
@@ -821,6 +940,18 @@ impl Store {
                 image_gen_enabled = excluded.image_gen_enabled,
                 image_model = excluded.image_model,
                 daily_image_limit = excluded.daily_image_limit,
+                failover_enabled = excluded.failover_enabled,
+                tool_calling_enabled = excluded.tool_calling_enabled,
+                typing_delay_enabled = excluded.typing_delay_enabled,
+                proactive_daily_limit = excluded.proactive_daily_limit,
+                embedding_provider_id = excluded.embedding_provider_id,
+                embedding_model = excluded.embedding_model,
+                night_reflection_enabled = excluded.night_reflection_enabled,
+                voice_stt_enabled = excluded.voice_stt_enabled,
+                stt_model = excluded.stt_model,
+                voice_tts_enabled = excluded.voice_tts_enabled,
+                tts_model = excluded.tts_model,
+                tts_voice = excluded.tts_voice,
                 updated_at = excluded.updated_at
             ",
             params![
@@ -852,6 +983,18 @@ impl Store {
                 if s.image_gen_enabled { 1 } else { 0 },
                 img_model,
                 s.daily_image_limit.clamp(0, 200),
+                if s.failover_enabled { 1 } else { 0 },
+                if s.tool_calling_enabled { 1 } else { 0 },
+                if s.typing_delay_enabled { 1 } else { 0 },
+                s.proactive_daily_limit.clamp(0, 50),
+                emb_pid,
+                truncate_chars(s.embedding_model.trim(), 180),
+                if s.night_reflection_enabled { 1 } else { 0 },
+                if s.voice_stt_enabled { 1 } else { 0 },
+                stt_model,
+                if s.voice_tts_enabled { 1 } else { 0 },
+                tts_model,
+                tts_voice,
                 now,
             ],
         )?;

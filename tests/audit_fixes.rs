@@ -1096,7 +1096,7 @@ async fn test_natural_language_weather_policy_weekdays_pause_and_scheduler() {
     // 4. End-to-end natural chat directive execution + scheduler weekday/pause enforcement
     let llm_replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
         r#"行，周末撤掉，只留工作日的早报。[WEATHER_SET:{"weekdays":"1,2,3,4,5"}]"#.to_string(),
-        r#"好嘞，明天先停一天。[WEATHER_SET:{"paused_until":"2026-12-22"}]"#.to_string(),
+        r#"好嘞，明天先停一天。[WEATHER_SET:{"paused_until":"2099-12-22"}]"#.to_string(),
         r#"行，换成朝阳区早上八点半，仅雨雪提醒。[WEATHER_SET:{"location":"北京朝阳区","mode":"rain_snow","notify_time":"08:30","weekdays":"1,2,3,4,5,6,7","paused_until":""}]"#.to_string(),
     ])));
     let llm_replies_c = llm_replies.clone();
@@ -1283,14 +1283,14 @@ async fn test_natural_language_weather_policy_weekdays_pause_and_scheduler() {
         .await;
     assert_eq!(st_mon.sent, 1, "Monday must send for workday schedule");
 
-    // Turn 2: "明天先暂停一天" -> sets paused_until=2026-12-22
+    // Turn 2: "明天先暂停一天" -> sets paused_until=2099-12-22
     let rep2 = chat.reply(skey, "明天先暂停一天", vec![]).await.unwrap();
-    assert!(rep2.text.contains("2026-12-22"), "reply={}", rep2.text);
+    assert!(rep2.text.contains("2099-12-22"), "reply={}", rep2.text);
     let sub2 = store.get_weather_subscription(skey).unwrap().unwrap();
-    assert_eq!(sub2.paused_until, "2026-12-22");
-    let _ = store.mark_weather_checked(skey, "2026-12-21", None, "");
+    assert_eq!(sub2.paused_until, "2099-12-22");
+    let _ = store.mark_weather_checked(skey, "2099-12-21", None, "");
 
-    let tue_utc = Utc.with_ymd_and_hms(2026, 12, 21, 23, 5, 0).unwrap(); // 2026-12-22 07:05 (paused)
+    let tue_utc = Utc.with_ymd_and_hms(2099, 12, 21, 23, 5, 0).unwrap(); // 2099-12-22 07:05 (paused)
     let svc3 = Arc::new(MonitorService::with_components(
         make_config(&tmp),
         store.clone(),
@@ -1309,7 +1309,7 @@ async fn test_natural_language_weather_policy_weekdays_pause_and_scheduler() {
     assert_eq!(st_tue.sent, 0, "Paused date must be skipped");
     assert_eq!(st_tue.skipped, 1);
 
-    let wed_utc = Utc.with_ymd_and_hms(2026, 12, 22, 23, 5, 0).unwrap(); // 2026-12-23 07:05 (resumed!)
+    let wed_utc = Utc.with_ymd_and_hms(2099, 12, 22, 23, 5, 0).unwrap(); // 2099-12-23 07:05 (resumed!)
     let svc4 = Arc::new(MonitorService::with_components(
         make_config(&tmp),
         store.clone(),

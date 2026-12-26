@@ -41,6 +41,18 @@ pub struct ProviderWriteRequest {
     pub thinking_effort: Option<String>,
     #[serde(default)]
     pub model_thinking: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub fallback_enabled: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProviderFailoverWriteRequest {
+    #[serde(default)]
+    pub fallback_enabled: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i64>,
 }
 
 fn default_openai_proto() -> String {
@@ -312,6 +324,8 @@ fn resolve_probe_provider(
         thinking_effort,
         model_thinking,
         last_quota: None,
+        fallback_enabled: false,
+        priority: 100,
     })
 }
 
@@ -402,7 +416,7 @@ pub async fn create_provider(
         thinking_effort: Some(t_effort),
         model_thinking: Some(m_thinking),
     };
-    let created = state
+    let mut created = state
         .service
         .store
         .create_provider(&input)
@@ -411,6 +425,16 @@ pub async fn create_provider(
             StoreError::Validation(msg) => ApiError::bad_request(msg),
             other => ApiError::internal(other.to_string()),
         })?;
+    if body.fallback_enabled.is_some() || body.priority.is_some() {
+        if let Some(upd) = state
+            .service
+            .store
+            .update_provider_failover(created.id, body.fallback_enabled, body.priority)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            created = upd;
+        }
+    }
     info!(
         "Created LLM provider id={} name={} protocol={} model={}",
         created.id, created.name, created.protocol, created.model
@@ -472,7 +496,7 @@ pub async fn update_provider(
         thinking_effort: t_effort,
         model_thinking: m_thinking,
     };
-    let updated = state
+    let mut updated = state
         .service
         .store
         .update_provider(provider_id, &input)
@@ -482,6 +506,16 @@ pub async fn update_provider(
             other => ApiError::internal(other.to_string()),
         })?
         .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
+    if body.fallback_enabled.is_some() || body.priority.is_some() {
+        if let Some(upd) = state
+            .service
+            .store
+            .update_provider_failover(updated.id, body.fallback_enabled, body.priority)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            updated = upd;
+        }
+    }
 
     info!(
         "Updated LLM provider id={} name={} model={} active={}",
@@ -554,6 +588,30 @@ pub async fn patch_provider_thinking(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
 
+    let tz = &state.service.config.app.timezone;
+    let usage_map = state
+        .service
+        .store
+        .get_provider_usage_summary(tz, Some(updated.id), None)
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "provider": provider_with_usage(&updated, &usage_map, tz)
+    })))
+}
+
+pub async fn patch_provider_failover(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<i64>,
+    Json(body): Json<ProviderFailoverWriteRequest>,
+) -> ApiResult<Json<Value>> {
+    require_auth(&state, &headers)?;
+    let updated = state
+        .service
+        .store
+        .update_provider_failover(provider_id, body.fallback_enabled, body.priority)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found("供应商不存在"))?;
     let tz = &state.service.config.app.timezone;
     let usage_map = state
         .service

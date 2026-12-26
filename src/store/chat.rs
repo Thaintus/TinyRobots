@@ -731,10 +731,13 @@ impl Store {
         };
         let now = now_iso_utc();
 
+        let fact_changed = new_fact != cur.fact;
         let upd = conn.execute(
             "
             UPDATE user_memories
-            SET fact = ?, kind = ?, event_date = ?, follow_up = ?, archived = ?, updated_at = ?
+            SET fact = ?, kind = ?, event_date = ?, follow_up = ?, archived = ?,
+                embedding = CASE WHEN ? != 0 THEN NULL ELSE embedding END,
+                updated_at = ?
             WHERE id = ?
             ",
             params![
@@ -743,6 +746,7 @@ impl Store {
                 new_date,
                 if new_fu { 1 } else { 0 },
                 if new_arch { 1 } else { 0 },
+                if fact_changed { 1 } else { 0 },
                 now,
                 memory_id,
             ],
@@ -1064,23 +1068,49 @@ impl Store {
             affinity: DEFAULT_AFFINITY,
             affinity_tier: def_tier.to_string(),
             affinity_label: def_lbl.to_string(),
+            mood: String::new(),
+            mood_updated_at: String::new(),
+            slang: Vec::new(),
         };
         if skey.is_empty() {
             return Ok(empty);
         }
+        type NotesTuple = (String, i64, String, Option<i32>, String, String, String);
         let conn = self.lock_conn();
-        let row: Option<(String, i64, String, Option<i32>)> = conn
+        let row: Option<NotesTuple> = conn
             .query_row(
-                "SELECT rolling_summary, summary_through_id, persona_note, affinity FROM memory_cursor WHERE session_key = ?",
+                "SELECT rolling_summary, summary_through_id, persona_note, affinity, mood, mood_updated_at, slang_json FROM memory_cursor WHERE session_key = ?",
                 params![skey],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    ))
+                },
             )
             .optional()?;
-        let Some((rolling_summary, summary_through_id, persona_note, raw_aff)) = row else {
+        let Some((
+            rolling_summary,
+            summary_through_id,
+            persona_note,
+            raw_aff,
+            raw_mood,
+            raw_mood_at,
+            slang_raw,
+        )) = row
+        else {
             return Ok(empty);
         };
         let aff = clamp_affinity(raw_aff.unwrap_or(DEFAULT_AFFINITY));
         let (a_tier, a_lbl) = affinity_tier(aff);
+        let (mood, mood_updated_at) =
+            crate::store::extras::decay_mood_if_stale(raw_mood, raw_mood_at, Utc::now());
+        let slang: Vec<String> = serde_json::from_str(&slang_raw).unwrap_or_default();
         Ok(SessionNotes {
             rolling_summary,
             summary_through_id,
@@ -1088,6 +1118,9 @@ impl Store {
             affinity: aff,
             affinity_tier: a_tier.to_string(),
             affinity_label: a_lbl.to_string(),
+            mood,
+            mood_updated_at,
+            slang,
         })
     }
 
@@ -1143,6 +1176,9 @@ impl Store {
             affinity: new_aff,
             affinity_tier: a_tier.to_string(),
             affinity_label: a_lbl.to_string(),
+            mood: cur.mood,
+            mood_updated_at: cur.mood_updated_at,
+            slang: cur.slang,
         })
     }
 
@@ -1262,6 +1298,9 @@ impl Store {
             summary_through_id: i64,
             persona_note: String,
             affinity: Option<i32>,
+            mood: String,
+            mood_updated_at: String,
+            slang_json: String,
         }
 
         let skey = session_key.trim();
@@ -1270,7 +1309,8 @@ impl Store {
             .query_row(
                 "
                 SELECT active_days, total_user_turns, last_message_id, last_curated_at,
-                       rolling_summary, summary_through_id, persona_note, affinity
+                       rolling_summary, summary_through_id, persona_note, affinity,
+                       mood, mood_updated_at, slang_json
                 FROM memory_cursor
                 WHERE session_key = ?
                 ",
@@ -1285,6 +1325,9 @@ impl Store {
                         summary_through_id: r.get(5)?,
                         persona_note: r.get(6)?,
                         affinity: r.get(7)?,
+                        mood: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                        mood_updated_at: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        slang_json: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     })
                 },
             )
@@ -1334,6 +1377,10 @@ impl Store {
             None
         };
 
+        let (mood, mood_updated_at) =
+            crate::store::extras::decay_mood_if_stale(cur.mood, cur.mood_updated_at, Utc::now());
+        let slang: Vec<String> = serde_json::from_str(&cur.slang_json).unwrap_or_default();
+
         Ok(SessionFamiliarity {
             level: level.to_string(),
             label: label.to_string(),
@@ -1348,6 +1395,9 @@ impl Store {
             affinity: aff,
             affinity_tier: aff_tier.to_string(),
             affinity_label: aff_label.to_string(),
+            mood,
+            mood_updated_at,
+            slang,
             overflow_count,
         })
     }

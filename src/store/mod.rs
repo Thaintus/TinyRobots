@@ -1,9 +1,11 @@
 pub mod chat;
+pub mod extras;
 pub mod memes;
 pub mod monitor;
 pub mod providers;
 pub mod weather;
 
+pub use extras::{CustomSourceInput, CustomToolInput};
 pub use providers::{ProviderInput, UsageRecord};
 
 use std::collections::HashSet;
@@ -40,6 +42,7 @@ pub struct Store {
     pub db_path: PathBuf,
     pub memes_dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    backup_lock: Arc<Mutex<()>>,
     fts_enabled: bool,
 }
 
@@ -157,6 +160,7 @@ impl Store {
             db_path,
             memes_dir,
             conn: Arc::new(Mutex::new(conn)),
+            backup_lock: Arc::new(Mutex::new(())),
             fts_enabled,
         })
     }
@@ -396,6 +400,62 @@ impl Store {
                 last_summary TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS custom_sources (
+                name TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'community',
+                url TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                interval_seconds INTEGER NOT NULL DEFAULT 180,
+                options_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reminders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                fire_at TEXT NOT NULL,
+                repeat_rule TEXT NOT NULL DEFAULT '',
+                notify_time TEXT NOT NULL DEFAULT '',
+                reply_msg_id TEXT NOT NULL DEFAULT '',
+                reply_msg_expires_at TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                fired_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_reminders_status_fire ON reminders(status, fire_at);
+            CREATE INDEX IF NOT EXISTS idx_reminders_session ON reminders(session_key, status, fire_at);
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                embedding BLOB,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(session_key, url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bookmarks_session ON bookmarks(session_key, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS custom_tools (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL,
+                method TEXT NOT NULL DEFAULT 'GET',
+                url TEXT NOT NULL,
+                headers_json TEXT NOT NULL DEFAULT '{}',
+                params_schema_json TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -422,6 +482,18 @@ impl Store {
             ("image_gen_enabled", "ALTER TABLE chat_settings ADD COLUMN image_gen_enabled INTEGER NOT NULL DEFAULT 1"),
             ("image_model", "ALTER TABLE chat_settings ADD COLUMN image_model TEXT NOT NULL DEFAULT 'gpt-image-2.6-flare'"),
             ("daily_image_limit", "ALTER TABLE chat_settings ADD COLUMN daily_image_limit INTEGER NOT NULL DEFAULT 10"),
+            ("failover_enabled", "ALTER TABLE chat_settings ADD COLUMN failover_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("tool_calling_enabled", "ALTER TABLE chat_settings ADD COLUMN tool_calling_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("typing_delay_enabled", "ALTER TABLE chat_settings ADD COLUMN typing_delay_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("proactive_daily_limit", "ALTER TABLE chat_settings ADD COLUMN proactive_daily_limit INTEGER NOT NULL DEFAULT 4"),
+            ("embedding_provider_id", "ALTER TABLE chat_settings ADD COLUMN embedding_provider_id INTEGER"),
+            ("embedding_model", "ALTER TABLE chat_settings ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''"),
+            ("night_reflection_enabled", "ALTER TABLE chat_settings ADD COLUMN night_reflection_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("voice_stt_enabled", "ALTER TABLE chat_settings ADD COLUMN voice_stt_enabled INTEGER NOT NULL DEFAULT 0"),
+            ("stt_model", "ALTER TABLE chat_settings ADD COLUMN stt_model TEXT NOT NULL DEFAULT 'gpt-4o-mini-transcribe'"),
+            ("voice_tts_enabled", "ALTER TABLE chat_settings ADD COLUMN voice_tts_enabled INTEGER NOT NULL DEFAULT 0"),
+            ("tts_model", "ALTER TABLE chat_settings ADD COLUMN tts_model TEXT NOT NULL DEFAULT 'gpt-4o-mini-tts'"),
+            ("tts_voice", "ALTER TABLE chat_settings ADD COLUMN tts_voice TEXT NOT NULL DEFAULT 'alloy'"),
         ];
         Self::apply_additive_migrations(conn, "chat_settings", chat_migrations)?;
 
@@ -442,6 +514,7 @@ impl Store {
                 "archived",
                 "ALTER TABLE user_memories ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             ),
+            ("embedding", "ALTER TABLE user_memories ADD COLUMN embedding BLOB"),
         ];
         Self::apply_additive_migrations(conn, "user_memories", mem_migrations)?;
         conn.execute_batch(
@@ -476,6 +549,12 @@ impl Store {
                 "daily_image_count",
                 "ALTER TABLE memory_cursor ADD COLUMN daily_image_count INTEGER NOT NULL DEFAULT 0",
             ),
+            ("mood", "ALTER TABLE memory_cursor ADD COLUMN mood TEXT NOT NULL DEFAULT ''"),
+            ("mood_updated_at", "ALTER TABLE memory_cursor ADD COLUMN mood_updated_at TEXT NOT NULL DEFAULT ''"),
+            ("slang_json", "ALTER TABLE memory_cursor ADD COLUMN slang_json TEXT NOT NULL DEFAULT '[]'"),
+            ("last_msg_id", "ALTER TABLE memory_cursor ADD COLUMN last_msg_id TEXT NOT NULL DEFAULT ''"),
+            ("last_msg_at", "ALTER TABLE memory_cursor ADD COLUMN last_msg_at TEXT NOT NULL DEFAULT ''"),
+            ("last_reflected_date", "ALTER TABLE memory_cursor ADD COLUMN last_reflected_date TEXT NOT NULL DEFAULT ''"),
         ];
         Self::apply_additive_migrations(conn, "memory_cursor", cur_migrations)?;
 
@@ -484,6 +563,8 @@ impl Store {
             ("thinking_effort", "ALTER TABLE llm_providers ADD COLUMN thinking_effort TEXT NOT NULL DEFAULT 'medium'"),
             ("model_thinking_json", "ALTER TABLE llm_providers ADD COLUMN model_thinking_json TEXT NOT NULL DEFAULT '{}'"),
             ("last_quota_json", "ALTER TABLE llm_providers ADD COLUMN last_quota_json TEXT NOT NULL DEFAULT ''"),
+            ("fallback_enabled", "ALTER TABLE llm_providers ADD COLUMN fallback_enabled INTEGER NOT NULL DEFAULT 1"),
+            ("priority", "ALTER TABLE llm_providers ADD COLUMN priority INTEGER NOT NULL DEFAULT 100"),
         ];
         Self::apply_additive_migrations(conn, "llm_providers", prov_migrations)?;
 
@@ -498,6 +579,18 @@ impl Store {
             ),
         ];
         Self::apply_additive_migrations(conn, "weather_subscriptions", weather_migrations)?;
+
+        let reminder_migrations: &[(&str, &str)] = &[
+            (
+                "attempts",
+                "ALTER TABLE reminders ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "next_attempt_at",
+                "ALTER TABLE reminders ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''",
+            ),
+        ];
+        Self::apply_additive_migrations(conn, "reminders", reminder_migrations)?;
 
         // Native SQLite FTS5 trigram index for L3 on-demand history recall
         let fts_enabled = match conn.execute_batch(
@@ -538,6 +631,54 @@ impl Store {
             }
             Err(_) => false,
         };
+
+        // Native SQLite FTS5 trigram index for Read-Later Bookmarks
+        if fts_enabled {
+            conn.execute_batch(
+                "
+                CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
+                    title,
+                    summary,
+                    tags,
+                    content='bookmarks',
+                    content_rowid='id',
+                    tokenize='trigram'
+                );
+                CREATE TRIGGER IF NOT EXISTS trg_bm_fts_ai AFTER INSERT ON bookmarks BEGIN
+                    INSERT INTO bookmarks_fts(rowid, title, summary, tags)
+                    VALUES (new.id, new.title, new.summary, new.tags);
+                END;
+                CREATE TRIGGER IF NOT EXISTS trg_bm_fts_ad AFTER DELETE ON bookmarks BEGIN
+                    INSERT INTO bookmarks_fts(bookmarks_fts, rowid, title, summary, tags)
+                    VALUES ('delete', old.id, old.title, old.summary, old.tags);
+                END;
+                DROP TRIGGER IF EXISTS trg_bm_fts_au;
+                CREATE TRIGGER trg_bm_fts_au AFTER UPDATE OF title, summary, tags ON bookmarks BEGIN
+                    INSERT INTO bookmarks_fts(bookmarks_fts, rowid, title, summary, tags)
+                    VALUES ('delete', old.id, old.title, old.summary, old.tags);
+                    INSERT INTO bookmarks_fts(rowid, title, summary, tags)
+                    VALUES (new.id, new.title, new.summary, new.tags);
+                END;
+                ",
+            )?;
+            let has_bm_built: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM app_meta WHERE key = 'bookmarks_fts_trigram_v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if has_bm_built.is_none() {
+                conn.execute(
+                    "INSERT INTO bookmarks_fts(bookmarks_fts) VALUES ('rebuild')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('bookmarks_fts_trigram_v1', '1')",
+                    [],
+                )?;
+            }
+        }
 
         Ok(fts_enabled)
     }
@@ -771,6 +912,9 @@ impl Store {
         let cut_push = iso_utc(now_utc - chrono::Duration::days(30));
         let cut_seen = iso_utc(now_utc - chrono::Duration::days(90));
         let cut_usage = iso_utc(now_utc - chrono::Duration::days(180));
+        let cut_proactive_day = (now_utc - chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let pq = tx.execute(
@@ -789,6 +933,14 @@ impl Store {
             "DELETE FROM llm_usage_logs WHERE created_at < ?",
             params![cut_usage],
         )?;
+        let _ = tx.execute(
+            "DELETE FROM app_meta WHERE key LIKE 'proactive_cnt:%' AND substr(key, 15, 10) < ?",
+            params![cut_proactive_day],
+        );
+        let _ = tx.execute(
+            "DELETE FROM reminders WHERE status IN ('fired', 'cancelled', 'failed') AND created_at < ?",
+            params![cut_seen],
+        );
         tx.commit()?;
         let _ = conn.execute_batch("PRAGMA optimize;");
         Ok((pq, seen, usage))

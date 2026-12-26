@@ -110,6 +110,7 @@ pub struct RawFetched {
     pub last_modified: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_get_capped(
     client: &Client,
     source: &SourceConfig,
@@ -118,22 +119,39 @@ async fn http_get_capped(
     timeout_secs: f64,
     extra_headers: &[(&str, &str)],
     query_params: &[(String, String)],
+    enforce_ssrf: bool,
 ) -> Result<Option<RawFetched>, String> {
-    let mut headers = HeaderMap::new();
+    let mut base_headers = HeaderMap::new();
     let ua = opt_str(source, "user_agent").unwrap_or(DEFAULT_USER_AGENT);
     if let Ok(v) = HeaderValue::from_str(ua) {
-        headers.insert(USER_AGENT, v);
+        base_headers.insert(USER_AGENT, v);
     }
-    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+    base_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
 
     for (k, v) in extra_headers {
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
         ) {
-            headers.insert(hn, hv);
+            base_headers.insert(hn, hv);
         }
     }
+    if use_cache {
+        if let Some(st) = state {
+            if let Some(etag) = st.etag.as_deref().filter(|s| !s.is_empty()) {
+                if let Ok(v) = HeaderValue::from_str(etag) {
+                    base_headers.insert(IF_NONE_MATCH, v);
+                }
+            }
+            if let Some(lm) = st.last_modified.as_deref().filter(|s| !s.is_empty()) {
+                if let Ok(v) = HeaderValue::from_str(lm) {
+                    base_headers.insert(IF_MODIFIED_SINCE, v);
+                }
+            }
+        }
+    }
+
+    let mut headers = base_headers.clone();
     if let Some(Value::Object(opt_hdrs)) = source.options.get("headers") {
         for (k, v) in opt_hdrs {
             if let Some(vs) = v.as_str() {
@@ -146,48 +164,95 @@ async fn http_get_capped(
             }
         }
     }
-    if use_cache {
-        if let Some(st) = state {
-            if let Some(etag) = st.etag.as_deref().filter(|s| !s.is_empty()) {
-                if let Ok(v) = HeaderValue::from_str(etag) {
-                    headers.insert(IF_NONE_MATCH, v);
-                }
-            }
-            if let Some(lm) = st.last_modified.as_deref().filter(|s| !s.is_empty()) {
-                if let Ok(v) = HeaderValue::from_str(lm) {
-                    headers.insert(IF_MODIFIED_SINCE, v);
-                }
-            }
-        }
-    }
 
     let mut last_err = String::new();
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
-        let mut req = client
-            .get(&source.url)
-            .headers(headers.clone())
-            .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)));
+        let mut cur_url = url::Url::parse(&source.url).map_err(|_| "无效的数据源 URL".to_string())?;
         if !query_params.is_empty() {
-            req = req.query(query_params);
-        }
-
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = if e.is_timeout() {
-                    "ReadTimeout".to_string()
-                } else {
-                    e.to_string()
-                };
-                if attempt == 0 && (e.is_timeout() || e.is_connect() || e.is_request()) {
-                    last_err = msg;
-                    continue;
-                }
-                return Err(msg);
+            let mut pairs = cur_url.query_pairs_mut();
+            for (k, v) in query_params {
+                pairs.append_pair(k, v);
             }
+        }
+        let initial_origin = (
+            cur_url.scheme().to_string(),
+            cur_url.host_str().unwrap_or("").to_ascii_lowercase(),
+            cur_url.port_or_known_default(),
+        );
+        let mut cur_headers = headers.clone();
+        let mut final_resp = None;
+        let mut retry_attempt = false;
+
+        for hop in 0..6 {
+            if enforce_ssrf {
+                if !matches!(cur_url.scheme(), "http" | "https") {
+                    return Err("自定义数据源仅支持 http/https 协议".to_string());
+                }
+                let host = cur_url.host_str().unwrap_or("");
+                if crate::media::is_disallowed_ip_host(host).await {
+                    return Err("自定义数据源目标地址受限（禁止访问内网/本机）".to_string());
+                }
+            }
+            let resp = match client
+                .get(cur_url.clone())
+                .headers(cur_headers.clone())
+                .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = if e.is_timeout() {
+                        "ReadTimeout".to_string()
+                    } else {
+                        e.to_string()
+                    };
+                    if attempt == 0 && (e.is_timeout() || e.is_connect() || e.is_request()) {
+                        last_err = msg;
+                        retry_attempt = true;
+                        break;
+                    }
+                    return Err(msg);
+                }
+            };
+            if enforce_ssrf && matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop >= 5 {
+                    return Err("自定义数据源重定向次数过多".to_string());
+                }
+                let loc = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if loc.is_empty() {
+                    return Err("自定义数据源重定向缺少 Location".to_string());
+                }
+                let next_url = cur_url
+                    .join(loc)
+                    .map_err(|_| "自定义数据源重定向地址无效".to_string())?;
+                let next_origin = (
+                    next_url.scheme().to_string(),
+                    next_url.host_str().unwrap_or("").to_ascii_lowercase(),
+                    next_url.port_or_known_default(),
+                );
+                if next_origin != initial_origin {
+                    cur_headers = base_headers.clone();
+                }
+                cur_url = next_url;
+                continue;
+            }
+            final_resp = Some(resp);
+            break;
+        }
+        if retry_attempt {
+            continue;
+        }
+        let Some(resp) = final_resp else {
+            return Err("请求未获得有效响应".to_string());
         };
 
         let etag = resp
@@ -280,6 +345,17 @@ pub async fn fetch_source(
     use_cache: bool,
     timeout_secs: f64,
 ) -> FetchResult {
+    fetch_source_guarded(client, source, state, use_cache, timeout_secs, false).await
+}
+
+pub async fn fetch_source_guarded(
+    client: &Client,
+    source: &SourceConfig,
+    state: Option<&SourceState>,
+    use_cache: bool,
+    timeout_secs: f64,
+    enforce_ssrf: bool,
+) -> FetchResult {
     let started = Instant::now();
     let (extra_headers, query_params) =
         match source.source_type.as_str() {
@@ -315,6 +391,7 @@ pub async fn fetch_source(
         timeout_secs,
         &extra_headers,
         &query_params,
+        enforce_ssrf,
     )
     .await
     {

@@ -4,6 +4,7 @@ pub mod memory;
 pub mod protocols;
 pub mod quirks;
 pub mod quota;
+pub mod tools;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex as StdMutex;
@@ -37,7 +38,7 @@ use crate::models::LLMProvider;
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["openai", "openai_responses", "anthropic", "gemini"];
 
 /// Percent-encoding set matching Python `urllib.parse.quote(model, safe='.-_:@')`.
-const GEMINI_MODEL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
+pub(crate) const GEMINI_MODEL_SAFE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'-')
     .remove(b'_')
@@ -55,6 +56,52 @@ impl LLMError {
         Self {
             message: message.into(),
         }
+    }
+
+    /// True for transient transport, rate-limit, server, or quota exhaustion errors where
+    /// automatically failing over to a backup provider can recover the turn.
+    pub fn is_failover_eligible(&self) -> bool {
+        let low = self.message.to_ascii_lowercase();
+        if low.contains("不支持图片识别") || low.contains("base url") || low.contains("未指定模型") {
+            return false;
+        }
+        for code in [
+            "http 429", "http 500", "http 502", "http 503", "http 504", "http 408", "http 402",
+            "http 520", "http 522", "http 524", "http 529",
+        ] {
+            if low.contains(code) {
+                return true;
+            }
+        }
+        if low.contains("http 403")
+            && (low.contains("quota")
+                || low.contains("exhausted")
+                || low.contains("balance")
+                || low.contains("credit")
+                || low.contains("limit")
+                || self.message.contains("额度")
+                || self.message.contains("余额")
+                || self.message.contains("已用尽"))
+        {
+            return true;
+        }
+        [
+            "请求超时",
+            "网络请求失败",
+            "timeout",
+            "rate limit",
+            "too many requests",
+            "insufficient_quota",
+            "quota exceeded",
+            "overloaded",
+            "service unavailable",
+            "bad gateway",
+            "gateway timeout",
+            "connection reset",
+            "connection refused",
+        ]
+        .iter()
+        .any(|pat| low.contains(pat))
     }
 }
 
@@ -236,6 +283,7 @@ pub fn provider_presets() -> Vec<Value> {
 
 type QuirkKey = (String, String, String);
 type NoThinkKey = (String, String, String, String);
+type NoToolsKey = (String, String, String);
 
 pub struct LLMClient {
     proxy: String,
@@ -246,6 +294,7 @@ pub struct LLMClient {
     skip_ssrf_for_test: bool,
     openai_quirks: StdMutex<HashMap<QuirkKey, OpenAiQuirks>>,
     no_thinking_models: StdMutex<HashSet<NoThinkKey>>,
+    no_tools_models: StdMutex<HashSet<NoToolsKey>>,
 }
 
 impl LLMClient {
@@ -260,6 +309,7 @@ impl LLMClient {
             skip_ssrf_for_test: false,
             openai_quirks: StdMutex::new(HashMap::new()),
             no_thinking_models: StdMutex::new(HashSet::new()),
+            no_tools_models: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -279,6 +329,7 @@ impl LLMClient {
             skip_ssrf_for_test: false,
             openai_quirks: StdMutex::new(HashMap::new()),
             no_thinking_models: StdMutex::new(HashSet::new()),
+            no_tools_models: StdMutex::new(HashSet::new()),
         }
     }
 
@@ -292,7 +343,50 @@ impl LLMClient {
             skip_ssrf_for_test: true,
             openai_quirks: StdMutex::new(HashMap::new()),
             no_thinking_models: StdMutex::new(HashSet::new()),
+            no_tools_models: StdMutex::new(HashSet::new()),
         }
+    }
+
+    pub(crate) fn client_for(&self, use_proxy: bool) -> Client {
+        self.get_client(use_proxy)
+    }
+
+    pub(crate) fn get_openai_quirks(&self, key: &QuirkKey, model: &str) -> OpenAiQuirks {
+        self.openai_quirks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| default_openai_quirks(model))
+    }
+
+    pub(crate) fn save_openai_quirks(&self, key: QuirkKey, quirks: OpenAiQuirks) {
+        let mut map = self
+            .openai_quirks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(key, quirks);
+    }
+
+    pub(crate) fn is_tools_unsupported(&self, key: &NoToolsKey) -> bool {
+        self.no_tools_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    pub(crate) fn mark_tools_unsupported(&self, key: NoToolsKey) {
+        let mut set = self
+            .no_tools_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() > 256 {
+            set.clear();
+        }
+        set.insert(key);
     }
 
     fn build_client(proxy: Option<&str>, follow_redirects: bool) -> Client {
@@ -1217,9 +1311,304 @@ impl LLMClient {
         let client = self.get_client(provider.use_proxy);
         fetch_provider_quota(&client, provider, tz_name, timeout_seconds).await
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_with_tools<F, Fut>(
+        &self,
+        provider: &LLMProvider,
+        messages: &[ChatTurnMessage],
+        images: &[ImageInput],
+        system_prompt: &str,
+        temperature: f64,
+        max_tokens: i64,
+        timeout_seconds: f64,
+        tools: &[tools::ToolDef],
+        executor: F,
+    ) -> Result<(ChatReply, Vec<String>), LLMError>
+    where
+        F: FnMut(tools::ToolCall) -> Fut,
+        Fut: std::future::Future<Output = String>,
+    {
+        tools::run_chat_with_tools(
+            self,
+            provider,
+            messages,
+            images,
+            system_prompt,
+            temperature,
+            max_tokens,
+            timeout_seconds,
+            tools,
+            executor,
+        )
+        .await
+    }
+
+    /// Generate lightweight text embeddings via OpenAI-compatible `/embeddings` or Gemini `:embedContent`.
+    pub async fn embed_texts(
+        &self,
+        provider: &LLMProvider,
+        model: &str,
+        texts: &[String],
+        timeout_seconds: f64,
+    ) -> Result<Vec<Vec<f32>>, LLMError> {
+        let m = model.trim();
+        if m.is_empty() || texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let protocol = validate_protocol(&provider.protocol)?;
+        let client = self.get_client(provider.use_proxy);
+        let timeout = Duration::from_secs_f64(timeout_seconds.clamp(3.0, 30.0));
+
+        if protocol == "gemini" {
+            let root = gemini_root(&provider.base_url)?;
+            let m_clean = m.strip_prefix("models/").unwrap_or(m);
+            let encoded = utf8_percent_encode(m_clean, GEMINI_MODEL_SAFE).to_string();
+            let url = format!("{root}/v1beta/models/{encoded}:embedContent");
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if !provider.api_key.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&provider.api_key) {
+                    headers.insert("x-goog-api-key", hv);
+                }
+            }
+            merge_extra_headers(&mut headers, &provider.extra_headers, false);
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                let body = json!({
+                    "content": { "parts": [{ "text": t }] }
+                });
+                let resp = client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .json(&body)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                let status = resp.status().as_u16();
+                let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+                    .await
+                    .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+                if status >= 400 {
+                    return Err(LLMError::new(extract_error_message(status, &txt)));
+                }
+                let val: Value = serde_json::from_str(&txt)
+                    .map_err(|e| LLMError::new(format!("Embedding 响应解析失败：{e}")))?;
+                let vec: Vec<f32> = val
+                    .get("embedding")
+                    .and_then(|e| e.get("values"))
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(vec);
+            }
+            return Ok(out);
+        }
+
+        // OpenAI-compatible `/embeddings`
+        let url = openai_endpoint(&provider.base_url, "/embeddings")?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if !provider.api_key.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", provider.api_key)) {
+                headers.insert(AUTHORIZATION, hv);
+            }
+        }
+        merge_extra_headers(&mut headers, &provider.extra_headers, false);
+        let body = json!({
+            "model": m,
+            "input": texts,
+        });
+        let resp = client
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+        let status = resp.status().as_u16();
+        let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+            .await
+            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+        if status >= 400 {
+            return Err(LLMError::new(extract_error_message(status, &txt)));
+        }
+        let val: Value = serde_json::from_str(&txt)
+            .map_err(|e| LLMError::new(format!("Embedding 响应解析失败：{e}")))?;
+        let data = val
+            .get("data")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| LLMError::new("Embedding 响应缺少 data 数组"))?;
+        let mut indexed: Vec<(usize, Vec<f32>)> = data
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let idx = item
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(i);
+                let vec: Vec<f32> = item
+                    .get("embedding")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_f64().map(|f| f as f32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (idx, vec)
+            })
+            .collect();
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Transcribe audio via OpenAI-compatible `/audio/transcriptions` (Whisper / gpt-4o-mini-transcribe).
+    pub async fn transcribe_audio(
+        &self,
+        provider: &LLMProvider,
+        model: &str,
+        audio_bytes: Vec<u8>,
+        filename: &str,
+        mime_type: &str,
+        timeout_seconds: f64,
+    ) -> Result<String, LLMError> {
+        let url = openai_endpoint(&provider.base_url, "/audio/transcriptions")?;
+        let client = self.get_client(provider.use_proxy);
+        let timeout = Duration::from_secs_f64(timeout_seconds.clamp(5.0, 60.0));
+
+        let mut headers = HeaderMap::new();
+        if !provider.api_key.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", provider.api_key)) {
+                headers.insert(AUTHORIZATION, hv);
+            }
+        }
+        merge_extra_headers(&mut headers, &provider.extra_headers, true);
+
+        let clean_name = if filename.trim().is_empty() {
+            "voice.mp3".to_string()
+        } else {
+            filename.trim().to_string()
+        };
+        let mut file_part = reqwest::multipart::Part::bytes(audio_bytes).file_name(clean_name);
+        let clean_mime = mime_type.trim();
+        if !clean_mime.is_empty()
+            && clean_mime.contains('/')
+            && clean_mime.bytes().all(|b| b > 32 && b < 127)
+        {
+            if let Ok(p) = file_part.mime_str(clean_mime) {
+                file_part = p;
+            } else {
+                return Err(LLMError::new("无效的语音 MIME 类型"));
+            }
+        }
+        let form = reqwest::multipart::Form::new()
+            .text("model", model.trim().to_string())
+            .part("file", file_part);
+
+        let resp = client
+            .post(&url)
+            .headers(headers)
+            .multipart(form)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+        let status = resp.status().as_u16();
+        let txt = crate::net::text_capped(resp, crate::net::TEXT_CAP)
+            .await
+            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+        if status >= 400 {
+            return Err(LLMError::new(extract_error_message(status, &txt)));
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+            if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
+                let clean = t.trim();
+                if clean.is_empty() {
+                    return Err(LLMError::new("语音识别结果为空"));
+                }
+                return Ok(clean.to_string());
+            }
+        }
+        let plain = txt.trim();
+        if plain.is_empty() {
+            Err(LLMError::new("语音识别结果为空"))
+        } else {
+            Ok(plain.to_string())
+        }
+    }
+
+    /// Synthesize speech via OpenAI-compatible `/audio/speech`, returning raw audio bytes & MIME.
+    pub async fn synthesize_speech(
+        &self,
+        provider: &LLMProvider,
+        model: &str,
+        voice: &str,
+        text: &str,
+        response_format: &str,
+        timeout_seconds: f64,
+    ) -> Result<(Vec<u8>, String), LLMError> {
+        let url = openai_endpoint(&provider.base_url, "/audio/speech")?;
+        let client = self.get_client(provider.use_proxy);
+        let timeout = Duration::from_secs_f64(timeout_seconds.clamp(5.0, 60.0));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if !provider.api_key.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", provider.api_key)) {
+                headers.insert(AUTHORIZATION, hv);
+            }
+        }
+        merge_extra_headers(&mut headers, &provider.extra_headers, false);
+
+        let fmt = if response_format.trim().is_empty() {
+            "mp3"
+        } else {
+            response_format.trim()
+        };
+        let body = json!({
+            "model": model.trim(),
+            "voice": voice.trim(),
+            "input": crate::models::truncate_chars(text.trim(), 500),
+            "response_format": fmt,
+        });
+        let resp = client
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+        let status = resp.status().as_u16();
+        let ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("audio/mpeg")
+            .to_string();
+        let (bytes, truncated) = crate::net::bytes_capped(resp, 10 * 1024 * 1024)
+            .await
+            .map_err(|e| map_chat_reqwest_err(e, timeout_seconds))?;
+        if status >= 400 {
+            let err_s = String::from_utf8_lossy(&bytes);
+            return Err(LLMError::new(extract_error_message(status, &err_s)));
+        }
+        if bytes.is_empty() || truncated {
+            return Err(LLMError::new("TTS 音频响应为空或超出大小限制"));
+        }
+        Ok((bytes, ct))
+    }
 }
 
-fn map_chat_reqwest_err(e: reqwest::Error, timeout_seconds: f64) -> LLMError {
+pub(crate) fn map_chat_reqwest_err(e: reqwest::Error, timeout_seconds: f64) -> LLMError {
     if e.is_timeout() {
         LLMError::new(format!("请求超时（>{timeout_seconds:.0}s）"))
     } else {

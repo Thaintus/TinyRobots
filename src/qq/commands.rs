@@ -19,17 +19,20 @@ use crate::formatter::{
     strip_all_domains_for_qq,
 };
 use crate::media::{
-    download_image_as_input, looks_like_image_attachment, normalize_attachment_url,
-    should_recall_recent_image, ImageInput, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
+    download_audio_as_input, download_image_as_input, is_silk_bytes, looks_like_audio_attachment,
+    looks_like_image_attachment, normalize_attachment_url, should_recall_recent_image, ImageInput,
+    MAX_AUDIO_BYTES, MAX_IMAGES_PER_MESSAGE, MAX_IMAGE_BYTES,
 };
 use crate::models::{truncate_chars, Product, PushTarget, TargetType};
 use crate::qq::crypto::constant_time_equals;
+use crate::reminders::{format_repeat_label, parse_reminder_spec};
 use crate::service::MonitorService;
 use crate::store::weather::WeatherSubPatch;
 use crate::weather::{
     format_weather_policy_summary, format_weather_reply, normalize_notify_time,
     normalize_weather_mode, parse_weather_cmd_weekdays, summarize_day,
 };
+use crate::web_fetch::{extract_non_image_urls, fetch_url_summary};
 
 const CHUNK_MAX_LEN: usize = 950;
 const MAX_REPLY_CHUNKS: usize = 3;
@@ -41,6 +44,9 @@ const DRAW_CMDS: &[&str] = &[
     "/draw", "/img", "/paint", "/画图", "画图", "生图", "/edit", "改图", "修图",
 ];
 const WEATHER_CMDS: &[&str] = &["/weather", "/天气", "天气提醒"];
+const REMIND_CMDS: &[&str] = &["/remind", "/提醒", "定时提醒"];
+const BOOKMARK_CMDS: &[&str] = &["/bookmark", "/saveurl", "/收藏", "收藏链接", "稍后看"];
+const VOICE_CMDS: &[&str] = &["/voice", "/语音", "用语音说"];
 const CHECKIN_CMDS: &[&str] = &["/checkin", "/惦记", "主动关心", "惦记开关"];
 const NICK_CMDS: &[&str] = &["/nick", "/昵称", "改昵称"];
 const CLEAR_CMDS: &[&str] = &["/clear", "/new", "/reset", "清空对话", "新对话", "重置对话"];
@@ -78,6 +84,17 @@ const TEXT_ONLY_CMDS: &[&str] = &[
     "/weather",
     "/天气",
     "天气提醒",
+    "/remind",
+    "/提醒",
+    "定时提醒",
+    "/bookmark",
+    "/saveurl",
+    "/收藏",
+    "收藏链接",
+    "稍后看",
+    "/voice",
+    "/语音",
+    "用语音说",
     "/checkin",
     "/惦记",
     "主动关心",
@@ -94,7 +111,7 @@ const TEXT_ONLY_CMDS: &[&str] = &[
 ];
 
 pub const HELP_TEXT: &str = concat!(
-    "直接发文字或图片即可正常聊天与识图！也支持以下指令：\n",
+    "直接发文字、图片或语音即可正常聊天！也支持以下指令：\n",
     "• /subscribe — 订阅重置推送\n",
     "• /unsubscribe — 取消订阅\n",
     "• /latest [codex|antigravity] — 查看最近重置记录\n",
@@ -105,6 +122,9 @@ pub const HELP_TEXT: &str = concat!(
     "• /save [标签] — 收藏表情包到斗图库（带图或发图后 3 分钟内发）\n",
     "• /draw <描述> — AI 画图（带图或发图后 3 分钟内发 /edit 可改图）\n",
     "• /weather <地址> [每天|仅雨雪] [工作日|仅周末] [HH:MM] — 开启/查询天气提醒（也可直接聊天口语调整）\n",
+    "• /remind <时间> <内容> — 设一次性/循环定时提醒（如 /remind 20分钟后 拿快递，/remind 列表，/remind 取消 <ID>）\n",
+    "• /bookmark <链接> [标签] — 收藏网页到稍后看知识库（/bookmark 搜 <词> 检索）\n",
+    "• /voice <内容> — 用语音回复（需在控制台开启 TTS）\n",
     "• /checkin [on|off|状态] — 开启/关闭基于日记的克制主动惦记\n",
     "• /nick <昵称> — 群聊中设置自己的专属称呼（群聊认人）\n",
     "• /clear — 清空当前对话记忆（开启新对话）\n",
@@ -138,6 +158,7 @@ pub struct ReplyMeta {
     pub meme_bytes: Option<Vec<u8>>,
     pub meme_cache_key: String,
     pub is_generated_image: bool,
+    pub voice_bytes: Option<Vec<u8>>,
 }
 
 struct DebounceBatch {
@@ -145,6 +166,8 @@ struct DebounceBatch {
     texts: Vec<String>,
     attachments: Vec<AttachmentInfo>,
     latest_msg_id: String,
+    voice_sender_id: String,
+    voice_sender_name: String,
     gen: u64,
     count: usize,
     waiter: Option<JoinHandle<()>>,
@@ -218,7 +241,8 @@ fn is_bare_non_slash_cmd_allowed(first_low: &str, rest_arg: &str) -> bool {
         "check" | "检查" | "刷新" => {
             rest.is_empty() || (!rest.contains(char::is_whitespace) && rest.is_ascii())
         }
-        "切换模型" | "天气提醒" | "主动关心" | "惦记开关" | "改昵称" => true,
+        "切换模型" | "天气提醒" | "定时提醒" | "收藏链接" | "稍后看" | "用语音说"
+        | "主动关心" | "惦记开关" | "改昵称" => true,
         _ => false,
     }
 }
@@ -527,6 +551,13 @@ impl CommandHandler {
         }
 
         let session_key = msg.target.session_key();
+        // Record passive msg_id immediately on arrival (before debounce) so due reminders can reuse it cleanly
+        if !msg.msg_id.is_empty() {
+            let _ = self
+                .service
+                .store
+                .record_session_last_msg(&session_key, &msg.msg_id, Utc::now());
+        }
         let has_atts = !msg.attachments.is_empty();
         let debounce_sec = if self.debounce_enabled {
             self.service
@@ -567,6 +598,10 @@ impl CommandHandler {
         }
 
         // Merge into per-session debounce batch
+        let has_non_audio_att = msg
+            .attachments
+            .iter()
+            .any(|a| !looks_like_audio_attachment(&a.content_type, &a.filename, &a.url));
         let speaker_line = if !msg.text.trim().is_empty() {
             self.format_group_speaker_line(
                 &msg.target,
@@ -574,7 +609,7 @@ impl CommandHandler {
                 &msg.sender_name,
                 msg.text.trim(),
             )
-        } else if !msg.attachments.is_empty()
+        } else if has_non_audio_att
             && matches!(
                 msg.target.target_type,
                 TargetType::Group | TargetType::Channel
@@ -598,6 +633,8 @@ impl CommandHandler {
                     texts: Vec::new(),
                     attachments: Vec::new(),
                     latest_msg_id: msg.msg_id.clone(),
+                    voice_sender_id: String::new(),
+                    voice_sender_name: String::new(),
                     gen: 0,
                     count: 0,
                     waiter: None,
@@ -608,8 +645,19 @@ impl CommandHandler {
             if !speaker_line.is_empty() {
                 batch.texts.push(speaker_line);
             }
+            let mut had_audio = batch
+                .attachments
+                .iter()
+                .any(|a| looks_like_audio_attachment(&a.content_type, &a.filename, &a.url));
             for att in msg.attachments {
                 if batch.attachments.len() < MAX_IMAGES_PER_MESSAGE * 2 {
+                    if !had_audio
+                        && looks_like_audio_attachment(&att.content_type, &att.filename, &att.url)
+                    {
+                        batch.voice_sender_id = msg.sender_id.clone();
+                        batch.voice_sender_name = msg.sender_name.clone();
+                        had_audio = true;
+                    }
                     batch.attachments.push(att);
                 }
             }
@@ -660,8 +708,8 @@ impl CommandHandler {
             &merged_text,
             &batch.attachments,
             &batch.latest_msg_id,
-            "",
-            "",
+            &batch.voice_sender_id,
+            &batch.voice_sender_name,
             already_prefixed,
         )
         .await;
@@ -678,6 +726,13 @@ impl CommandHandler {
         sender_name: &str,
         already_prefixed: bool,
     ) {
+        if !msg_id.is_empty() {
+            let _ = self.service.store.record_session_last_msg(
+                &target.session_key(),
+                msg_id,
+                Utc::now(),
+            );
+        }
         let mut meta = ReplyMeta::default();
         let reply = self
             .handle_command_with_sender(
@@ -690,7 +745,11 @@ impl CommandHandler {
                 &mut meta,
             )
             .await;
-        if reply.is_empty() && meta.meme_id.is_none() && meta.meme_bytes.is_none() {
+        if reply.is_empty()
+            && meta.meme_id.is_none()
+            && meta.meme_bytes.is_none()
+            && meta.voice_bytes.is_none()
+        {
             return;
         }
         self.send_reply_safe(&target, &reply, msg_id, meta).await;
@@ -1046,6 +1105,31 @@ impl CommandHandler {
                 return reply;
             }
 
+            // 13a. /remind (Item 1: scheduled reminders)
+            if REMIND_CMDS.contains(&first_low.as_str()) {
+                return self.handle_remind_cmd(target, &session_key, rest_arg);
+            }
+
+            // 13a2. /bookmark (Item 6: read-later URL bookmarks)
+            if BOOKMARK_CMDS.contains(&first_low.as_str()) {
+                return self.handle_bookmark_cmd(&session_key, rest_arg).await;
+            }
+
+            // 13a3. /voice (Item 5: on-demand TTS voice reply)
+            if VOICE_CMDS.contains(&first_low.as_str()) {
+                return self
+                    .handle_voice_cmd(
+                        target,
+                        &session_key,
+                        sender_id,
+                        sender_name,
+                        rest_arg,
+                        &settings,
+                        out_meta,
+                    )
+                    .await;
+            }
+
             // 13b. /checkin (Item 4: opt-in proactive follow-up check-in)
             if CHECKIN_CMDS.contains(&first_low.as_str()) {
                 return self.handle_checkin_cmd(&session_key, rest_arg);
@@ -1063,20 +1147,325 @@ impl CommandHandler {
             }
         }
 
-        // Natural multimodal chat (with group speaker attribution when applicable)
+        // Natural multimodal chat (with group speaker attribution when applicable; don't label voice-only as image!)
+        let has_non_audio_att = attachments
+            .iter()
+            .any(|a| !looks_like_audio_attachment(&a.content_type, &a.filename, &a.url));
         let chat_input = if already_prefixed {
             raw.to_string()
         } else if !raw.is_empty() {
             self.format_group_speaker_line(target, sender_id, sender_name, raw)
-        } else if !attachments.is_empty()
+        } else if has_non_audio_att
             && matches!(target.target_type, TargetType::Group | TargetType::Channel)
         {
             self.format_group_speaker_line(target, sender_id, sender_name, "（发了一张图片）")
         } else {
             String::new()
         };
-        self.handle_natural_chat(&session_key, &chat_input, attachments, &settings, out_meta)
+        let voice_speaker_prefix = if matches!(
+            target.target_type,
+            TargetType::Group | TargetType::Channel
+        ) && (!sender_id.trim().is_empty() || !sender_name.trim().is_empty())
+        {
+            let p = self.format_group_speaker_line(target, sender_id, sender_name, "");
+            p.trim_end().to_string()
+        } else {
+            String::new()
+        };
+        self.handle_natural_chat(
+            &session_key,
+            &chat_input,
+            &voice_speaker_prefix,
+            attachments,
+            &settings,
+            out_meta,
+        )
+        .await
+    }
+
+    fn handle_remind_cmd(
+        &self,
+        target: &PushTarget,
+        session_key: &str,
+        rest_arg: &str,
+    ) -> String {
+        let tz = &self.service.config.app.timezone;
+        let clean = rest_arg.trim();
+        let low = clean.to_ascii_lowercase();
+
+        if clean.is_empty() || matches!(low.as_str(), "list" | "ls" | "列表" | "查看" | "全部")
+        {
+            let items = self
+                .service
+                .store
+                .list_reminders(Some(session_key), true, 15)
+                .unwrap_or_default();
+            if items.is_empty() {
+                return "当前没有待执行的提醒哦。\n用法：/remind 20分钟后 拿快递，或 /remind 每周五 17:00 写周报（也可以直接聊天随口说）。".to_string();
+            }
+            let mut lines = vec![format!("当前待执行提醒（{} 条）：", items.len())];
+            for r in items {
+                let fire_local = crate::models::parse_iso_utc(Some(&r.fire_at))
+                    .map(|dt| format_local_time(dt, tz))
+                    .unwrap_or_else(|| r.fire_at.clone());
+                let rep = format_repeat_label(&r.repeat_rule, &r.notify_time);
+                lines.push(format!("• #{} [{} · {}] {}", r.id, fire_local, rep, r.content));
+            }
+            lines.push("取消请发：/remind 取消 <ID或关键词>".to_string());
+            return lines.join("\n");
+        }
+
+        let mut parts = clean.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let sub_arg = parts.next().unwrap_or("").trim();
+        if matches!(sub.as_str(), "cancel" | "del" | "rm" | "取消" | "删除") {
+            if sub_arg.is_empty() {
+                return "请提供要取消的提醒 ID 或关键词，例如：/remind 取消 3 或 /remind 取消 快递".to_string();
+            }
+            if let Ok(id) = sub_arg.trim_start_matches('#').parse::<i64>() {
+                return match self.service.store.cancel_reminder(id, Some(session_key)) {
+                    Ok(true) => format!("已取消提醒 #{id}。"),
+                    Ok(false) => format!("未找到待执行的提醒 #{id}。"),
+                    Err(e) => format!("取消提醒失败：{e}"),
+                };
+            }
+            return match self
+                .service
+                .store
+                .cancel_reminder_by_keyword(session_key, sub_arg)
+            {
+                Ok(Some(rem)) => format!("已取消提醒 #{}（{}）。", rem.id, rem.content),
+                Ok(None) => format!("没找到包含「{sub_arg}」的待执行提醒。"),
+                Err(e) => format!("取消提醒失败：{e}"),
+            };
+        }
+
+        let parsed = match parse_reminder_spec(clean, tz, Utc::now()) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        match self.service.store.create_reminder(
+            session_key,
+            target.target_type.as_str(),
+            &target.target_id,
+            &parsed.content,
+            parsed.fire_at,
+            &parsed.repeat_rule,
+            &parsed.notify_time,
+            None,
+        ) {
+            Ok(rem) => {
+                let fire_local = format_local_time(parsed.fire_at, tz);
+                let rep = format_repeat_label(&rem.repeat_rule, &rem.notify_time);
+                let passive_note = if !rem.reply_msg_id.is_empty() {
+                    "（短时提醒，届时零配额被动回复）"
+                } else {
+                    ""
+                };
+                format!(
+                    "记下啦！提醒 #{}：{}\n时间：{}（{}）{passive_note}",
+                    rem.id, rem.content, fire_local, rep
+                )
+            }
+            Err(e) => format!("创建提醒失败：{e}"),
+        }
+    }
+
+    async fn handle_bookmark_cmd(&self, session_key: &str, rest_arg: &str) -> String {
+        let clean = rest_arg.trim();
+        let low = clean.to_ascii_lowercase();
+        if clean.is_empty() || matches!(low.as_str(), "list" | "ls" | "列表" | "查看") {
+            let items = self
+                .service
+                .store
+                .list_bookmarks(Some(session_key), 8)
+                .unwrap_or_default();
+            if items.is_empty() {
+                return "你的稍后看收藏夹还是空的。\n用法：/bookmark <链接> [标签]，或聊天直接甩链接让我“存一下”。".to_string();
+            }
+            let mut lines = vec![format!("最近收藏（{} 条）：", items.len())];
+            for b in items {
+                let t = if b.title.is_empty() {
+                    truncate_chars(&b.url, 50)
+                } else {
+                    truncate_chars(&b.title, 42)
+                };
+                let sum = truncate_chars(&b.summary, 60);
+                lines.push(format!("• #{} {} — {}", b.id, t, sum));
+            }
+            lines.push("检索发：/bookmark 搜 <关键词>；删除发：/bookmark 删 <ID>".to_string());
+            return lines.join("\n");
+        }
+
+        let mut parts = clean.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let sub_arg = parts.next().unwrap_or("").trim();
+        if matches!(sub.as_str(), "del" | "rm" | "delete" | "删" | "删除") {
+            let Ok(id) = sub_arg.trim_start_matches('#').parse::<i64>() else {
+                return "请提供要删除的收藏 ID，例如：/bookmark 删 2".to_string();
+            };
+            return match self.service.store.delete_bookmark(id, Some(session_key)) {
+                Ok(true) => format!("已删除收藏 #{id}。"),
+                Ok(false) => format!("未找到收藏 #{id}。"),
+                Err(e) => format!("删除收藏失败：{e}"),
+            };
+        }
+        if matches!(sub.as_str(), "search" | "find" | "搜" | "搜索" | "查") {
+            if sub_arg.is_empty() {
+                return "请提供检索关键词，例如：/bookmark 搜 Rust".to_string();
+            }
+            let settings = self.service.store.get_chat_settings().unwrap_or_default();
+            let qvec = if self.service.store.has_session_embeddings(session_key) {
+                self.service
+                    .chat_service
+                    .embed_query_if_enabled(&settings, sub_arg)
+                    .await
+            } else {
+                None
+            };
+            let hits = self
+                .service
+                .store
+                .search_bookmarks(Some(session_key), sub_arg, qvec.as_deref(), 5)
+                .unwrap_or_default();
+            if hits.is_empty() {
+                return format!("没在收藏夹里搜到「{sub_arg}」相关的文章。");
+            }
+            let mut lines = vec![format!("找到 {} 条相关收藏：", hits.len())];
+            for b in hits {
+                let t = if b.title.is_empty() { &b.url } else { &b.title };
+                lines.push(format!(
+                    "• #{} {}\n  要点：{}",
+                    b.id,
+                    truncate_chars(t, 50),
+                    truncate_chars(&b.summary, 110)
+                ));
+            }
+            return lines.join("\n");
+        }
+
+        let urls = extract_non_image_urls(clean, 1);
+        let Some(url) = urls.first() else {
+            return "请在命令中附上有效的 http/https 链接，例如：/bookmark https://example.com 技术文章".to_string();
+        };
+        static BM_URL_RE: OnceLock<Regex> = OnceLock::new();
+        let url_strip_re = BM_URL_RE
+            .get_or_init(|| Regex::new(r"(?i)https?://\S+").expect("valid url strip regex"));
+        let extra_tags = url_strip_re.replace_all(clean, "").trim().to_string();
+        let (title, summary) = match fetch_url_summary(
+            &self.service.no_redir_client,
+            url,
+            8.0,
+            self.skip_ssrf_for_test,
+        )
+        .await
+        {
+            Ok(page) => (page.title, truncate_chars(&page.excerpt, 280)),
+            Err(err) => (String::new(), format!("（抓取正文失败：{err}）")),
+        };
+        match self
+            .service
+            .store
+            .upsert_bookmark(session_key, url, &title, &summary, &extra_tags)
+        {
+            Ok(bm) => {
+                let settings = self.service.store.get_chat_settings().unwrap_or_default();
+                if let Some(vec) = self
+                    .service
+                    .chat_service
+                    .embed_query_if_enabled(
+                        &settings,
+                        &format!("{} {} {}", bm.title, bm.tags, bm.summary),
+                    )
+                    .await
+                {
+                    let _ = self.service.store.set_bookmark_embedding(bm.id, &vec);
+                }
+                let label = if bm.title.is_empty() {
+                    truncate_chars(&bm.url, 48)
+                } else {
+                    truncate_chars(&bm.title, 48)
+                };
+                format!("已存入稍后看 #{}：{label}\n以后随时问我就能翻出来～", bm.id)
+            }
+            Err(e) => format!("保存收藏失败：{e}"),
+        }
+    }
+
+    fn resolve_audio_provider(&self) -> Option<crate::models::LLMProvider> {
+        let active = self.service.store.get_active_provider().ok().flatten();
+        if let Some(p) = active
+            .as_ref()
+            .filter(|p| p.protocol == "openai" || p.protocol == "openai_responses")
+        {
+            return Some(p.clone());
+        }
+        self.service
+            .store
+            .list_providers()
+            .ok()?
+            .into_iter()
+            .find(|p| p.protocol == "openai" || p.protocol == "openai_responses")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_voice_cmd(
+        &self,
+        target: &PushTarget,
+        session_key: &str,
+        sender_id: &str,
+        sender_name: &str,
+        rest_arg: &str,
+        settings: &crate::models::ChatSettings,
+        out_meta: &mut ReplyMeta,
+    ) -> String {
+        if !settings.voice_tts_enabled {
+            return "语音回复（TTS）尚未开启，请先在 Web 控制台「聊天设置 → 语音交互」中开启。".to_string();
+        }
+        if target.target_type == TargetType::Channel {
+            return "QQ 频道暂不支持语音条发送，请直接发文字聊天或在私聊/群聊中使用 /voice。".to_string();
+        }
+        let prompt = rest_arg.trim();
+        if prompt.is_empty() {
+            return "用法：/voice <想让我回复的话>，我会用语音条回你～".to_string();
+        }
+        let Some(tts_prov) = self.resolve_audio_provider() else {
+            return "尚未配置 OpenAI 兼容的模型供应商，无法合成语音。".to_string();
+        };
+        let chat_prompt = self.format_group_speaker_line(target, sender_id, sender_name, prompt);
+        let reply_text = match self
+            .service
+            .chat
+            .reply(session_key, &chat_prompt, Vec::new())
             .await
+        {
+            Ok(r) => r.text,
+            Err(e) => return format!("生成回复失败：{}", truncate_chars(&e.code, 160)),
+        };
+        let speak_text = render_qq_plain_text(&reply_text);
+        // ponytail: outputs upstream mp3/opus; live QQ file_type=3 expects SILK — add silk encoder if deploying TTS on live QQ without relay transcoding
+        match self
+            .service
+            .llm
+            .synthesize_speech(
+                &tts_prov,
+                &settings.tts_model,
+                &settings.tts_voice,
+                &speak_text,
+                "mp3",
+                30.0,
+            )
+            .await
+        {
+            Ok((bytes, _mime)) => {
+                out_meta.voice_bytes = Some(bytes);
+                reply_text
+            }
+            Err(err) => format!(
+                "{reply_text}\n（语音合成失败，已回退文字：{}）",
+                truncate_chars(&err.to_string(), 100)
+            ),
+        }
     }
 
     fn handle_checkin_cmd(&self, session_key: &str, rest_arg: &str) -> String {
@@ -1703,10 +2092,12 @@ impl CommandHandler {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_natural_chat(
         &self,
         session_key: &str,
         raw_text: &str,
+        voice_speaker_prefix: &str,
         attachments: &[AttachmentInfo],
         settings: &crate::models::ChatSettings,
         out_meta: &mut ReplyMeta,
@@ -1716,10 +2107,90 @@ impl CommandHandler {
         let mut chat_text = raw_text.to_string();
 
         if !attachments.is_empty() {
-            let (imgs, errs, extra_dropped) =
-                self.download_image_attachments(attachments, true).await;
+            // Separate audio attachments from image attachments so audio is never re-downloaded as an image
+            let mut audio_atts: Vec<&AttachmentInfo> = Vec::new();
+            let mut non_audio_atts: Vec<AttachmentInfo> = Vec::new();
+            for a in attachments {
+                if looks_like_audio_attachment(&a.content_type, &a.filename, &a.url) {
+                    audio_atts.push(a);
+                } else {
+                    non_audio_atts.push(a.clone());
+                }
+            }
+            if let Some(first_audio) = audio_atts.first() {
+                if settings.voice_stt_enabled {
+                    let Some(stt_prov) = self.resolve_audio_provider() else {
+                        return "收到语音啦，但尚未配置 OpenAI 兼容的模型供应商用于语音转写。".to_string();
+                    };
+                    match download_audio_as_input(
+                        &self.media_client,
+                        &first_audio.url,
+                        &first_audio.content_type,
+                        &first_audio.filename,
+                        MAX_AUDIO_BYTES,
+                        20.0,
+                        self.skip_ssrf_for_test,
+                    )
+                    .await
+                    {
+                        Ok(audio) => {
+                            let is_silk = is_silk_bytes(&audio.bytes);
+                            match self
+                                .service
+                                .llm
+                                .transcribe_audio(
+                                    &stt_prov,
+                                    &settings.stt_model,
+                                    audio.bytes,
+                                    &audio.filename,
+                                    &audio.mime_type,
+                                    30.0,
+                                )
+                                .await
+                            {
+                                Ok(transcript) => {
+                                    let spoken = if !voice_speaker_prefix.is_empty() {
+                                        format!("{voice_speaker_prefix} [语音] {transcript}")
+                                    } else {
+                                        format!("[语音] {transcript}")
+                                    };
+                                    chat_text = if raw_text.is_empty() {
+                                        spoken
+                                    } else {
+                                        format!("{raw_text}\n{spoken}")
+                                    };
+                                }
+                                Err(_err) if is_silk => {
+                                    return "收到你的 QQ 语音了，但当前语音是 QQ 专用 SILK 格式，上游转写接口暂不支持直接解码（发 mp3/wav/ogg 或配置支持 SILK 的中转即可听懂）。".to_string();
+                                }
+                                Err(err) => {
+                                    if raw_text.is_empty() {
+                                        return format!(
+                                            "语音识别没成功：{}",
+                                            truncate_chars(&err.to_string(), 140)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if raw_text.is_empty() {
+                                return format!("语音下载失败：{e}");
+                            }
+                        }
+                    }
+                } else if raw_text.is_empty() {
+                    return "收到语音消息啦，如需开启语音识别请先在 Web 控制台「聊天设置 → 语音交互」中开启 STT 听写～".to_string();
+                }
+            }
+
+            let (imgs, errs, extra_dropped) = if non_audio_atts.is_empty() {
+                (Vec::new(), Vec::new(), 0)
+            } else {
+                self.download_image_attachments(&non_audio_atts, true).await
+            };
             images = imgs;
-            if images.is_empty() {
+            if images.is_empty() && audio_atts.is_empty() {
                 if raw_text.is_empty() {
                     if !errs.is_empty() {
                         return if settings.human_mode {
@@ -1728,7 +2199,7 @@ impl CommandHandler {
                             format!("图片处理失败：{}", errs[0])
                         };
                     }
-                    return "当前仅支持文字和图片附件哦～".to_string();
+                    return "当前仅支持文字、图片和语音附件哦～".to_string();
                 } else if !errs.is_empty() {
                     if settings.human_mode {
                         chat_text = format!("{raw_text}\n（注：附带的图片下载失败：{}）", errs[0]);
@@ -1736,7 +2207,7 @@ impl CommandHandler {
                         return format!("图片下载失败：{}", errs[0]);
                     }
                 }
-            } else {
+            } else if !images.is_empty() {
                 let mut notes = Vec::new();
                 if !errs.is_empty() {
                     notes.push(format!("有 {} 张图没加载出来", errs.len()));
@@ -1846,6 +2317,39 @@ impl CommandHandler {
         msg_id: &str,
         meta: ReplyMeta,
     ) {
+        if let Some(voice_bytes) = meta.voice_bytes {
+            let mid = if msg_id.is_empty() {
+                None
+            } else {
+                Some(msg_id)
+            };
+            match self
+                .service
+                .qq_client
+                .send_voice(target, &voice_bytes, mid, None)
+                .await
+            {
+                Ok(_) => return,
+                Err(err) => {
+                    warn!(
+                        "QQ send_voice failed for {} (falling back to text): {err}",
+                        target.session_key()
+                    );
+                    let fb = format!(
+                        "{reply}\n（语音发送受限，已改发文字：{}）",
+                        truncate_chars(&err.to_string(), 80)
+                    );
+                    let plain_fb = render_qq_plain_text(&fb);
+                    for chunk in split_qq_chunks(&plain_fb, CHUNK_MAX_LEN, MAX_REPLY_CHUNKS) {
+                        if self.send_single_chunk(target, &chunk, msg_id).await.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         let has_meme = meta.meme_id.is_some() || meta.meme_bytes.is_some();
         let text_slot_cap = if has_meme { 2 } else { MAX_REPLY_CHUNKS };
 
@@ -1865,10 +2369,19 @@ impl CommandHandler {
             split_qq_chunks(&plain, CHUNK_MAX_LEN, text_slot_cap)
         };
 
+        let typing_delay_on = self.bubble_delay
+            && !self.service.qq_client.is_dry_run(None)
+            && self
+                .service
+                .store
+                .get_chat_settings()
+                .map(|s| s.typing_delay_enabled)
+                .unwrap_or(true);
         let mut sent_any_text = false;
         for (idx, part) in parts.iter().enumerate() {
-            if idx > 0 && self.bubble_delay {
-                let secs = (0.35 + (part.chars().count() as f64) * 0.035).clamp(0.45, 1.5);
+            if idx > 0 && typing_delay_on && meta.bubbles.len() > 1 {
+                // Human-like typing cadence (0.7s–2.2s proportional to char length) for multi-bubble chat replies
+                let secs = (0.6 + (part.chars().count() as f64) * 0.04).clamp(0.7, 2.2);
                 tokio::time::sleep(Duration::from_secs_f64(secs)).await;
             }
             match self.send_single_chunk(target, part, msg_id).await {
@@ -1884,7 +2397,7 @@ impl CommandHandler {
         }
 
         if has_meme {
-            if sent_any_text && self.bubble_delay {
+            if sent_any_text && typing_delay_on {
                 tokio::time::sleep(Duration::from_millis(450)).await;
             }
             let mid = if msg_id.is_empty() {

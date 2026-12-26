@@ -12,6 +12,7 @@ pub mod meme_sources;
 pub mod models;
 pub mod net;
 pub mod qq;
+pub mod reminders;
 pub mod service;
 pub mod store;
 pub mod weather;
