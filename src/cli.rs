@@ -85,6 +85,7 @@ pub enum EvalSuiteArg {
     Memory,
     Human,
     New,
+    Adv,
 }
 
 impl From<EvalSuiteArg> for EvalSuite {
@@ -95,6 +96,7 @@ impl From<EvalSuiteArg> for EvalSuite {
             EvalSuiteArg::Memory => EvalSuite::Memory,
             EvalSuiteArg::Human => EvalSuite::Human,
             EvalSuiteArg::New => EvalSuite::New,
+            EvalSuiteArg::Adv => EvalSuite::Adv,
         }
     }
 }

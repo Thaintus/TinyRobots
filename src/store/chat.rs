@@ -195,6 +195,59 @@ impl Store {
         Ok(rows)
     }
 
+    /// Fetch recent chat history for LLM context while capping repetitive automated push
+    /// messages (`weather`, `checkin`, `reset`) to at most `max_auto_pushes` so days of
+    /// daily weather cards never evict real user-assistant conversation turns from context.
+    pub fn get_chat_history_for_context(
+        &self,
+        session_key: &str,
+        limit_messages: usize,
+        max_auto_pushes: usize,
+    ) -> StoreResult<Vec<ChatMessage>> {
+        if limit_messages == 0 {
+            return Ok(Vec::new());
+        }
+        let fetch_limit = limit_messages
+            .saturating_mul(3)
+            .min(120.max(limit_messages));
+        let raw_desc: Vec<ChatMessage> = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare_cached(
+                "
+                SELECT * FROM chat_messages
+                WHERE session_key = ?
+                ORDER BY id DESC
+                LIMIT ?
+                ",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![session_key, fetch_limit as i64],
+                    row_to_chat_message,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut kept = Vec::with_capacity(limit_messages.min(raw_desc.len()));
+        let mut auto_pushes = 0usize;
+        for msg in raw_desc {
+            let is_auto_push = msg.role == "assistant"
+                && matches!(msg.model.as_str(), "weather" | "checkin" | "reset");
+            if is_auto_push {
+                if auto_pushes >= max_auto_pushes {
+                    continue;
+                }
+                auto_pushes += 1;
+            }
+            kept.push(msg);
+            if kept.len() >= limit_messages {
+                break;
+            }
+        }
+        kept.reverse();
+        Ok(kept)
+    }
+
     pub fn query_chat_messages(
         &self,
         session_key: Option<&str>,
@@ -1929,7 +1982,7 @@ impl Store {
                     idle_cutoff,
                     today_str,
                     earliest_ep_date,
-                    (limit.clamp(1, 10) * 2) as i64
+                    (limit.clamp(1, 20) * 10).max(50) as i64
                 ],
                 |r| r.get(0),
             )?
@@ -1937,26 +1990,27 @@ impl Store {
 
         let mut out = Vec::new();
         for skey in skeys {
-            let ep: Option<UserMemory> = conn
-                .query_row(
-                    "
-                    SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at
-                    FROM user_memories
-                    WHERE session_key = ?
-                      AND kind = 'episode'
-                      AND archived = 0
-                      AND follow_up = 1
-                      AND event_date != ''
-                      AND event_date <= ?
-                      AND event_date >= ?
-                    ORDER BY event_date DESC, id DESC
-                    LIMIT 1
-                    ",
-                    params![skey, today_str, earliest_ep_date],
-                    row_to_memory,
-                )
-                .optional()?;
-            if let Some(item) = ep {
+            let mut ep_stmt = conn.prepare_cached(
+                "
+                SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at
+                FROM user_memories
+                WHERE session_key = ?
+                  AND kind = 'episode'
+                  AND archived = 0
+                  AND follow_up = 1
+                  AND event_date != ''
+                  AND event_date <= ?
+                  AND event_date >= ?
+                ORDER BY event_date DESC, id DESC
+                ",
+            )?;
+            let candidates: Vec<UserMemory> = ep_stmt
+                .query_map(params![skey, today_str, earliest_ep_date], row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(item) = candidates
+                .into_iter()
+                .find(|m| !crate::models::is_bot_operational_episode(&m.fact))
+            {
                 out.push((skey, item));
                 if out.len() >= limit.max(1) {
                     break;

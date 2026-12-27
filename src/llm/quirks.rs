@@ -19,8 +19,10 @@ pub struct OpenAiQuirks {
 pub fn default_openai_quirks(model: &str) -> OpenAiQuirks {
     let tail = model.trim().to_ascii_lowercase();
     let tail = tail.rsplit('/').next().unwrap_or("");
+    let is_chat_latest = tail == "chat-latest" || tail.ends_with("-chat-latest");
     let is_new_openai = tail.starts_with("gpt-5")
         || tail.starts_with("gpt-6")
+        || is_chat_latest
         || tail.starts_with("o1")
         || tail.starts_with("o3")
         || tail.starts_with("o4");
@@ -30,7 +32,7 @@ pub fn default_openai_quirks(model: &str) -> OpenAiQuirks {
         } else {
             "max_tokens".to_string()
         }),
-        omit_temperature: false,
+        omit_temperature: is_chat_latest,
         system_role: "system".to_string(),
         omit_reasoning_effort: false,
         unsupported_efforts: HashSet::new(),

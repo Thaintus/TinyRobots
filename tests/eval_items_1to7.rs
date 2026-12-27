@@ -678,7 +678,7 @@ async fn test_item6_group_speaker_parsing_nick_and_debounce_isolation() {
 #[test]
 fn test_item7_offline_eval_suite_all_pass() {
     let report = run_offline_checks();
-    assert_eq!(report.total, 7);
+    assert_eq!(report.total, 10);
     assert_eq!(
         report.passed, report.total,
         "offline eval had failures: {:?}",

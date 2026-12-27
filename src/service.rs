@@ -122,7 +122,8 @@ impl MonitorService {
                 no_redir_client.clone(),
                 config.app.timezone.clone(),
             )
-            .with_weather(Arc::clone(&weather)),
+            .with_weather(Arc::clone(&weather))
+            .with_monitor_sources(config.sources.clone()),
         );
         let chat: Arc<dyn ChatBackend> = chat_service.clone();
         Ok(Self {
@@ -184,7 +185,8 @@ impl MonitorService {
                 no_redir_client.clone(),
                 config.app.timezone.clone(),
             )
-            .with_weather(Arc::clone(&weather)),
+            .with_weather(Arc::clone(&weather))
+            .with_monitor_sources(config.sources.clone()),
         );
         Self {
             config,

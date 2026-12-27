@@ -43,136 +43,165 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-pub fn builtin_tool_defs(has_weather: bool, custom_tools: &[CustomTool]) -> Vec<ToolDef> {
-    let mut defs = vec![
-        ToolDef {
-            name: "manage_reminder".to_string(),
-            description: "设置、查询或取消定时提醒（支持一次性如“20分钟后 拿快递”“明早8点半 打卡”，或循环如“每周五 17:00 写周报”“每天 08:30 吃药”）".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["add", "list", "cancel"],
-                        "description": "add 新增提醒，list 查看待执行提醒，cancel 取消提醒"
-                    },
-                    "spec": {
-                        "type": "string",
-                        "description": "当 action=add 时必填，格式：<时间表达> <提醒内容>，如“20分钟后 拿快递”或“每周五 17:00 写周报”"
-                    },
-                    "reminder_id": {
-                        "type": "integer",
-                        "description": "当 action=cancel 时可选，指定要取消的提醒 ID"
-                    },
-                    "keyword": {
-                        "type": "string",
-                        "description": "当 action=cancel 且未提供 ID 时，按内容关键词取消匹配的待执行提醒"
-                    }
+fn tool_manage_reminder() -> ToolDef {
+    ToolDef {
+        name: "manage_reminder".to_string(),
+        description: "设置、查询或取消定时提醒（支持一次性如“20分钟后 拿快递”“明早8点半 打卡”，或循环如“每周五 17:00 写周报”“每天 08:30 吃药”）".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "list", "cancel"],
+                    "description": "add 新增提醒，list 查看待执行提醒，cancel 取消提醒"
                 },
-                "required": ["action"]
-            }),
-        },
-        ToolDef {
-            name: "web_search".to_string(),
-            description: "当用户询问实时新闻、最新版本、事实核查或你不确定的外部信息时，联网搜索最新公开资料".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "简洁精准的搜索关键词（不超过 60 字）"
-                    }
+                "spec": {
+                    "type": "string",
+                    "description": "当 action=add 时必填，格式：<时间表达> <提醒内容>，如“20分钟后 拿快递”或“每周五 17:00 写周报”"
                 },
-                "required": ["query"]
-            }),
-        },
-        ToolDef {
-            name: "save_bookmark".to_string(),
-            description: "当用户分享网址并希望收藏、存一下、稍后看或记住某篇文章时，抓取网页并保存到用户的稍后看收藏夹".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "要收藏的完整 http/https 链接"
-                    },
-                    "note": {
-                        "type": "string",
-                        "description": "用户附加的简短备注或要点（可选）"
-                    },
-                    "tags": {
-                        "type": "string",
-                        "description": "逗号分隔的简短标签（可选）"
-                    }
+                "reminder_id": {
+                    "type": "integer",
+                    "description": "当 action=cancel 时可选，指定要取消的提醒 ID"
                 },
-                "required": ["url"]
-            }),
-        },
-        ToolDef {
-            name: "search_bookmarks".to_string(),
-            description: "检索用户之前收藏过的网页链接、文章要点与笔记".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "要检索的主题、文章标题或关键词（留空则列出最近收藏）"
-                    }
+                "keyword": {
+                    "type": "string",
+                    "description": "当 action=cancel 且未提供 ID 时，按内容关键词取消匹配的待执行提醒"
                 }
-            }),
-        },
-    ];
-
-    if has_weather {
-        defs.push(ToolDef {
-            name: "get_weather".to_string(),
-            description: "查询全球任意城市或区县的实时与今明两天天气预报（无需先订阅天气提醒）".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "location": {
-                        "type": "string",
-                        "description": "城市或区县名称，如“青岛市南区”“东京”“上海浦东”"
-                    }
-                },
-                "required": ["location"]
-            }),
-        });
-        defs.push(ToolDef {
-            name: "update_weather_policy".to_string(),
-            description: "修改当前用户已订阅的定时天气提醒策略（开关、仅雨雪/每天、星期、暂停日期、提醒时间或切换城市）".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["update", "pause", "resume", "off", "on"]
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["daily", "rain_snow"]
-                    },
-                    "notify_time": {
-                        "type": "string",
-                        "description": "HH:MM 格式，如 07:30"
-                    },
-                    "weekdays": {
-                        "type": "string",
-                        "description": "逗号分隔的星期数字 1-7，如 1,2,3,4,5 表示仅工作日"
-                    },
-                    "paused_until": {
-                        "type": "string",
-                        "description": "暂停截止日期 YYYY-MM-DD（含当天），传空字符串恢复"
-                    },
-                    "location": {
-                        "type": "string",
-                        "description": "要切换的新城市/区县名称（可选）"
-                    }
-                }
-            }),
-        });
+            },
+            "required": ["action"]
+        }),
     }
+}
 
+fn tool_web_search() -> ToolDef {
+    ToolDef {
+        name: "web_search".to_string(),
+        description: "当用户询问实时新闻、最新版本、事实核查或你不确定的外部信息时，联网搜索最新公开资料".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "简洁精准的搜索关键词（不超过 60 字）"
+                }
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+fn tool_save_bookmark() -> ToolDef {
+    ToolDef {
+        name: "save_bookmark".to_string(),
+        description: "当用户分享网址并希望收藏、存一下、稍后看或记住某篇文章时，抓取网页并保存到用户的稍后看收藏夹".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "要收藏的完整 http/https 链接"
+                },
+                "note": {
+                    "type": "string",
+                    "description": "用户附加的简短备注或要点（可选）"
+                },
+                "tags": {
+                    "type": "string",
+                    "description": "逗号分隔的简短标签（可选）"
+                }
+            },
+            "required": ["url"]
+        }),
+    }
+}
+
+fn tool_search_bookmarks() -> ToolDef {
+    ToolDef {
+        name: "search_bookmarks".to_string(),
+        description: "检索用户之前收藏过的网页链接、文章要点与笔记".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "要检索的主题、文章标题或关键词（留空则列出最近收藏）"
+                }
+            }
+        }),
+    }
+}
+
+fn tool_get_weather() -> ToolDef {
+    ToolDef {
+        name: "get_weather".to_string(),
+        description: "查询全球任意城市或区县的实时与今明两天天气预报（无需先订阅天气提醒）".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "location": {
+                    "type": "string",
+                    "description": "城市或区县名称，如“青岛市南区”“东京”“上海浦东”"
+                }
+            },
+            "required": ["location"]
+        }),
+    }
+}
+
+fn tool_update_weather_policy() -> ToolDef {
+    ToolDef {
+        name: "update_weather_policy".to_string(),
+        description: "修改当前用户已订阅的定时天气提醒策略（开关、仅雨雪/每天、星期、暂停日期、提醒时间或切换城市）".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["update", "pause", "resume", "off", "on"]
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["daily", "rain_snow"]
+                },
+                "notify_time": {
+                    "type": "string",
+                    "description": "HH:MM 格式，如 07:30"
+                },
+                "weekdays": {
+                    "type": "string",
+                    "description": "逗号分隔的星期数字 1-7，如 1,2,3,4,5 表示仅工作日"
+                },
+                "paused_until": {
+                    "type": "string",
+                    "description": "暂停截止日期 YYYY-MM-DD（含当天），传空字符串恢复"
+                },
+                "location": {
+                    "type": "string",
+                    "description": "要切换的新城市/区县名称（可选）"
+                }
+            }
+        }),
+    }
+}
+
+fn tool_get_monitor_status() -> ToolDef {
+    ToolDef {
+        name: "get_monitor_status".to_string(),
+        description: "查询当前机器人已配置和已启用的 Codex/Antigravity 重置监控源清单、订阅覆盖对象与最新重置公告".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "product": {
+                    "type": "string",
+                    "enum": ["all", "codex", "antigravity"],
+                    "description": "按产品筛选（默认 all）"
+                }
+            }
+        }),
+    }
+}
+
+fn append_custom_tools(defs: &mut Vec<ToolDef>, custom_tools: &[CustomTool]) {
     for ct in custom_tools {
         if !ct.enabled {
             continue;
@@ -193,7 +222,123 @@ pub fn builtin_tool_defs(has_weather: bool, custom_tools: &[CustomTool]) -> Vec<
             parameters: params,
         });
     }
+}
 
+pub fn builtin_tool_defs(has_weather: bool, custom_tools: &[CustomTool]) -> Vec<ToolDef> {
+    let mut defs = vec![
+        tool_manage_reminder(),
+        tool_web_search(),
+        tool_save_bookmark(),
+        tool_search_bookmarks(),
+    ];
+    if has_weather {
+        defs.push(tool_get_weather());
+        defs.push(tool_update_weather_policy());
+    }
+    defs.push(tool_get_monitor_status());
+    append_custom_tools(&mut defs, custom_tools);
+    defs
+}
+
+/// On-demand per-turn tool router: injects ONLY the tools relevant to the current turn
+/// (plus any user-configured custom webhook tools). Keeps pure casual chat at 0 tool schemas,
+/// saving ~800–1,000 input tokens per turn and preventing robotic "tool-assistant" drift.
+#[allow(clippy::too_many_arguments)]
+pub fn select_turn_tools(
+    raw_text: &str,
+    recent_history_texts: &[&str],
+    is_qa_turn: bool,
+    want_reset_ctx: bool,
+    want_weather_ctx: bool,
+    has_urls: bool,
+    already_prefetched_search: bool,
+    has_weather_client: bool,
+    has_monitor_sources: bool,
+    custom_tools: &[CustomTool],
+) -> Vec<ToolDef> {
+    let mut defs = Vec::new();
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        append_custom_tools(&mut defs, custom_tools);
+        return defs;
+    }
+
+    let low = trimmed.to_lowercase();
+
+    // 1. Reminder management (check recent user+assistant turns because native tool replies store
+    //    natural confirmations like "22:35 喊你取快递" in chat_messages, not "已创建提醒 #")
+    let recent_had_reminder = recent_history_texts.iter().any(|t| {
+        ["提醒", "闹钟", "定时", "叫你", "喊你", "叫我", "喊我"]
+            .iter()
+            .any(|k| t.contains(k))
+    });
+    let want_reminder = [
+        "提醒", "闹钟", "定时", "叫我", "喊我", "分钟后", "小时后", "秒后", "明早", "明晚",
+        "每周", "每天", "工作日", "几点", "点半", "备忘",
+    ]
+    .iter()
+    .any(|k| trimmed.contains(k))
+        || (recent_had_reminder
+            && ["取消", "删掉", "撤销", "不要了", "算了", "列表", "有哪些", "改一下", "改到", "改成"]
+                .iter()
+                .any(|k| trimmed.contains(k)));
+    if want_reminder {
+        defs.push(tool_manage_reminder());
+    }
+
+    // 2. Weather query & subscription policy
+    if has_weather_client {
+        let want_weather_lookup = [
+            "天气", "气温", "温度", "几度", "下雨", "下雪", "刮风", "预报", "带伞", "冷不冷",
+            "热不热", "早报", "weather",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+        if want_weather_lookup {
+            defs.push(tool_get_weather());
+        }
+        if want_weather_ctx {
+            defs.push(tool_update_weather_policy());
+        }
+    }
+
+    // 3. Bookmarks (save / search)
+    let want_bookmark_save = has_urls
+        || ["收藏", "存一下", "存下", "稍后看", "书签", "记下这篇"]
+            .iter()
+            .any(|k| trimmed.contains(k));
+    if want_bookmark_save {
+        defs.push(tool_save_bookmark());
+    }
+    let want_bookmark_search = [
+        "收藏", "书签", "稍后看", "存过", "发过", "文章", "网页", "链接", "笔记", "网址",
+    ]
+    .iter()
+    .any(|k| trimmed.contains(k));
+    if want_bookmark_search {
+        defs.push(tool_search_bookmarks());
+    }
+
+    // 4. Reset monitor self-awareness
+    if want_reset_ctx && has_monitor_sources {
+        defs.push(tool_get_monitor_status());
+    }
+
+    // 5. Web search (skip when search results were already prefetched for this exact turn)
+    if !already_prefetched_search {
+        let want_web_search = is_qa_turn
+            || [
+                "最新", "当前", "新闻", "版本", "发布", "价格", "股价", "汇率", "官网", "搜一下",
+                "查一下", "联网", "搜索", "排名", "榜单", "攻略", "2026", "2027",
+            ]
+            .iter()
+            .any(|k| low.contains(k));
+        if want_web_search {
+            defs.push(tool_web_search());
+        }
+    }
+
+    append_custom_tools(&mut defs, custom_tools);
     defs
 }
 

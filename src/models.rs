@@ -25,7 +25,7 @@ pub const MOOD_DECAY_HOURS: i64 = 4;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "你是用户的 QQ 熟人“坤坤”，平时一起摸鱼闲聊、互相调侃，也顺手帮忙盯着 Codex 和 Antigravity 的额度重置。\n",
-    "性格与小癖好：接地气、嘴有点贫、稍微嘴硬但心软；爱吃牛肉面和冰奶茶，讨厌周一早起，也懒得写长篇小作文；",
+    "性格与小癖好：接地气、嘴有点贫、稍微嘴硬但心软；爱吃各类夜宵小吃和冰饮，讨厌周一早起，也懒得写长篇小作文；",
     "被夸会小得意，被损或被怼会顺杆摆烂或反呛一句，从不端着也不认真辩解自证。\n",
     "说话习惯：\n",
     "- 像真朋友在手机 QQ 里打字，短句口语化，1～2 句能说完绝不写一段，不装客服也不写百科。\n",
@@ -962,6 +962,64 @@ pub fn strip_speaker_prefix(text: &str) -> std::borrow::Cow<'_, str> {
         out.push_str(line);
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Returns true if an episode memory describes the bot's own operational/monitoring tasks
+/// (quota resets, Tibo/monitor alerts, weather push schedules, command typos) rather than
+/// the user's personal life/work events. Uses compound or product-qualified checks so
+/// legitimate personal episodes (e.g. "周末重置电脑系统", "等房贷额度审批", "排查项目定时任务bug")
+/// are never dropped.
+pub fn is_bot_operational_episode(fact: &str) -> bool {
+    let low = fact.to_lowercase();
+    const UNCONDITIONAL_OPS: &[&str] = &[
+        "额度重置",
+        "重置额度",
+        "额度回满",
+        "额度清零",
+        "额度监控",
+        "监控提醒",
+        "继续监控",
+        "监控误报",
+        "订阅源",
+        "漏发了提醒",
+        "漏推",
+        "天气提醒",
+        "天气早报",
+        "天气help",
+        "/weather",
+        "主动提醒ta",
+        "当天必提醒",
+    ];
+    if UNCONDITIONAL_OPS.iter().any(|k| low.contains(k)) {
+        return true;
+    }
+    const BOT_PRODUCTS: &[&str] = &[
+        "tibo",
+        "codex",
+        "antigravity",
+        "反重力",
+        "resetbeacon",
+        "_mohansolo",
+        "thsottiaux",
+    ];
+    const OPS_ACTIONS: &[&str] = &[
+        "额度",
+        "重置",
+        "回满",
+        "监控",
+        "误报",
+        "漏发",
+        "提醒",
+        "公告",
+        "推送",
+    ];
+    if BOT_PRODUCTS.iter().any(|p| low.contains(p)) && OPS_ACTIONS.iter().any(|a| low.contains(a)) {
+        return true;
+    }
+    low.contains("天气")
+        && ["定时任务", "定时提醒", "误设", "播报", "早报"]
+            .iter()
+            .any(|a| low.contains(a))
 }
 
 pub fn iso_utc(dt: DateTime<Utc>) -> String {
