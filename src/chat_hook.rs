@@ -1,8 +1,17 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use crate::media::ImageInput;
 use crate::models::{ChatMessage, UserMemory};
 use crate::weather::WeatherReport;
+
+#[derive(Debug, Clone, Default)]
+pub struct ResetEventTranslation {
+    pub title_zh: Option<String>,
+    pub summary_zh: Option<String>,
+    pub reset_at_utc: Option<String>,
+    pub reset_qualifier: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatReplyData {
@@ -79,7 +88,8 @@ pub trait ChatBackend: Send + Sync {
         &self,
         _title: Option<&str>,
         _summary: Option<&str>,
-    ) -> Option<(Option<String>, Option<String>)> {
+        _published_at: Option<DateTime<Utc>>,
+    ) -> Option<ResetEventTranslation> {
         None
     }
 

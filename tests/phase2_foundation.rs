@@ -162,15 +162,19 @@ fn test_formatter_and_model_helpers() {
 
     let omit_msg = format_event_message(&ev, "Asia/Shanghai", "omit");
     assert!(omit_msg.contains("【Codex 额度重置 · 权威】"));
-    assert!(omit_msg.contains("X 推文 ID 1234567890123456"));
+    assert!(omit_msg.contains("• 状态："));
+    assert!(omit_msg.contains("• 发布时间：2026-12-17 10:00 (北京时间)"));
+    assert!(omit_msg.contains("• 参考：X 推文 ID 1234567890123456"));
     assert!(!omit_msg.contains("https://"));
 
     let raw_msg = format_event_message(&ev, "Asia/Shanghai", "raw");
-    assert!(raw_msg.contains("参考：https://x.com/thsottiaux/status/1234567890123456"));
+    assert!(raw_msg.contains("• 参考：https://x.com/thsottiaux/status/1234567890123456"));
     assert!(!raw_msg.contains("resetbeacon.com"));
 
     let digest = format_latest_digest(&[ev], "Asia/Shanghai", "omit");
     assert!(digest.contains("最近 1 条重置记录："));
+    assert!(digest.contains("• [Codex·权威·"));
+    assert!(digest.contains("发布：2026-12-17 10:00 (北京时间)"));
     assert!(digest.contains("(推文 1234567890123456)"));
 }
 

@@ -7,7 +7,7 @@ use reqwest::Client;
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tracing::{info, warn};
 
-use crate::chat_hook::ChatBackend;
+use crate::chat_hook::{ChatBackend, ResetEventTranslation};
 use crate::config::{Config, SourceConfig};
 use crate::formatter::{
     clean_event_body_text, get_zone, needs_zh_translation, strip_all_domains_for_qq,
@@ -618,11 +618,12 @@ impl MonitorService {
             return;
         }
 
-        let Some((title_zh, summary_zh)) = self
+        let Some(tr) = self
             .chat
             .translate_reset_event(
                 need_title.then_some(clean_title.as_str()),
                 need_summary.then_some(clean_summary.as_str()),
+                Some(event.published_at),
             )
             .await
         else {
@@ -630,17 +631,38 @@ impl MonitorService {
         };
 
         let mut changed = false;
-        if let Some(t) = title_zh {
+        if let Some(t) = tr.title_zh {
             event
                 .extra
                 .insert("title_zh".to_string(), serde_json::Value::String(t));
             changed = true;
         }
-        if let Some(s) = summary_zh {
+        if let Some(s) = tr.summary_zh {
             event
                 .extra
                 .insert("summary_zh".to_string(), serde_json::Value::String(s));
             changed = true;
+        }
+        if let Some(r_iso) = tr.reset_at_utc {
+            let has_non_empty = |k: &str| {
+                event
+                    .extra
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            };
+            if !has_non_empty("target_at") && !has_non_empty("reset_at") {
+                event
+                    .extra
+                    .insert("reset_at".to_string(), serde_json::Value::String(r_iso));
+                if let Some(q) = tr.reset_qualifier {
+                    event
+                        .extra
+                        .insert("reset_qualifier".to_string(), serde_json::Value::String(q));
+                }
+                changed = true;
+            }
         }
         if changed {
             let _ = self
@@ -671,39 +693,65 @@ impl MonitorService {
             .format("%Y-%m-%d")
             .to_string();
         let mut touched_fps: HashSet<String> = HashSet::new();
-        let mut translated_batch: HashMap<String, (Option<String>, Option<String>)> =
-            HashMap::new();
+        let mut translated_batch: HashMap<String, ResetEventTranslation> = HashMap::new();
 
         for mut item in due {
             touched_fps.insert(item.fingerprint.clone());
-            if let Some((t_zh, s_zh)) = translated_batch.get(&item.fingerprint) {
-                if let Some(t) = t_zh {
+            if let Some(cached) = translated_batch.get(&item.fingerprint) {
+                if let Some(t) = &cached.title_zh {
                     item.event.extra.insert(
                         "title_zh".to_string(),
                         serde_json::Value::String(t.clone()),
                     );
                 }
-                if let Some(s) = s_zh {
+                if let Some(s) = &cached.summary_zh {
                     item.event.extra.insert(
                         "summary_zh".to_string(),
                         serde_json::Value::String(s.clone()),
                     );
                 }
+                if let Some(r_iso) = &cached.reset_at_utc {
+                    let has_non_empty = |k: &str| {
+                        item.event
+                            .extra
+                            .get(k)
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                    };
+                    if !has_non_empty("target_at") && !has_non_empty("reset_at") {
+                        item.event.extra.insert(
+                            "reset_at".to_string(),
+                            serde_json::Value::String(r_iso.clone()),
+                        );
+                        if let Some(q) = &cached.reset_qualifier {
+                            item.event.extra.insert(
+                                "reset_qualifier".to_string(),
+                                serde_json::Value::String(q.clone()),
+                            );
+                        }
+                    }
+                }
             } else {
                 self.ensure_event_translated(&mut item.event).await;
-                let t_zh = item
-                    .event
-                    .extra
-                    .get("title_zh")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let s_zh = item
-                    .event
-                    .extra
-                    .get("summary_zh")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                translated_batch.insert(item.fingerprint.clone(), (t_zh, s_zh));
+                let get_non_empty = |k: &str| {
+                    item.event
+                        .extra
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                translated_batch.insert(
+                    item.fingerprint.clone(),
+                    ResetEventTranslation {
+                        title_zh: get_non_empty("title_zh"),
+                        summary_zh: get_non_empty("summary_zh"),
+                        reset_at_utc: get_non_empty("reset_at"),
+                        reset_qualifier: get_non_empty("reset_qualifier"),
+                    },
+                );
             }
             match self
                 .qq_client

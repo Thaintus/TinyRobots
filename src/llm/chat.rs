@@ -16,9 +16,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{info, warn};
 
-use crate::chat_hook::{ChatBackend, ChatBackendError, ChatReplyData};
+use crate::chat_hook::{ChatBackend, ChatBackendError, ChatReplyData, ResetEventTranslation};
 use crate::config::SourceConfig;
-use crate::formatter::{format_local_time, get_zone};
+use crate::formatter::{
+    format_local_time, format_reset_time_display, get_zone, resolve_event_reset_time,
+};
 use crate::llm::image::RecentImageCache;
 use crate::llm::memory::{
     affinity_hint, annotate_history_timestamps, circadian_hint, classify_recall_intent,
@@ -1904,13 +1906,21 @@ impl ChatService {
                         } else {
                             event_kind_label(&ev.event_kind)
                         };
+                        let pub_lbl = if ev.published_is_fallback { "收录" } else { "发布" };
                         let t_str = format_local_time(ev.published_at, &self.inner.tz_name);
+                        let reset_part = resolve_event_reset_time(&ev)
+                            .map(|r| {
+                                format!(
+                                    " | 重置：{}",
+                                    format_reset_time_display(r, &self.inner.tz_name)
+                                )
+                            })
+                            .unwrap_or_default();
                         ev_lines.push(format!(
-                            "- [{}·{}·{}] {} | {} (来源: {})",
+                            "- [{}·{}·{}] {pub_lbl}：{t_str}{reset_part} | {} (来源: {})",
                             ev.product.label(),
                             ev.tier.label_zh(),
                             kind,
-                            t_str,
                             truncate_chars(&ev.title, 120),
                             ev.source_label
                         ));
@@ -2239,14 +2249,23 @@ impl ChatService {
                         event_kind_label(&ev.event_kind)
                     };
                     let tier = ev.tier.label_zh();
+                    let pub_lbl = if ev.published_is_fallback { "收录" } else { "发布" };
                     let t_str = format_local_time(ev.published_at, &self.inner.tz_name);
+                    let reset_part = resolve_event_reset_time(&ev)
+                        .map(|r| {
+                            format!(
+                                " | 重置：{}",
+                                format_reset_time_display(r, &self.inner.tz_name)
+                            )
+                        })
+                        .unwrap_or_default();
                     let scope_part = if ev.scope.is_empty() {
                         String::new()
                     } else {
                         format!(" | 范围:{}", ev.scope)
                     };
                     lines.push(format!(
-                        "- [{prod}·{tier}·{kind}{scope_part}] {t_str} | {} (来源: {})",
+                        "- [{prod}·{tier}·{kind}{scope_part}] {pub_lbl}：{t_str}{reset_part} | {} (来源: {})",
                         truncate_chars(&ev.title, 120),
                         ev.source_label
                     ));
@@ -2346,7 +2365,8 @@ impl ChatService {
         &self,
         title: Option<&str>,
         summary: Option<&str>,
-    ) -> Option<(Option<String>, Option<String>)> {
+        published_at: Option<chrono::DateTime<Utc>>,
+    ) -> Option<ResetEventTranslation> {
         let title_in = title.map(str::trim).filter(|s| !s.is_empty());
         let summary_in = summary.map(str::trim).filter(|s| !s.is_empty());
         if title_in.is_none() && summary_in.is_none() {
@@ -2372,11 +2392,29 @@ impl ChatService {
         if let Some(s) = summary_in {
             payload.insert("summary".to_string(), Value::String(truncate_chars(s, 480)));
         }
+        let pub_ref = if let Some(pub_dt) = published_at {
+            let bjt = pub_dt
+                .with_timezone(&chrono_tz::Asia::Shanghai)
+                .format("%Y-%m-%d %H:%M");
+            let pt = pub_dt
+                .with_timezone(&chrono_tz::America::Los_Angeles)
+                .format("%Y-%m-%d %H:%M %Z");
+            format!(
+                "公告发布时间参考：UTC {} / 美西 {} / 北京时间 {}（注意：原文中的 today/tomorrow 均以原文所述时区的发布日期为基准换算）。\n",
+                pub_dt.format("%Y-%m-%dT%H:%M:%SZ"),
+                pt,
+                bjt
+            )
+        } else {
+            String::new()
+        };
         let user_prompt = format!(
-            "请将以下 JSON 中的英文内容翻译为自然流畅的简体中文，保留产品名/版本号/时区/账号名，并严格返回 JSON 对象（字段名仅限 title_zh、summary_zh，未提供的字段可省略或留空）：\n{}",
+            "{pub_ref}请将以下 JSON 中的英文内容翻译为自然流畅的简体中文，保留产品名/版本号/账号名；\
+若文中提到具体的国外时区重置时间（如 4pm PST / 1pm PT / UTC），请将其准确换算为北京时间写入中文译文（如“北京时间 12-28 08:00 前”），并额外在 `reset_at_utc` 中填写对应的 ISO-8601 UTC 时间（如 `2026-12-28T00:00:00Z`）及 `reset_qualifier`（`\"before\"` 或 `\"at\"`；无明确重置时间则留空 `\"\"`）。\n\
+严格返回 JSON 对象（字段仅限 `title_zh`、`summary_zh`、`reset_at_utc`、`reset_qualifier`）：\n{}",
             Value::Object(payload)
         );
-        let sys_prompt = "你是精准简练的中英技术资讯翻译助手。只输出合法 JSON 对象，不要 Markdown 代码块、解释或多余文字。";
+        let sys_prompt = "你是精准简练的中英技术资讯翻译与时区换算助手。只输出合法 JSON 对象，不要 Markdown 代码块、解释或多余文字。";
 
         let (res, used_prov) = match self
             .call_chat_with_failover(
@@ -2423,9 +2461,6 @@ impl ChatService {
             let val = collapse_whitespace(parsed.get(key)?.as_str()?);
             let orig_cjk = crate::formatter::cjk_char_count(orig_s);
             let val_cjk = crate::formatter::cjk_char_count(&val);
-            // Accept valid Chinese translations even when preserved product/model names
-            // (e.g. "OpenAI Codex / Claude Opus 4.5") make Latin chars outnumber CJK chars;
-            // only reject empty echoes, non-Chinese output, or unchanged mixed-CJK strings.
             if val.is_empty()
                 || val == orig_s
                 || val_cjk == 0
@@ -2437,10 +2472,37 @@ impl ChatService {
         };
         let title_zh = clean_zh("title_zh", title_in, 240);
         let summary_zh = clean_zh("summary_zh", summary_in, 480);
-        if title_zh.is_none() && summary_zh.is_none() {
+        let reset_at_utc = parsed
+            .get("reset_at_utc")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| {
+                let Some(dt) = parse_iso_utc(Some(s)) else {
+                    return false;
+                };
+                match published_at {
+                    Some(pub_dt) => {
+                        dt >= pub_dt - chrono::Duration::hours(6)
+                            && dt <= pub_dt + chrono::Duration::days(14)
+                    }
+                    None => true,
+                }
+            })
+            .map(str::to_string);
+        let reset_qualifier = parsed
+            .get("reset_qualifier")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "before" || s == "at");
+        if title_zh.is_none() && summary_zh.is_none() && reset_at_utc.is_none() {
             return None;
         }
-        Some((title_zh, summary_zh))
+        Some(ResetEventTranslation {
+            title_zh,
+            summary_zh,
+            reset_at_utc,
+            reset_qualifier,
+        })
     }
 
     pub async fn compose_proactive_checkin(
@@ -4170,8 +4232,9 @@ impl ChatBackend for ChatService {
         &self,
         title: Option<&str>,
         summary: Option<&str>,
-    ) -> Option<(Option<String>, Option<String>)> {
-        self.translate_reset_event(title, summary).await
+        published_at: Option<chrono::DateTime<Utc>>,
+    ) -> Option<ResetEventTranslation> {
+        self.translate_reset_event(title, summary, published_at).await
     }
 
     fn get_recent_images(&self, session_key: &str) -> Vec<ImageInput> {

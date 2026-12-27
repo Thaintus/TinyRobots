@@ -1322,9 +1322,16 @@
                 {#if ev.author}
                   <span class="font-mono text-[11px] text-[var(--text-muted)]">{ev.author}</span>
                 {/if}
+                {#if ev.reset_at}
+                  <span class="ui-badge ui-badge-amber px-1.5 py-0.5">
+                    重置：{ev.reset_at}
+                  </span>
+                {/if}
               </div>
               <div class="flex items-center gap-2 text-[11px] text-[var(--text-faint)]">
-                <span>{ev.published_at} · {ev.source_label}</span>
+                <span>
+                  {ev.published_is_fallback ? '收录' : '发布'}：{ev.published_at} · {ev.source_label}
+                </span>
                 {#if extUrl}
                   <a
                     href={extUrl}

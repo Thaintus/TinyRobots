@@ -317,6 +317,8 @@ export interface ResetEventItem {
   source_label: string;
   author: string;
   published_at: string;
+  published_is_fallback?: boolean;
+  reset_at?: string;
   url: string;
   tweet_id: string | null;
 }

@@ -654,7 +654,7 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
                         "choices": [{
                             "message": {
                                 "role": "assistant",
-                                "content": "{\"title_zh\":\"不如我这几天每天都重置一次吧。\",\"summary_zh\":\"不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。\"}"
+                                "content": "{\"title_zh\":\"不如我这几天每天都重置一次吧。\",\"summary_zh\":\"不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。\",\"reset_at_utc\":\"2026-12-28T00:00:00Z\",\"reset_qualifier\":\"at\"}"
                             }
                         }],
                         "usage": {"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80}
@@ -749,6 +749,10 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
         chat_svc,
     );
 
+    let ev_pub = Utc.with_ymd_and_hms(2026, 12, 27, 1, 21, 52).unwrap();
+    let mut ev_extra = Map::new();
+    // Simulate upstream Reset Beacon null target_at; LLM reset_at_utc must still be saved and cached
+    ev_extra.insert("target_at".into(), Value::Null);
     let ev = ResetEvent {
         fingerprint: "resetbeacon_codex:bi1".into(),
         source_name: "resetbeacon_codex".into(),
@@ -757,7 +761,7 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
         product: Product::Codex,
         title: "How about I reset every single day for a few days.".into(),
         summary: "How about I reset every single day for a few days. Also, merry Christmas Chubby. https://t.co/abc123".into(),
-        published_at: Utc::now(),
+        published_at: ev_pub,
         url: "https://resetbeacon.com/evidence/83c25ef0/".into(),
         original_url: "https://x.com/thsottiaux/status/2136713824992731588".into(),
         canonical_url: "https://x.com/thsottiaux/status/2136713824992731588".into(),
@@ -769,7 +773,7 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
         attribution: "Reset Beacon".into(),
         published_is_fallback: false,
         match_reasons: vec!["dedicated_tracker".into()],
-        extra: Map::new(),
+        extra: ev_extra,
     };
     assert_eq!(
         event_original_post_url(&ev).as_deref(),
@@ -795,17 +799,23 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
     // Target 1: attempt 1 (raw URL -> rejected 40054005) + attempt 2 (defanged URL -> OK)
     // Target 2: attempt 1 (raw URL -> OK)
     assert_eq!(sent.len(), 3);
-    assert!(sent[0].contains("标题：不如我这几天每天都重置一次吧。"));
-    assert!(sent[0].contains("（原文：How about I reset every single day for a few days.）"));
-    assert!(sent[0].contains("摘要：不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。"));
-    assert!(sent[0].contains("（原文：How about I reset every single day for a few days. Also, merry Christmas Chubby.）"));
+    assert!(sent[0].contains("• 状态：官方意向/预告（全量额度）"));
+    assert!(sent[0].contains("• 发布时间：2026-12-27 09:21 (北京时间)"));
+    assert!(sent[0].contains("• 重置时间：2026-12-28 08:00 (北京时间)"));
+    assert!(sent[0].contains("• 标题：不如我这几天每天都重置一次吧。"));
+    assert!(sent[0].contains("  原文：How about I reset every single day for a few days."));
+    assert!(sent[0].contains("• 摘要：不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。"));
+    assert!(sent[0].contains("  原文：How about I reset every single day for a few days. Also, merry Christmas Chubby."));
     assert!(!sent[0].contains("t.co/abc123"));
-    assert!(sent[0].contains("参考：https://x.com/thsottiaux/status/2136713824992731588"));
+    assert!(sent[0].contains("• 参考：https://x.com/thsottiaux/status/2136713824992731588"));
     assert!(!sent[0].contains("resetbeacon.com"));
-    assert!(sent[1].contains("参考：x[.]com/thsottiaux/status/2136713824992731588"));
-    assert!(sent[2].contains("参考：https://x.com/thsottiaux/status/2136713824992731588"));
+    assert!(sent[1].contains("• 参考：x[.]com/thsottiaux/status/2136713824992731588"));
+    // Target 2 must ALSO receive cached LLM reset_at + reset_qualifier ("at", no " 前")
+    assert!(sent[2].contains("• 重置时间：2026-12-28 08:00 (北京时间)"));
+    assert!(!sent[2].contains("08:00 前"));
+    assert!(sent[2].contains("• 参考：https://x.com/thsottiaux/status/2136713824992731588"));
 
-    // Verify translation was persisted into SQLite seen_events.extra_json
+    // Verify translation + reset_at were persisted into SQLite seen_events.extra_json
     let stored = store.get_latest_events(None, 5, false).unwrap();
     let saved = stored
         .iter()
@@ -819,4 +829,525 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
         saved.extra.get("summary_zh").and_then(|v| v.as_str()),
         Some("不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。")
     );
+    assert_eq!(
+        saved.extra.get("reset_at").and_then(|v| v.as_str()),
+        Some("2026-12-28T00:00:00Z")
+    );
+    assert_eq!(
+        saved.extra.get("reset_qualifier").and_then(|v| v.as_str()),
+        Some("at")
+    );
+
+    // 4. Timezone-aware reset time extraction & Beijing time conversion across real-world events
+    use tinyrobots::formatter::{
+        extract_reset_time_from_text, format_reset_time_display, resolve_event_reset_time,
+        ResetTimeQualifier,
+    };
+
+    // Case A: Tweet published 2026-12-27 01:21:52 UTC (= 2026-12-26 17:21 PST -> Dec 26 in California!)
+    // "Tomorrow ... Lands by 4pm PST." -> Dec 27 16:00 PST = 2026-12-28 00:00 UTC = 2026-12-28 08:00 前 (北京时间)
+    let pub_a = Utc.with_ymd_and_hms(2026, 12, 27, 1, 21, 52).unwrap();
+    let res_a = extract_reset_time_from_text(
+        "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST.",
+        pub_a,
+    )
+    .expect("must extract PST tomorrow reset time");
+    assert_eq!(res_a.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_a, "Asia/Shanghai"),
+        "2026-12-28 08:00 前 (北京时间)"
+    );
+
+    // Case B: "Second reset landing tomorrow by 4pm PST." at 2026-12-25 22:49:48 UTC (= Dec 25 14:49 PST)
+    let pub_b = Utc.with_ymd_and_hms(2026, 12, 25, 22, 49, 48).unwrap();
+    let res_b = extract_reset_time_from_text("Second reset landing tomorrow by 4pm PST.", pub_b)
+        .expect("case B");
+    assert_eq!(
+        format_reset_time_display(res_b, "Asia/Shanghai"),
+        "2026-12-27 08:00 前 (北京时间)"
+    );
+
+    // Case C: "Reset lands before 1pm PST today." at 2026-12-25 19:39:35 UTC (= Dec 25 11:39 PST)
+    let pub_c = Utc.with_ymd_and_hms(2026, 12, 25, 19, 39, 35).unwrap();
+    let res_c = extract_reset_time_from_text("Reset lands before 1pm PST today.", pub_c)
+        .expect("case C");
+    assert_eq!(
+        format_reset_time_display(res_c, "Asia/Shanghai"),
+        "2026-12-26 05:00 前 (北京时间)"
+    );
+
+    // Case D: AIHOT Chinese "下一次 Codex 重置将在太平洋时间下午 4 点进行！" at 2026-12-26 11:41:08 UTC (= Dec 26 03:41 PST)
+    let pub_d = Utc.with_ymd_and_hms(2026, 12, 26, 11, 41, 8).unwrap();
+    let res_d =
+        extract_reset_time_from_text("下一次 Codex 重置将在太平洋时间下午 4 点进行！", pub_d)
+            .expect("case D");
+    assert_eq!(res_d.qualifier, ResetTimeQualifier::At);
+    assert_eq!(
+        format_reset_time_display(res_d, "Asia/Shanghai"),
+        "2026-12-27 08:00 (北京时间)"
+    );
+
+    // Case E: "Tweet went out at 11:11. Reset lands by 8pm PST." ignores 11:11 and resolves 8pm PST
+    let pub_e = Utc.with_ymd_and_hms(2026, 12, 11, 21, 0, 18).unwrap();
+    let res_e = extract_reset_time_from_text(
+        "It's December 11. Tweet went out at 11:11. Reset lands by 8pm PST. Enjoy.（备注：Fulfilled by the reset on 2026-12-11.）",
+        pub_e,
+    )
+    .expect("case E");
+    assert_eq!(
+        format_reset_time_display(res_e, "Asia/Shanghai"),
+        "2026-12-12 12:00 前 (北京时间)"
+    );
+
+    // Case F: Summer DST PT ("by 4pm PT today" in July -> PDT = UTC-7 -> 07:00 Beijing Time)
+    let pub_f = Utc.with_ymd_and_hms(2026, 7, 10, 18, 0, 0).unwrap();
+    let res_f = extract_reset_time_from_text("Reset lands by 4pm PT today.", pub_f).expect("case F");
+    assert_eq!(
+        format_reset_time_display(res_f, "Asia/Shanghai"),
+        "2026-07-11 07:00 前 (北京时间)"
+    );
+
+    // Case G: Relative duration ("Reset landing in 2 hours")
+    let pub_g = Utc.with_ymd_and_hms(2026, 12, 27, 2, 0, 0).unwrap();
+    let res_g = extract_reset_time_from_text("Reset landing in 2 hours!", pub_g).expect("case G");
+    assert_eq!(
+        format_reset_time_display(res_g, "Asia/Shanghai"),
+        "2026-12-27 12:00 (北京时间)"
+    );
+
+    // Case H: Non-reset posts without explicit reset timestamp must return None (no false positives)
+    assert!(extract_reset_time_from_text("How about I reset every single day for a few days.", pub_a).is_none());
+    assert!(extract_reset_time_from_text("昨天重置之后有张重置卡今天早上 7 点过期", pub_a).is_none());
+    assert!(extract_reset_time_from_text("跑了两次5小时限额，现在就剩16%周限额量了", pub_a).is_none());
+
+    // Case I: Full formatted message clearly separates 发布时间 and 重置时间 with unordered bullets
+    let mut ev_sched = ev.clone();
+    ev_sched.extra.clear();
+    ev_sched.published_at = pub_a;
+    ev_sched.event_kind = "scheduled".into();
+    ev_sched.title = "Tomorrow there is another one to celebrate the holidays.".into();
+    ev_sched.summary = "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST.".into();
+    ev_sched.extra.insert("title_zh".into(), json!("明天还有一波，庆祝节日。"));
+    assert!(resolve_event_reset_time(&ev_sched).is_some());
+    let formatted_sched = format_event_message(&ev_sched, "Asia/Shanghai", "raw");
+    assert!(formatted_sched.contains("• 发布时间：2026-12-27 09:21 (北京时间)"));
+    assert!(formatted_sched.contains("• 重置时间：2026-12-28 08:00 前 (北京时间)"));
+    assert!(formatted_sched.contains("• 标题：明天还有一波，庆祝节日。"));
+    assert!(formatted_sched.contains("  原文：Tomorrow there is another one to celebrate the holidays."));
+    assert!(formatted_sched.contains("• 参考：https://x.com/thsottiaux/status/2136713824992731588"));
+
+    // Case J: Adversarial audit regressions (boundaries, midnight/evening, explicit dates, completed events, consumption phrasing)
+    // 1. No ASCII TZ substring false positives inside English words
+    assert!(extract_reset_time_from_text("Codex reset 5:00 done", pub_a).is_none());
+    assert!(extract_reset_time_from_text("Tweet 11:11 posted", pub_a).is_none());
+    assert!(extract_reset_time_from_text("GPT 明天早上 7 点聊聊", pub_a).is_none());
+    assert!(extract_reset_time_from_text("Reset coming this afternoon PT", pub_a).is_none());
+    assert!(extract_reset_time_from_text("Check https://t.co/abc4pmPST for updates", pub_a).is_none());
+
+    // 2. Seconds in UTC clock + explicit date overriding distant "Today's reset..."
+    let res_sec = extract_reset_time_from_text("Reset at 16:05:00 UTC today.", pub_c)
+        .expect("UTC with seconds");
+    assert_eq!(
+        format_reset_time_display(res_sec, "Asia/Shanghai"),
+        "2026-12-26 00:05 (北京时间)"
+    );
+    let res_exp = extract_reset_time_from_text(
+        "Today's reset is complete! Next reset lands on Dec 30 at 4pm PST.",
+        pub_a,
+    )
+    .expect("explicit Dec 30 overrides Today");
+    assert_eq!(
+        format_reset_time_display(res_exp, "Asia/Shanghai"),
+        "2026-12-31 08:00 (北京时间)"
+    );
+
+    // 3. Midnight / tonight / Chinese 今晚 & 晚上 12 点
+    let res_mid = extract_reset_time_from_text("Reset lands by midnight PST tonight.", pub_c)
+        .expect("midnight PST tonight");
+    assert_eq!(res_mid.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_mid, "Asia/Shanghai"),
+        "2026-12-26 16:00 前 (北京时间)"
+    );
+    let res_zh_tonight = extract_reset_time_from_text("太平洋时间今晚 8 点重置", pub_c)
+        .expect("zh 今晚 8 点");
+    assert_eq!(
+        format_reset_time_display(res_zh_tonight, "Asia/Shanghai"),
+        "2026-12-26 12:00 (北京时间)"
+    );
+    let res_zh_mid = extract_reset_time_from_text("北京时间晚上 12 点刷新额度", pub_c)
+        .expect("zh 晚上 12 点");
+    assert_eq!(
+        format_reset_time_display(res_zh_mid, "Asia/Shanghai"),
+        "2026-12-27 00:00 (北京时间)"
+    );
+
+    // 4. "Confirmed by Tibo at 4pm PST" must be At (not Before)
+    let res_by_author =
+        extract_reset_time_from_text("Confirmed by Tibo at 4pm PST today.", pub_c)
+            .expect("confirmed by author");
+    assert_eq!(res_by_author.qualifier, ResetTimeQualifier::At);
+
+    // 5. Fragment title vs full summary context ("Tomorrow" in summary wins over fragment title)
+    let mut ev_frag = ev_sched.clone();
+    ev_frag.title = "Lands by 4pm PST.".into();
+    ev_frag.summary = "Plus reset stuck. Tomorrow there is another one. Lands by 4pm PST.".into();
+    let res_frag = resolve_event_reset_time(&ev_frag).expect("fragment title falls back to summary");
+    assert_eq!(
+        format_reset_time_display(res_frag, "Asia/Shanghai"),
+        "2026-12-28 08:00 前 (北京时间)"
+    );
+
+    // 6. Completed event: resolved_at wins over target_at; without resolved_at, no roll-forward
+    let mut ev_done = ev_sched.clone();
+    ev_done.event_kind = "completed".into();
+    ev_done.extra.clear();
+    ev_done
+        .extra
+        .insert("target_at".into(), json!("2026-12-28T00:00:00Z"));
+    ev_done
+        .extra
+        .insert("resolved_at".into(), json!("2026-12-27T23:15:00Z"));
+    let res_done = resolve_event_reset_time(&ev_done).expect("completed resolved_at");
+    assert_eq!(res_done.qualifier, ResetTimeQualifier::Completed);
+    assert_eq!(
+        format_reset_time_display(res_done, "Asia/Shanghai"),
+        "2026-12-28 07:15 (北京时间)"
+    );
+
+    let mut ev_done_no_ts = ev_sched.clone();
+    ev_done_no_ts.event_kind = "completed".into();
+    ev_done_no_ts.extra.clear();
+    ev_done_no_ts.published_at = Utc.with_ymd_and_hms(2026, 12, 25, 22, 0, 0).unwrap(); // 14:00 PST
+    ev_done_no_ts.title = "The 1pm PST reset just landed!".into();
+    ev_done_no_ts.summary = "The 1pm PST reset just landed!".into();
+    assert!(resolve_event_reset_time(&ev_done_no_ts).is_none());
+
+    // 7. Consumption phrasing, spaced Chinese minutes, 4点100%, yesterday
+    assert!(extract_reset_time_from_text("Hit the 5-hour limit in 30 minutes", pub_a).is_none());
+    assert!(extract_reset_time_from_text("5小时内限额用完了", pub_a).is_none());
+    assert!(extract_reset_time_from_text("Yesterday's 4pm PST reset got delayed", pub_a).is_none());
+    let res_zh_min =
+        extract_reset_time_from_text("太平洋时间下午 4 点 30 分前重置", pub_d).expect("zh min");
+    assert_eq!(
+        format_reset_time_display(res_zh_min, "Asia/Shanghai"),
+        "2026-12-27 08:30 前 (北京时间)"
+    );
+    let res_zh_pct =
+        extract_reset_time_from_text("太平洋时间下午 4点100% 恢复", pub_d).expect("zh pct");
+    assert_eq!(
+        format_reset_time_display(res_zh_pct, "Asia/Shanghai"),
+        "2026-12-27 08:00 (北京时间)"
+    );
+
+    // Case K: Pass 2 audit regressions
+    // 1. target_at + "by 4pm PST" preserves " 前" via infer_before_qualifier
+    let mut ev_target_by = ev_sched.clone();
+    ev_target_by.extra.clear();
+    ev_target_by
+        .extra
+        .insert("target_at".into(), json!("2026-12-28T00:00:00Z"));
+    ev_target_by.title = "Lands by 4pm PST.".into();
+    ev_target_by.summary = "Lands by 4pm PST.".into();
+    let res_target_by = resolve_event_reset_time(&ev_target_by).expect("target_at + by 4pm");
+    assert_eq!(res_target_by.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_target_by, "Asia/Shanghai"),
+        "2026-12-28 08:00 前 (北京时间)"
+    );
+
+    // 2. Chinese calendar date before TZ overrides today/pre_ctx
+    let pub_k = Utc.with_ymd_and_hms(2026, 12, 26, 3, 0, 0).unwrap(); // 2026-12-26 11:00 BJT
+    let res_zh_date_pre = extract_reset_time_from_text(
+        "今日公告：12 月 29 日北京时间上午 10 点重置",
+        pub_k,
+    )
+    .expect("zh date before TZ");
+    assert_eq!(
+        format_reset_time_display(res_zh_date_pre, "Asia/Shanghai"),
+        "2026-12-29 10:00 (北京时间)"
+    );
+    let res_zh_pt_date = extract_reset_time_from_text(
+        "Codex 将于 12 月 28 日太平洋时间下午 4 点重置",
+        Utc.with_ymd_and_hms(2026, 12, 26, 18, 0, 0).unwrap(),
+    )
+    .expect("zh PT date before TZ");
+    assert_eq!(
+        format_reset_time_display(res_zh_pt_date, "Asia/Shanghai"),
+        "2026-12-29 08:00 (北京时间)"
+    );
+
+    // 3. 今晚 before 预计/最晚 resolves PM / midnight accurately
+    let res_tonight_pre = extract_reset_time_from_text("今晚预计北京时间 8 点重置", pub_k)
+        .expect("今晚预计 8 点");
+    assert_eq!(
+        format_reset_time_display(res_tonight_pre, "Asia/Shanghai"),
+        "2026-12-26 20:00 (北京时间)"
+    );
+    let res_tonight_mid = extract_reset_time_from_text(
+        "今晚预计北京时间 12 点重置",
+        Utc.with_ymd_and_hms(2026, 12, 26, 7, 0, 0).unwrap(), // 15:00 BJT
+    )
+    .expect("今晚预计 12 点");
+    assert_eq!(
+        format_reset_time_display(res_tonight_mid, "Asia/Shanghai"),
+        "2026-12-27 00:00 (北京时间)"
+    );
+
+    // 4. ZH_REL_RE digit boundary ("120分钟后" = +120m, "120小时后" = None) + multi-match clause scoping
+    let res_120m = extract_reset_time_from_text("预计 120 分钟后重置", pub_g).expect("120 min");
+    assert_eq!(
+        format_reset_time_display(res_120m, "Asia/Shanghai"),
+        "2026-12-27 12:00 (北京时间)"
+    );
+    assert!(extract_reset_time_from_text("预计 120 小时后重置", pub_g).is_none());
+    let res_two_clause_en = extract_reset_time_from_text(
+        "Hit my 5-hour limit in 30 minutes, glad a reset is landing in 2 hours",
+        pub_g,
+    )
+    .expect("second clause EN rel");
+    assert_eq!(
+        format_reset_time_display(res_two_clause_en, "Asia/Shanghai"),
+        "2026-12-27 12:00 (北京时间)"
+    );
+    let res_two_clause_zh = extract_reset_time_from_text(
+        "30分钟内就用爆了，官方说预计2小时后重置",
+        pub_g,
+    )
+    .expect("second clause ZH rel");
+    assert_eq!(
+        format_reset_time_display(res_two_clause_zh, "Asia/Shanghai"),
+        "2026-12-27 12:00 (北京时间)"
+    );
+
+    // 5. ISO YYYY-MM-DD date in detect_explicit_date_near
+    let res_iso = extract_reset_time_from_text(
+        "Scheduled Codex quota reset: 2026-12-28 16:00 UTC",
+        Utc.with_ymd_and_hms(2026, 12, 26, 10, 0, 0).unwrap(),
+    )
+    .expect("ISO date + UTC");
+    assert_eq!(
+        format_reset_time_display(res_iso, "Asia/Shanghai"),
+        "2026-12-29 00:00 (北京时间)"
+    );
+
+    // 6. Non-adjacent "Today ... by midnight PST" bumps to end of today (tomorrow 00:00 PST)
+    let res_today_mid = extract_reset_time_from_text(
+        "Today we will push another reset by midnight PST.",
+        Utc.with_ymd_and_hms(2026, 12, 25, 11, 0, 0).unwrap(), // 03:00 PST
+    )
+    .expect("non-adjacent today midnight");
+    assert_eq!(res_today_mid.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_today_mid, "Asia/Shanghai"),
+        "2026-12-26 16:00 前 (北京时间)"
+    );
+
+    // 7. Chinese bare minutes without "分" ("下午 4 点 30 前重置")
+    let res_bare_min =
+        extract_reset_time_from_text("太平洋时间下午 4 点 30 前重置", pub_d).expect("bare min");
+    assert_eq!(res_bare_min.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_bare_min, "Asia/Shanghai"),
+        "2026-12-27 08:30 前 (北京时间)"
+    );
+
+    // Case L: Pass 3 audit regressions
+    // 1. ZH_REL_RE after Chinese punctuation without spaces + multi-line newline boundaries
+    for text in [
+        "30分钟内就用爆了，预计2小时后重置",
+        "额度用完了，2小时后重置",
+        "Hit my 5-hour limit in 30 minutes\nReset landing in 2 hours",
+        "30分钟内就用爆了\n官方说预计2小时后重置",
+    ] {
+        let r = extract_reset_time_from_text(text, pub_g).expect(text);
+        assert_eq!(
+            format_reset_time_display(r, "Asia/Shanghai"),
+            "2026-12-27 12:00 (北京时间)",
+            "case: {text}"
+        );
+    }
+
+    // 2. Bilingual no-space CJK before ASCII clock preserves day/date context
+    let res_cn_en_day = extract_reset_time_from_text(
+        "明天4pm PST重置",
+        Utc.with_ymd_and_hms(2026, 12, 26, 18, 0, 0).unwrap(),
+    )
+    .expect("明天4pm PST");
+    assert_eq!(
+        format_reset_time_display(res_cn_en_day, "Asia/Shanghai"),
+        "2026-12-28 08:00 (北京时间)"
+    );
+    let res_cn_en_date = extract_reset_time_from_text(
+        "将于12月28日16:00 UTC重置",
+        Utc.with_ymd_and_hms(2026, 12, 26, 10, 0, 0).unwrap(),
+    )
+    .expect("12月28日16:00 UTC");
+    assert_eq!(
+        format_reset_time_display(res_cn_en_date, "Asia/Shanghai"),
+        "2026-12-29 00:00 (北京时间)"
+    );
+
+    // 3. ZH_BARE_MIN_RE rejects spaced %, counters, dates, durations, decimals
+    for text in [
+        "太平洋时间下午 4 点 50 % 恢复",
+        "太平洋时间下午 4 点 10 个账号全部重置",
+        "太平洋时间下午 4 点 24小时额度重置",
+        "太平洋时间下午 4 点 30.5% 恢复",
+    ] {
+        let r = extract_reset_time_from_text(text, pub_d).expect(text);
+        assert_eq!(
+            format_reset_time_display(r, "Asia/Shanghai"),
+            "2026-12-27 08:00 (北京时间)",
+            "must not parse bare counter as minutes: {text}"
+        );
+    }
+    let res_date_after_zh = extract_reset_time_from_text(
+        "北京时间下午 4 点 12月28日重置",
+        Utc.with_ymd_and_hms(2026, 12, 26, 3, 0, 0).unwrap(),
+    )
+    .expect("zh date after clock");
+    assert_eq!(
+        format_reset_time_display(res_date_after_zh, "Asia/Shanghai"),
+        "2026-12-28 16:00 (北京时间)"
+    );
+
+    // 4. Pre-date beats post-date and post does not cross sentence boundaries
+    let res_pre_wins_en = extract_reset_time_from_text(
+        "Dec 28 at 4pm PST; next reset Dec 30 at 4pm PST",
+        Utc.with_ymd_and_hms(2026, 12, 26, 18, 0, 0).unwrap(),
+    )
+    .expect("pre date beats post date EN");
+    assert_eq!(
+        format_reset_time_display(res_pre_wins_en, "Asia/Shanghai"),
+        "2026-12-29 08:00 (北京时间)"
+    );
+    let res_pre_wins_zh = extract_reset_time_from_text(
+        "12月28日太平洋时间下午4点重置，下次12月30日",
+        Utc.with_ymd_and_hms(2026, 12, 26, 18, 0, 0).unwrap(),
+    )
+    .expect("pre date beats post date ZH");
+    assert_eq!(
+        format_reset_time_display(res_pre_wins_zh, "Asia/Shanghai"),
+        "2026-12-29 08:00 (北京时间)"
+    );
+    let res_no_cross = extract_reset_time_from_text(
+        "Today's reset lands at 4pm PST. Next wave on Dec 30.",
+        Utc.with_ymd_and_hms(2026, 12, 26, 18, 0, 0).unwrap(),
+    )
+    .expect("today not overridden by next sentence Dec 30");
+    assert_eq!(
+        format_reset_time_display(res_no_cross, "Asia/Shanghai"),
+        "2026-12-27 08:00 (北京时间)"
+    );
+    let res_dec_dot = extract_reset_time_from_text(
+        "Next reset lands Dec. 30 at 4pm PST.",
+        Utc.with_ymd_and_hms(2026, 12, 26, 18, 0, 0).unwrap(),
+    )
+    .expect("abbreviated Dec. 30 preserved");
+    assert_eq!(
+        format_reset_time_display(res_dec_dot, "Asia/Shanghai"),
+        "2026-12-31 08:00 (北京时间)"
+    );
+
+    // 5. infer_before_qualifier ignores "by 2 hours" / "by 50%" deltas
+    let mut ev_delta = ev_target_by.clone();
+    ev_delta.title = "Reset delayed by 2 hours, new time 6pm PST.".into();
+    ev_delta.summary = "Quota limits increased by 50%, scheduled reset at 6pm PST.".into();
+    let res_delta = resolve_event_reset_time(&ev_delta).expect("delta target_at");
+    assert_eq!(res_delta.qualifier, ResetTimeQualifier::At);
+
+    // 6. 24-hour midnight ("0 点" / "00:00") with 今晚 / tonight / today bumps to end of day
+    let res_zh_zero = extract_reset_time_from_text(
+        "今晚预计北京时间 0 点重置",
+        Utc.with_ymd_and_hms(2026, 12, 26, 7, 0, 0).unwrap(), // 15:00 BJT
+    )
+    .expect("今晚 0 点");
+    assert_eq!(
+        format_reset_time_display(res_zh_zero, "Asia/Shanghai"),
+        "2026-12-27 00:00 (北京时间)"
+    );
+    let res_en_zero = extract_reset_time_from_text(
+        "Reset lands by 00:00 UTC tonight.",
+        Utc.with_ymd_and_hms(2026, 12, 25, 4, 0, 0).unwrap(),
+    )
+    .expect("00:00 UTC tonight");
+    assert_eq!(res_en_zero.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_en_zero, "Asia/Shanghai"),
+        "2026-12-26 08:00 前 (北京时间)"
+    );
+
+    // Case M: Pass 4 audit regressions
+    // 1. Sentence split before digit-starting next sentence (". 2nd", ". 100%", ". 2026-12-30")
+    let res_dot_digit1 = extract_reset_time_from_text(
+        "Quota resets at 4pm PST. 2nd wave Dec 30.",
+        Utc.with_ymd_and_hms(2026, 12, 28, 16, 0, 0).unwrap(), // 08:00 PST
+    )
+    .expect(". 2nd splits sentence");
+    assert_eq!(
+        format_reset_time_display(res_dot_digit1, "Asia/Shanghai"),
+        "2026-12-29 08:00 (北京时间)"
+    );
+    let res_dot_digit2 = extract_reset_time_from_text(
+        "Dec 28 done. 100% quota resets at 4pm PST.",
+        Utc.with_ymd_and_hms(2026, 12, 29, 16, 0, 0).unwrap(), // 08:00 PST
+    )
+    .expect(". 100% drops old Dec 28");
+    assert_eq!(
+        format_reset_time_display(res_dot_digit2, "Asia/Shanghai"),
+        "2026-12-30 08:00 (北京时间)"
+    );
+    let res_dot_digit3 = extract_reset_time_from_text(
+        "Hit my 5-hour limit in 30 mins. 100% quota resets in 2 hours.",
+        pub_g,
+    )
+    .expect(". 100% splits consumption clause");
+    assert_eq!(
+        format_reset_time_display(res_dot_digit3, "Asia/Shanghai"),
+        "2026-12-27 12:00 (北京时间)"
+    );
+
+    // 2. 今天/今日 + 0 点 / 00:00 after midnight bumps to tomorrow 00:00
+    let res_today_zero = extract_reset_time_from_text(
+        "今天重置预计北京时间 0 点前完成",
+        Utc.with_ymd_and_hms(2026, 12, 28, 6, 0, 0).unwrap(), // 14:00 BJT
+    )
+    .expect("今天 0 点");
+    assert_eq!(res_today_zero.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_today_zero, "Asia/Shanghai"),
+        "2026-12-29 00:00 前 (北京时间)"
+    );
+    let res_today_zero_am = extract_reset_time_from_text(
+        "今日额度将于北京时间 00:00 前重置",
+        Utc.with_ymd_and_hms(2026, 12, 27, 19, 0, 0).unwrap(), // Dec 28 03:00 BJT
+    )
+    .expect("今日 00:00 at 03:00 BJT");
+    assert_eq!(
+        format_reset_time_display(res_today_zero_am, "Asia/Shanghai"),
+        "2026-12-29 00:00 前 (北京时间)"
+    );
+
+    // 3. ZH_BARE_MIN_RE + min1 reject attached ASCII tokens ("20x", "30min"), "30分钟"/"90分钟", and newlines
+    for text in [
+        "北京时间下午4点 20x 额度重置",
+        "北京时间下午4点 30min 内生效",
+        "重置时间：北京时间下午4点\n20x 套餐额度同步恢复",
+        "重置时间：北京时间下午4点\n30分钟内生效",
+        "北京时间下午4点 30分钟内生效",
+        "重置时间：北京时间下午4点\n90分钟内生效",
+        "北京时间下午4点 90分钟内生效",
+    ] {
+        let r = extract_reset_time_from_text(
+            text,
+            Utc.with_ymd_and_hms(2026, 12, 28, 2, 0, 0).unwrap(), // 10:00 BJT
+        )
+        .expect(text);
+        assert_eq!(
+            format_reset_time_display(r, "Asia/Shanghai"),
+            "2026-12-28 16:00 (北京时间)",
+            "must not parse attached ASCII/newline as minutes: {text}"
+        );
+    }
 }

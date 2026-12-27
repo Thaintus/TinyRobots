@@ -12,7 +12,10 @@ use serde_json::{json, Map, Value};
 use tracing::info;
 
 use crate::config::SourceConfig;
-use crate::formatter::{clean_event_body_text, event_original_post_url, format_local_time_tz};
+use crate::formatter::{
+    clean_event_body_text, event_original_post_url, format_local_time_tz,
+    format_reset_time_display_tz, resolve_event_reset_time,
+};
 use crate::media::is_disallowed_ip_host;
 use crate::models::{
     event_kind_label, is_sensitive_header_name, mask_api_key, PushTarget, TargetType, Tier,
@@ -269,6 +272,10 @@ pub async fn monitor_overview(State(state): State<WebState>) -> ApiResult<Json<V
                     "source_label": ev.source_label,
                     "author": ev.author,
                     "published_at": format_local_time_tz(ev.published_at, tz_cached, tz),
+                    "published_is_fallback": ev.published_is_fallback,
+                    "reset_at": resolve_event_reset_time(&ev)
+                        .map(|r| format_reset_time_display_tz(r, tz_cached, tz))
+                        .unwrap_or_default(),
                     "url": event_original_post_url(&ev).unwrap_or_default(),
                     "tweet_id": ev.tweet_id,
                 })
