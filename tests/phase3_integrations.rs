@@ -556,7 +556,7 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
     let r2 = fetch_source(&client, &s_ag, Some(&st_with_etag), true, 10.0).await;
     assert!(r2.not_modified);
 
-    // 2. Test ResetBeacon eventKind (NOT phase!) + include_event_kinds + missed filter + fulfilledBy fingerprint
+    // 2. Test ResetBeacon eventKind (NOT phase!) + include_event_kinds + missed/fulfilledBy filter
     let mut rb_opts = Map::new();
     rb_opts.insert(
         "include_event_kinds".into(),
@@ -570,16 +570,26 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
         enabled: true,
         interval_seconds: 60,
         url: format!("{base}/rb"),
-        options: rb_opts,
+        options: rb_opts.clone(),
     };
     let r_rb = fetch_source(&client, &s_rb, None, false, 10.0).await;
-    assert_eq!(r_rb.events.len(), 2);
+    // Retroactively fulfilled (`fulfilledBy`) and missed items are filtered by default
+    assert_eq!(r_rb.events.len(), 1);
     assert_eq!(
         r_rb.events[0].fingerprint,
         "resetbeacon:rb1:completed:resolved"
     );
     assert_eq!(r_rb.events[0].title, "Reset landed.");
-    assert_eq!(r_rb.events[1].fingerprint, "resetbeacon:rb_sched");
+
+    // Opting into include_fulfilled keeps the stable fingerprint without :kind:status
+    rb_opts.insert("include_fulfilled".into(), json!(true));
+    let s_rb_inc = SourceConfig {
+        options: rb_opts,
+        ..s_rb.clone()
+    };
+    let r_rb_inc = fetch_source(&client, &s_rb_inc, None, false, 10.0).await;
+    assert_eq!(r_rb_inc.events.len(), 2);
+    assert_eq!(r_rb_inc.events[1].fingerprint, "resetbeacon:rb_sched");
 
     let s_ah = SourceConfig {
         name: "aihot_codex".into(),
@@ -727,8 +737,8 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
     assert!(!svc.is_in_quiet_hours(Some(Utc.with_ymd_and_hms(2026, 12, 17, 4, 0, 0).unwrap()))); // 12:00 Beijing
 
     let summary = svc.poll_once(true, false, true, None).await;
-    // Official resetbeacon (2 items) runs first; community aihot sharing tweet_id 999888777666555 gets suppressed!
-    assert_eq!(summary.new_events, 2);
+    // Official resetbeacon (1 active/completed item; fulfilledBy skipped) runs first; community aihot sharing tweet_id 999888777666555 gets suppressed!
+    assert_eq!(summary.new_events, 1);
     assert_eq!(summary.suppressed, 1);
 }
 

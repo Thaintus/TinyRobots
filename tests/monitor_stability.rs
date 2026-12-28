@@ -1363,3 +1363,117 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
         "2026-12-27 08:00 前 (北京时间)"
     );
 }
+
+#[tokio::test]
+async fn test_resetbeacon_retroactive_fulfilled_same_source_tweet_and_age_suppression() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let stage = Arc::new(AtomicUsize::new(1));
+    let st = stage.clone();
+    let app = Router::new().route(
+        "/rb_retro",
+        get(move || {
+            let cur = st.load(Ordering::SeqCst);
+            async move {
+                let now = Utc::now();
+                let items = if cur == 1 {
+                    vec![json!({
+                        "id": "2136547424890200433",
+                        "phase": "official_intent",
+                        "eventKind": "scheduled",
+                        "status": "active",
+                        "scope": "all",
+                        "operativeSentence": "Reset lands before 1pm PST today.",
+                        "announcedAt": (now - ChronoDuration::hours(2)).to_rfc3339(),
+                        "sources": [{"url": "https://x.com/thsottiaux/status/2136547424890200433"}]
+                    })]
+                } else {
+                    vec![
+                        // 1. Same record retroactively marked fulfilledBy (fingerprint would otherwise mutate!)
+                        json!({
+                            "id": "2136547424890200433",
+                            "phase": "official_intent",
+                            "eventKind": "scheduled",
+                            "status": "completed",
+                            "fulfilledBy": "completion:2136595292728484104:2136547424890200433",
+                            "scope": "all",
+                            "operativeSentence": "Reset lands before 1pm PST today.",
+                            "announcedAt": (now - ChronoDuration::hours(2)).to_rfc3339(),
+                            "sources": [{"url": "https://x.com/thsottiaux/status/2136547424890200433"}]
+                        }),
+                        // 2. Same-source synthetic completion record reusing already-pushed tweet_id
+                        json!({
+                            "id": "completion:2136547424890200433:old",
+                            "phase": "action_claimed",
+                            "eventKind": "completed",
+                            "status": "completed",
+                            "scope": "all",
+                            "operativeSentence": "Mostly propagated.",
+                            "announcedAt": (now - ChronoDuration::hours(1)).to_rfc3339(),
+                            "sources": [{"url": "https://x.com/thsottiaux/status/2136547424890200433"}]
+                        }),
+                        // 3. Brand-new tweet_id but 30h old -> suppressed by 24h max_event_age_hours
+                        json!({
+                            "id": "2136595292728484104",
+                            "phase": "action_claimed",
+                            "eventKind": "completed",
+                            "status": "completed",
+                            "scope": "all",
+                            "operativeSentence": "Old 30h backfill.",
+                            "announcedAt": (now - ChronoDuration::hours(30)).to_rfc3339(),
+                            "sources": [{"url": "https://x.com/thsottiaux/status/2136595292728484104"}]
+                        }),
+                    ]
+                };
+                Json(json!({ "items": items }))
+            }
+        }),
+    );
+
+    let base = spawn_mock_server(app).await;
+    let tmp = TempDir::new().unwrap();
+    let mut rb_opts = Map::new();
+    rb_opts.insert("notify_on_status_change".into(), json!(true));
+    rb_opts.insert(
+        "include_event_kinds".into(),
+        json!(["scheduled", "completed"]),
+    );
+    let src = SourceConfig {
+        name: "resetbeacon_codex".into(),
+        label: "Reset Beacon".into(),
+        source_type: "resetbeacon".into(),
+        tier: Tier::Official,
+        enabled: true,
+        interval_seconds: 60,
+        url: format!("{base}/rb_retro"),
+        options: rb_opts,
+    };
+    let mut cfg = make_config(&tmp, vec![src], format!("{base}/token"));
+    cfg.behavior.max_event_age_hours = 24.0;
+    let store = Store::open(&cfg.app.db_path).unwrap();
+    let hc = Client::builder().no_proxy().build().unwrap();
+    let qq = Arc::new(QQBotClient::with_client(
+        cfg.qq.clone(),
+        cfg.app.timezone.clone(),
+        hc.clone(),
+        Some(base.clone()),
+    ));
+    let svc = MonitorService::with_components(
+        cfg,
+        store.clone(),
+        hc.clone(),
+        qq,
+        Arc::new(tinyrobots::weather::WeatherClient::new(hc.clone())),
+        Arc::new(tinyrobots::meme_sources::RemoteMemeClient::new(hc)),
+        Arc::new(NoopChatBackend),
+    );
+
+    // Stage 1: initial active scheduled tweet accepted once
+    let s1 = svc.poll_once(true, false, true, None).await;
+    assert_eq!(s1.new_events, 1);
+
+    // Stage 2: fulfilledBy skipped, same-source synthetic completion dup_tweet suppressed, 30h backfill too_old suppressed
+    stage.store(2, Ordering::SeqCst);
+    let s2 = svc.poll_once(true, false, true, None).await;
+    assert_eq!(s2.new_events, 0, "no retroactive/duplicate alerts allowed");
+    assert_eq!(s2.suppressed, 2, "same-source dup_tweet + 30h too_old must both be suppressed");
+}

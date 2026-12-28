@@ -249,11 +249,13 @@ fn parse_resets_payload(
         } else {
             original_url.clone()
         };
-        let canonical = normalize_url(if !original_url.is_empty() {
-            &original_url
+        // Only use the specific original post URL for canonical dedup; never use the shared
+        // tracker landing page (`https://aihot.news/codex-reset`) which is identical across events.
+        let canonical = if !original_url.is_empty() {
+            normalize_url(&original_url)
         } else {
-            &aihot_url
-        });
+            String::new()
+        };
 
         let author = latest_post
             .and_then(|p| p.get("author"))

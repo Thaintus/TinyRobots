@@ -237,7 +237,7 @@ impl Default for BehaviorSettings {
     fn default() -> Self {
         Self {
             seed_on_first_run: true,
-            max_event_age_hours: 72.0,
+            max_event_age_hours: 24.0,
             min_confidence: Confidence::Medium,
             community_cooldown_hours: 12.0,
             community_self_cooldown_hours: 3.0,
@@ -540,7 +540,7 @@ pub fn load_config_with_env(
         ),
         max_event_age_hours: yaml_to_f64(
             beh_node.and_then(|n| yaml_get(n, "max_event_age_hours")),
-            72.0,
+            24.0,
         )?
         .max(1.0),
         min_confidence,

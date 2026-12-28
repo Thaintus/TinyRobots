@@ -283,7 +283,7 @@ impl Store {
             let mut dup_stmt = tx.prepare_cached(
                 "
                 SELECT source_name FROM seen_events
-                WHERE tweet_id = ? AND source_name != ?
+                WHERE tweet_id = ?
                   AND status IN ('pushed', 'queued', 'dry_run', 'seeded')
                 ORDER BY first_seen_at ASC LIMIT 1
                 ",
@@ -306,7 +306,7 @@ impl Store {
                     .filter(|s| !s.is_empty())
                     .and_then(|tid| {
                         dup_stmt
-                            .query_row(params![tid, ev.source_name], |r| r.get::<_, String>(0))
+                            .query_row(params![tid], |r| r.get::<_, String>(0))
                             .optional()
                             .ok()
                             .flatten()

@@ -322,11 +322,10 @@ impl MonitorService {
             ));
         }
 
+        // Global tweet_id deduplication (including same source) so upstream ID/status rewrites
+        // or synthetic `completion:` backfill records reusing an already-pushed tweet never re-alert.
         if let Some(tid) = event.tweet_id.as_deref().filter(|s| !s.is_empty()) {
-            if let Ok(Some((_, other_src))) = self
-                .store
-                .find_duplicate_by_tweet_id(tid, Some(&event.source_name))
-            {
+            if let Ok(Some((_, other_src))) = self.store.find_duplicate_by_tweet_id(tid, None) {
                 return Some(format!("dup_tweet:{other_src}:{tid}"));
             }
         }

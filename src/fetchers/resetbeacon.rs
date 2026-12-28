@@ -117,6 +117,13 @@ pub fn parse(source: &SourceConfig, raw_bytes: &[u8]) -> Result<(Vec<ResetEvent>
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
+        // Skip retroactively fulfilled/superseded announcements so upstream history linking
+        // never mutates fingerprints or re-notifies already-settled schedules.
+        if !opt_bool(source, "include_fulfilled", false)
+            && (!fulfilled_by.is_empty() || !superseded_by.is_empty())
+        {
+            continue;
+        }
         let fingerprint =
             if notify_on_status_change && fulfilled_by.is_empty() && superseded_by.is_empty() {
                 format!("{}:{item_id}:{event_kind}:{status}", source.name)

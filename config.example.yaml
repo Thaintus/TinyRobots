@@ -20,8 +20,8 @@ app:
 behavior:
   # 首次运行某个数据源时，仅记录历史条目作为基线而不推送，防止首次启动刷屏
   seed_on_first_run: true
-  # 忽略发布时间早于 N 小时的旧条目（避免历史回填误报）
-  max_event_age_hours: 72
+  # 忽略发布时间早于 N 小时的旧条目（避免上游历史回溯补录误报）
+  max_event_age_hours: 24
   # 仅推送达到最低置信度的事件: high / medium / low
   # 专源 (official) 默认为 high；社区源由关键词规则评分 (medium/high)
   min_confidence: "medium"
