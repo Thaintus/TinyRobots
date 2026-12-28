@@ -326,22 +326,163 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
         )
         .route(
             "/aihot",
-            get(|| async {
-                Json(json!({
-                    "items": [{
-                        "id": "ah1",
-                        "title": "Codex 全员额度已经重置了",
-                        "summary": "实测全员已回满",
-                        "publishedAt": null,
-                        "discoveredAt": Utc::now().to_rfc3339(),
-                        "links": {
-                            "aihot": "https://aihot.virxact.com/item/ah1",
-                            "original": "https://x.com/thsottiaux/status/999888777666555"
-                        },
-                        "source": {"name": "X"}
-                    }]
-                }))
-            }),
+            get(|headers: HeaderMap| async move {
+                // Mirror real aihot.news 2.0 contract: reject uncompressed requests with HTTP 406
+                let ae = headers
+                    .get("accept-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !ae.to_ascii_lowercase().contains("gzip") {
+                    return (
+                        StatusCode::NOT_ACCEPTABLE,
+                        Json(json!({"code": "compression_required"})),
+                    );
+                }
+                let ua = headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert!(
+                    ua.starts_with("aihot-api/2.0.0"),
+                    "expected AIHOT 2.0 User-Agent, got: {ua}"
+                );
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "schemaVersion": 1,
+                        "items": [{
+                            "id": "ah1",
+                            "title": "Codex 全员额度已经重置了",
+                            "summary": "实测全员已回满",
+                            "publishedAt": null,
+                            "discoveredAt": Utc::now().to_rfc3339(),
+                            "links": {
+                                "aihot": "https://aihot.news/items/ah1",
+                                "original": "https://x.com/thsottiaux/status/999888777666555"
+                            },
+                            "source": {"name": "X"}
+                        }]
+                    })),
+                )
+            })
+            .layer(tower_http::compression::CompressionLayer::new()),
+        )
+        .route(
+            "/api/v1/codex-resets/recent",
+            get(|headers: HeaderMap, uri: axum::http::Uri| async move {
+                assert!(
+                    uri.query().is_none(),
+                    "dedicated resets endpoint must not append /items query params: {uri}"
+                );
+                let ae = headers
+                    .get("accept-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !ae.to_ascii_lowercase().contains("gzip") {
+                    return (
+                        StatusCode::NOT_ACCEPTABLE,
+                        Json(json!({"code": "compression_required"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "schemaVersion": 1,
+                        "timezone": "Asia/Shanghai",
+                        "count": 2,
+                        "events": [
+                            {
+                                "id": "reset-2136995950824673692-2-1",
+                                "type": "direct_reset",
+                                "status": "announced",
+                                "title": "重置（方式未说明）有进展，尚未确认启动",
+                                "scope": "",
+                                "createdAt": "2026-12-27T09:21:52.000+08:00",
+                                "updatedAt": "2026-12-28T08:04:56.000+08:00",
+                                "confirmedAt": null,
+                                "presentation": {
+                                    "phase": "in_progress",
+                                    "audienceZh": "所有人",
+                                    "productsZh": "Codex"
+                                },
+                                "schedule": {
+                                    "precision": "deadline",
+                                    "from": "2026-12-28T08:00:00.000+08:00",
+                                    "through": "2026-12-28T08:00:00.000+08:00",
+                                    "label": "北京时间预计 12月28日 08:00 前"
+                                },
+                                "posts": [
+                                    {
+                                        "id": "2136995950824673692",
+                                        "author": "thsottiaux",
+                                        "publishedAt": "2026-12-27T09:21:52.000+08:00",
+                                        "text": "明天还有一次，庆祝节日。",
+                                        "originalText": "Tomorrow there is another one to celebrate the holidays.",
+                                        "url": "https://x.com/thsottiaux/status/2136995950824673692"
+                                    },
+                                    {
+                                        "id": "2137338978378641753",
+                                        "author": "thsottiaux",
+                                        "publishedAt": "2026-12-28T08:04:56.000+08:00",
+                                        "text": "今天太平洋时间下午4点，有人的手指按了下去。",
+                                        "originalText": "At 4pm PST today, something was pressed.",
+                                        "fullText": "今天太平洋时间下午4点，有人的手指按了下去。全世界要花10-15分钟才会注意到。",
+                                        "fullOriginalText": "At 4pm PST today, something was pressed. It takes 10-15 minutes for the world to notice.",
+                                        "url": "https://x.com/thsottiaux/status/2137338978378641753"
+                                    }
+                                ],
+                                "url": "https://aihot.news/codex-reset"
+                            },
+                            {
+                                "id": "banked-old-2065225362544726371",
+                                "type": "reset_credit",
+                                "status": "confirmed",
+                                "title": "重置卡已核实部分账户到账",
+                                "scope": "",
+                                "createdAt": "2026-06-12T08:11:11.000+08:00",
+                                "updatedAt": "2026-12-27T16:54:10.138+08:00",
+                                "confirmedAt": null,
+                                "schedule": {
+                                    "precision": "deadline",
+                                    "through": "2026-06-13T08:00:00.000+08:00"
+                                },
+                                "posts": [{
+                                    "id": "2065468501750649006",
+                                    "author": "thsottiaux",
+                                    "publishedAt": "2026-06-13T00:17:20.000+08:00",
+                                    "text": "旧重置卡发放记录",
+                                    "originalText": "旧重置卡发放记录（原文）",
+                                    "url": "https://x.com/thsottiaux/status/2065468501750649006"
+                                }],
+                                "url": "https://aihot.news/codex-reset"
+                            },
+                            {
+                                "id": "reset-coarse-date-1",
+                                "type": "direct_reset",
+                                "status": "announced",
+                                "title": "额度重置预计明天生效",
+                                "scope": "",
+                                "createdAt": "2026-12-28T09:00:00.000+08:00",
+                                "schedule": {
+                                    "precision": "date",
+                                    "from": "2026-12-28T15:00:00.000+08:00",
+                                    "through": "2026-12-29T15:00:00.000+08:00"
+                                },
+                                "posts": [{
+                                    "id": "2137399999999999999",
+                                    "author": "thsottiaux",
+                                    "publishedAt": "2026-12-28T09:00:00.000+08:00",
+                                    "text": "",
+                                    "originalText": "Another reset coming soon!",
+                                    "url": "https://x.com/thsottiaux/status/2137399999999999999"
+                                }],
+                                "url": "https://aihot.news/codex-reset"
+                            }
+                        ]
+                    })),
+                )
+            })
+            .layer(tower_http::compression::CompressionLayer::new()),
         )
         .route(
             "/rss",
@@ -451,9 +592,85 @@ async fn test_all_6_fetchers_and_service_dedup_and_quiet_hours() {
         options: Map::new(),
     };
     let r_ah = fetch_source(&client, &s_ah, None, false, 10.0).await;
+    assert!(r_ah.error.is_none(), "aihot gzip error: {:?}", r_ah.error);
     assert_eq!(r_ah.events.len(), 1);
     assert!(r_ah.events[0].published_is_fallback);
     assert_eq!(r_ah.events[0].tweet_id.as_deref(), Some("999888777666555"));
+    assert_eq!(r_ah.events[0].url, "https://aihot.news/items/ah1");
+
+    // 2b. Test legacy virxact host rewrite + AIHOT 2.0 dedicated resets tracker (gzip + bilingual + schedule)
+    assert_eq!(
+        tinyrobots::fetchers::aihot::normalize_source_url(
+            "https://aihot.virxact.com/api/v1/items?q=codex"
+        )
+        .as_ref(),
+        "https://aihot.news/api/v1/items?q=codex"
+    );
+    assert_eq!(
+        tinyrobots::fetchers::aihot::normalize_source_url("https://example.com/api/v1/items")
+            .as_ref(),
+        "https://example.com/api/v1/items"
+    );
+
+    let s_ah_resets = SourceConfig {
+        name: "aihot_codex_resets".into(),
+        label: "AIHOT Codex 重置监控".into(),
+        source_type: "aihot".into(),
+        tier: Tier::Official,
+        enabled: true,
+        interval_seconds: 600,
+        url: format!("{base}/api/v1/codex-resets/recent"),
+        options: Map::new(),
+    };
+    let r_ah_resets = fetch_source(&client, &s_ah_resets, None, false, 10.0).await;
+    assert!(
+        r_ah_resets.error.is_none(),
+        "aihot resets error: {:?}",
+        r_ah_resets.error
+    );
+    assert_eq!(r_ah_resets.events.len(), 3);
+    let ev0 = &r_ah_resets.events[0];
+    // Picks newest post (2026-12-28 08:04) even when out of order
+    assert_eq!(
+        ev0.fingerprint,
+        "aihot_codex_resets:reset-2136995950824673692-2-1:2137338978378641753"
+    );
+    assert_eq!(ev0.product, Product::Codex);
+    assert_eq!(ev0.author, "@thsottiaux");
+    assert_eq!(ev0.tweet_id.as_deref(), Some("2137338978378641753"));
+    assert_eq!(ev0.event_kind, "in_progress");
+    assert_eq!(ev0.scope, "所有人 · Codex");
+    assert_eq!(
+        ev0.extra.get("title_en").and_then(|v| v.as_str()),
+        Some("At 4pm PST today, something was pressed.")
+    );
+    assert_eq!(
+        ev0.extra.get("summary_en").and_then(|v| v.as_str()),
+        Some("At 4pm PST today, something was pressed. It takes 10-15 minutes for the world to notice.")
+    );
+    assert_eq!(
+        tinyrobots::formatter::resolve_event_reset_time(ev0)
+            .map(|r| tinyrobots::formatter::format_reset_time_display(r, "Asia/Shanghai"))
+            .as_deref(),
+        Some("2026-12-28 08:00 前 (北京时间)")
+    );
+    // Confirmed event with confirmedAt:null must NOT leak stale pre-completion deadline,
+    // and Chinese originalText must NOT populate title_en.
+    let ev1 = &r_ah_resets.events[1];
+    assert_eq!(ev1.event_kind, "credit_granted");
+    assert_eq!(
+        tinyrobots::formatter::format_local_time(ev1.published_at, "Asia/Shanghai"),
+        "2026-06-13 00:17 (北京时间)"
+    );
+    assert!(ev1.extra.get("target_at").is_none());
+    assert!(ev1.extra.get("title_en").is_none());
+    assert!(tinyrobots::formatter::resolve_event_reset_time(ev1).is_none());
+    // Coarse precision=="date" schedule must NOT fabricate HH:MM target_at, and English-only post falls back cleanly
+    let ev2 = &r_ah_resets.events[2];
+    assert_eq!(ev2.title, "Another reset coming soon!");
+    assert!(ev2.extra.get("target_at").is_none());
+    assert!(ev2.extra.get("title_en").is_none());
+    assert!(tinyrobots::formatter::resolve_event_reset_time(ev2).is_none());
 
     let s_rss = SourceConfig {
         name: "openai_status".into(),

@@ -170,7 +170,12 @@ async fn http_get_capped(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
-        let mut cur_url = url::Url::parse(&source.url).map_err(|_| "无效的数据源 URL".to_string())?;
+        let raw_url = if source.source_type == "aihot" {
+            aihot::normalize_source_url(&source.url)
+        } else {
+            std::borrow::Cow::Borrowed(source.url.as_str())
+        };
+        let mut cur_url = url::Url::parse(raw_url.as_ref()).map_err(|_| "无效的数据源 URL".to_string())?;
         if !query_params.is_empty() {
             let mut pairs = cur_url.query_pairs_mut();
             for (k, v) in query_params {
@@ -349,10 +354,13 @@ pub async fn fetch_source_guarded(
     let started = Instant::now();
     let (extra_headers, query_params) =
         match source.source_type.as_str() {
-            "aihot" => (
-                vec![(ACCEPT.as_str(), "application/json")],
-                aihot::build_query_params(source),
-            ),
+            "aihot" => {
+                let mut hdrs = vec![(ACCEPT.as_str(), "application/json")];
+                if opt_str(source, "user_agent").is_none() {
+                    hdrs.push((USER_AGENT.as_str(), aihot::AIHOT_USER_AGENT));
+                }
+                (hdrs, aihot::build_query_params(source))
+            }
             "rss" | "atom" => (
                 vec![(
                     ACCEPT.as_str(),
@@ -420,12 +428,11 @@ pub async fn fetch_source_guarded(
     match parsed {
         Ok((events, raw_count)) => {
             // Guard against silent schema drift in dedicated trackers (e.g. raw=146, matched=0)
-            if matches!(
+            let is_dedicated = matches!(
                 source.source_type.as_str(),
                 "antigravity_resets" | "resetbeacon"
-            ) && raw_count >= 10
-                && events.is_empty()
-            {
+            ) || (source.source_type == "aihot" && aihot::is_resets_endpoint(&source.url));
+            if is_dedicated && raw_count >= 10 && events.is_empty() {
                 return FetchResult {
                     source_name: source.name.clone(),
                     error: Some(format!(

@@ -1350,4 +1350,16 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
             "must not parse attached ASCII/newline as minutes: {text}"
         );
     }
+
+    // 4. Real AIHOT IT之家 headline using "最迟北京时间明日 8 时落地"
+    let res_zuichi = extract_reset_time_from_text(
+        "OpenAI 宣布第二次重置用户额度，最迟北京时间明日 8 时落地",
+        Utc.with_ymd_and_hms(2026, 12, 25, 23, 24, 27).unwrap(), // Dec 26 07:24 BJT
+    )
+    .expect("最迟北京时间明日 8 时");
+    assert_eq!(res_zuichi.qualifier, ResetTimeQualifier::Before);
+    assert_eq!(
+        format_reset_time_display(res_zuichi, "Asia/Shanghai"),
+        "2026-12-27 08:00 前 (北京时间)"
+    );
 }

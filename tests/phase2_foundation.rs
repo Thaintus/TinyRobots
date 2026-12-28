@@ -86,7 +86,7 @@ web:
 sources:
   - name: aihot_codex
     type: aihot
-    url: https://aihot.virxact.com/api/v1/items
+    url: https://aihot.news/api/v1/items
     interval_seconds: 20
     query: codex
 "#,
@@ -122,11 +122,11 @@ sources:
     );
     assert!(cfg.behavior.quiet_window().unwrap().is_some());
 
-    // Load real repo config.example.yaml (17 sources)
+    // Load real repo config.example.yaml (19 sources)
     let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
     let mut clean_env = HashMap::new();
     let ex_cfg = load_config_with_env(&example_path, &mut clean_env).unwrap();
-    assert_eq!(ex_cfg.sources.len(), 17);
+    assert_eq!(ex_cfg.sources.len(), 19);
     assert_eq!(ex_cfg.app.timezone, "Asia/Shanghai");
 
     // Duplicate source name rejected

@@ -159,14 +159,33 @@ sources:
     skip_keyword_filter: true
 
   # ==================== P1: 中文聚合与社区源 ====================
+  - name: "aihot_codex_resets"
+    label: "AIHOT Codex 重置监控"
+    type: "aihot"
+    tier: "official"
+    enabled: true
+    # AIHOT 2.0 专用重置监控（全站共享 150 req/h，官方建议 10 分钟 + ETag 轮询）
+    interval_seconds: 600
+    url: "https://aihot.news/api/v1/codex-resets/recent"
+    default_product: "codex"
+
+  - name: "aihot_antigravity_resets"
+    label: "AIHOT Antigravity 重置监控"
+    type: "aihot"
+    tier: "official"
+    enabled: true
+    interval_seconds: 600
+    url: "https://aihot.news/api/v1/antigravity-resets/recent"
+    default_product: "antigravity"
+
   - name: "aihot_antigravity"
     label: "AIHOT 中文资讯 (Antigravity)"
     type: "aihot"
     tier: "community"
     enabled: true
-    # AIHOT 官方 API 要求同一端点轮询间隔 >= 60 秒
-    interval_seconds: 180
-    url: "https://aihot.virxact.com/api/v1/items"
+    # AIHOT 官方 API 要求同一端点轮询间隔 >= 60 秒且全站共享 150 req/h 配额
+    interval_seconds: 600
+    url: "https://aihot.news/api/v1/items"
     query: "antigravity"
     mode: "all"
     window: "24h"
@@ -177,8 +196,8 @@ sources:
     type: "aihot"
     tier: "community"
     enabled: true
-    interval_seconds: 180
-    url: "https://aihot.virxact.com/api/v1/items"
+    interval_seconds: 600
+    url: "https://aihot.news/api/v1/items"
     query: "codex"
     mode: "all"
     window: "24h"

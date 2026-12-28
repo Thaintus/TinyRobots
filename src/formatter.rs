@@ -698,7 +698,7 @@ fn infer_before_qualifier(text: &str) -> ResetTimeQualifier {
     static BEFORE_RE: OnceLock<Regex> = OnceLock::new();
     let cleaned = strip_public_note(text);
     let re = BEFORE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?-u:\b)(?:by|before|no\s+later\s+than)\s+(?:today|tonight|tomorrow|noon|midnight|\d{1,2}(?::\d{2}(?:\s*(?:a\.m\.|p\.m\.|(?:am|pm)(?-u:\b))|(?-u:\b))|\s*(?:a\.m\.|p\.m\.|(?:am|pm)(?-u:\b))))|最晚|之前|截至|截止|\d\s*点(?:半|\s*\d{1,2}\s*分?)?\s*前|:\d{2}\s*前)")
+        Regex::new(r"(?i)(?:(?-u:\b)(?:by|before|no\s+later\s+than)\s+(?:today|tonight|tomorrow|noon|midnight|\d{1,2}(?::\d{2}(?:\s*(?:a\.m\.|p\.m\.|(?:am|pm)(?-u:\b))|(?-u:\b))|\s*(?:a\.m\.|p\.m\.|(?:am|pm)(?-u:\b))))|最晚|最迟|之前|截至|截止|\d\s*点(?:半|\s*\d{1,2}\s*分?)?\s*前|:\d{2}\s*前)")
             .expect("before qual regex")
     });
     if re.is_match(cleaned) {
@@ -895,7 +895,7 @@ pub fn extract_reset_time_from_text(
     static ZH_TZ_CLOCK_RE: OnceLock<Regex> = OnceLock::new();
     let zh_re = ZH_TZ_CLOCK_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?P<qual_pre>最晚|截至|截止)?(?:将于|将在|预计于?|于|在)?\s*(?P<day1>昨天|昨日|今天|今日|今晚|明天|明日|次日|后天)?\s*(?P<tz>太平洋标准时间|太平洋夏令时间|太平洋时间|美西时间|美西|美东标准时间|美东夏令时间|美东时间|东部时间|北京时间|东八区|日本时间|韩国时间|(?-u:\b)(?:UTC(?:[+-]\d{1,2})?|GMT(?:[+-]\d{1,2})?|PST|PDT|PT|EST|EDT|ET|JST|KST)(?-u:\b))\s*(?P<day2>昨天|昨日|今天|今日|今晚|明天|明日|次日|后天)?\s*(?:(?P<zh_m>\d{1,2})\s*月\s*(?P<zh_d>\d{1,2})\s*[日号]\s*)?(?P<period>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚间)?\s*(?P<hour>\d{1,2})\s*(?:(?P<half>点半)|[点时](?:[ \t]*(?P<min1>[0-5]?\d)[ \t]*(?P<min1_fen>分))?|:(?P<min2>\d{2})(?::\d{2})?)[ \t]*(?P<qual_post>前|之前)?",
+            r"(?i)(?P<qual_pre>最晚|最迟|截至|截止)?(?:将于|将在|预计于?|于|在)?\s*(?P<day1>昨天|昨日|今天|今日|今晚|明天|明日|次日|后天)?\s*(?P<tz>太平洋标准时间|太平洋夏令时间|太平洋时间|美西时间|美西|美东标准时间|美东夏令时间|美东时间|东部时间|北京时间|东八区|日本时间|韩国时间|(?-u:\b)(?:UTC(?:[+-]\d{1,2})?|GMT(?:[+-]\d{1,2})?|PST|PDT|PT|EST|EDT|ET|JST|KST)(?-u:\b))\s*(?P<day2>昨天|昨日|今天|今日|今晚|明天|明日|次日|后天)?\s*(?:(?P<zh_m>\d{1,2})\s*月\s*(?P<zh_d>\d{1,2})\s*[日号]\s*)?(?P<period>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|晚间)?\s*(?P<hour>\d{1,2})\s*(?:(?P<half>点半)|[点时](?:[ \t]*(?P<min1>[0-5]?\d)[ \t]*(?P<min1_fen>分))?|:(?P<min2>\d{2})(?::\d{2})?)[ \t]*(?P<qual_post>前|之前)?",
         )
         .expect("zh tz clock regex")
     });
@@ -1034,10 +1034,12 @@ pub fn extract_reset_time_from_text(
                 extra_day_bump = 1;
             }
         }
+        let near_pre_zh = slice_before_chars(&body, full_m.start(), 16);
         let qual = if cap.name("qual_pre").is_some()
             || cap.name("qual_post").is_some()
             || bare_min_before
-            || slice_before_chars(&body, full_m.start(), 16).contains("最晚")
+            || near_pre_zh.contains("最晚")
+            || near_pre_zh.contains("最迟")
         {
             ResetTimeQualifier::Before
         } else {
@@ -1188,11 +1190,16 @@ pub fn resolve_event_reset_time(event: &ResetEvent) -> Option<ResolvedResetTime>
         }
     }
 
-    // 2. Upstream structured target_at (Reset Beacon)
+    // 2. Upstream structured target_at (Reset Beacon / AIHOT 2.0 resets tracker)
     if let Some(tdt) = parse_iso_utc(extra_str(event, "target_at")) {
+        let qual = match extra_str(event, "reset_qualifier") {
+            Some(q) if q.eq_ignore_ascii_case("before") => ResetTimeQualifier::Before,
+            Some(q) if q.eq_ignore_ascii_case("at") => ResetTimeQualifier::At,
+            _ => infer_before_qualifier(&combined),
+        };
         return Some(ResolvedResetTime {
             at: tdt,
-            qualifier: infer_before_qualifier(&combined),
+            qualifier: qual,
         });
     }
 
