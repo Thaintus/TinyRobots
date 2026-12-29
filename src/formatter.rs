@@ -1253,6 +1253,38 @@ pub fn format_reset_time_display(resolved: ResolvedResetTime, tz_name: &str) -> 
     format_reset_time_display_tz(resolved, get_zone(tz_name), tz_name)
 }
 
+fn event_kind_emoji(kind: &str) -> &'static str {
+    match kind {
+        "completed" | "regular" | "special_global" => "✅",
+        "in_progress" | "started" | "rolling_out" => "⚡",
+        "credit_granted" | "banked" => "🎁",
+        "cancelled" => "🚫",
+        "policy_change" => "📌",
+        _ => "🔔",
+    }
+}
+
+fn norm_for_overlap(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(|c: char| {
+            matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '…' | ',' | '，')
+                || c.is_whitespace()
+        })
+        .to_lowercase()
+}
+
+fn text_subsumes(longer: &str, shorter: &str) -> bool {
+    let a = norm_for_overlap(longer);
+    let b = norm_for_overlap(shorter);
+    if b.is_empty() {
+        return true;
+    }
+    if a.is_empty() {
+        return false;
+    }
+    a == b || (b.chars().count() >= 6 && a.contains(&b))
+}
+
 fn push_bilingual_field(
     lines: &mut Vec<String>,
     label: &str,
@@ -1280,9 +1312,10 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
     let prod_label = event.product.label();
     let tier_label = event.tier.label_zh();
     let kind_label = event_kind_label(&event.event_kind);
+    let emoji = event_kind_emoji(&event.event_kind);
 
     let mut head: Vec<String> = Vec::with_capacity(4);
-    head.push(format!("【{prod_label} 额度重置 · {tier_label}】"));
+    head.push(format!("{emoji}【{prod_label} 额度重置 · {tier_label}】"));
 
     let status_line = if !event.scope.is_empty() {
         format!("• 状态：{kind_label}（{}）", event.scope)
@@ -1290,6 +1323,13 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
         format!("• 状态：{kind_label}")
     };
     head.push(status_line);
+
+    if let Some(reset_time) = resolve_event_reset_time(event) {
+        head.push(format!(
+            "• 重置时间：{}",
+            format_reset_time_display(reset_time, tz_name)
+        ));
+    }
 
     let pub_prefix = if event.published_is_fallback {
         "收录时间"
@@ -1301,19 +1341,33 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
         format_local_time(event.published_at, tz_name)
     ));
 
-    if let Some(reset_time) = resolve_event_reset_time(event) {
-        head.push(format!(
-            "• 重置时间：{}",
-            format_reset_time_display(reset_time, tz_name)
-        ));
-    }
-
     let title = clean_event_body_text(&event.title, url_mode);
     let summary = clean_event_body_text(&event.summary, url_mode);
     let title_zh = extra_str(event, "title_zh").map(|s| clean_event_body_text(s, url_mode));
     let title_en = extra_str(event, "title_en").map(|s| clean_event_body_text(s, url_mode));
     let summary_zh = extra_str(event, "summary_zh").map(|s| clean_event_body_text(s, url_mode));
     let summary_en = extra_str(event, "summary_en").map(|s| clean_event_body_text(s, url_mode));
+
+    // Avoid repeating the exact same sentence across title and summary (very common in Reset Beacon
+    // where summaryFull starts with operativeSentence, and AIHOT where fullText starts with text).
+    let summary_covers_title = !summary.is_empty()
+        && (text_subsumes(&summary, &title)
+            || match (title_zh.as_deref(), summary_zh.as_deref()) {
+                (Some(tz), Some(sz)) => text_subsumes(sz, tz),
+                _ => false,
+            })
+        && (summary_zh.is_some()
+            || summary_en.is_some()
+            || !needs_zh_translation(&summary)
+            || title_zh.is_none());
+    let title_covers_summary = !summary_covers_title
+        && !title.is_empty()
+        && (summary.is_empty()
+            || text_subsumes(&title, &summary)
+            || match (title_zh.as_deref(), summary_zh.as_deref()) {
+                (Some(tz), Some(sz)) => text_subsumes(tz, sz),
+                _ => false,
+            });
 
     let mut tail: Vec<String> = Vec::with_capacity(2);
     let mut source_text = event.source_label.clone();
@@ -1331,7 +1385,7 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
 
     if url_mode == "raw" {
         if let Some(post_url) = event_original_post_url(event) {
-            tail.push(format!("• 参考：{post_url}"));
+            tail.push(format!("• 原帖：{post_url}"));
         }
     } else {
         let mut refs: Vec<String> = Vec::new();
@@ -1346,40 +1400,57 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
         }
     }
 
-    let build_with_summary_cap = |sum_primary_cap: usize, sum_orig_cap: usize| -> String {
-        let mut lines: Vec<String> = Vec::with_capacity(head.len() + 4 + tail.len());
-        lines.extend(head.iter().cloned());
-        push_bilingual_field(
-            &mut lines,
-            "标题",
-            &title,
-            title_zh.as_deref(),
-            title_en.as_deref(),
-            180,
-            180,
-        );
-        if !summary.is_empty() && summary != title && sum_primary_cap > 0 {
+    let build_with_cap = |primary_cap: usize, extra_cap: usize| -> String {
+        let mut body_lines: Vec<String> = Vec::with_capacity(4);
+        if summary_covers_title {
             push_bilingual_field(
-                &mut lines,
-                "摘要",
+                &mut body_lines,
+                "内容",
                 &summary,
                 summary_zh.as_deref(),
                 summary_en.as_deref(),
-                sum_primary_cap,
-                sum_orig_cap,
+                primary_cap,
+                primary_cap,
             );
+        } else {
+            push_bilingual_field(
+                &mut body_lines,
+                "内容",
+                &title,
+                title_zh.as_deref(),
+                title_en.as_deref(),
+                180,
+                180,
+            );
+            if !title_covers_summary && !summary.is_empty() && extra_cap > 0 {
+                push_bilingual_field(
+                    &mut body_lines,
+                    "补充",
+                    &summary,
+                    summary_zh.as_deref(),
+                    summary_en.as_deref(),
+                    extra_cap,
+                    extra_cap,
+                );
+            }
         }
-        lines.extend(tail.iter().cloned());
-        lines.join("\n")
+
+        let mut sections: Vec<String> = Vec::with_capacity(3);
+        sections.push(head.join("\n"));
+        if !body_lines.is_empty() {
+            sections.push(body_lines.join("\n"));
+        }
+        sections.push(tail.join("\n"));
+        sections.join("\n\n")
     };
 
-    // Preserve 来源 & 参考 tail intact by trimming summary caps before resorting to hard truncation.
-    let mut last = build_with_summary_cap(360, 360);
+    // Preserve 来源 & 原帖 tail intact by trimming content/supplement caps before hard truncation.
+    let mut last = build_with_cap(360, 320);
     if last.chars().count() <= MAX_QQ_TEXT_LEN {
         return last;
     }
-    for (p_cap, o_cap) in [(220, 220), (140, 140), (80, 80), (0, 0)] {
-        let candidate = build_with_summary_cap(p_cap, o_cap);
+    for (p_cap, e_cap) in [(260, 200), (180, 120), (140, 60), (100, 0)] {
+        let candidate = build_with_cap(p_cap, e_cap);
         if candidate.chars().count() <= MAX_QQ_TEXT_LEN {
             return candidate;
         }
@@ -1392,17 +1463,32 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
     if events.is_empty() {
         return "暂无已记录的 Codex / Antigravity 重置消息。".to_string();
     }
-    let mut lines: Vec<String> = Vec::with_capacity(events.len() + 1);
-    lines.push(format!("最近 {} 条重置记录：", events.len()));
+    let tz = get_zone(tz_name);
+    let tz_label = if tz_name == "Asia/Shanghai" {
+        "北京时间"
+    } else {
+        tz_name
+    };
+    let mut blocks: Vec<String> = Vec::with_capacity(events.len() + 1);
+    blocks.push(format!("📋 最近 {} 条重置记录（{tz_label}）", events.len()));
     for ev in events {
         let prod = ev.product.label();
         let tier = ev.tier.label_zh();
         let kind = event_kind_label(&ev.event_kind);
+        let emoji = event_kind_emoji(&ev.event_kind);
         let pub_lbl = if ev.published_is_fallback { "收录" } else { "发布" };
-        let t_str = format_local_time(ev.published_at, tz_name);
-        let reset_part = resolve_event_reset_time(ev)
-            .map(|r| format!(" | 重置：{}", format_reset_time_display(r, tz_name)))
-            .unwrap_or_default();
+        let pub_str = ev.published_at.with_timezone(&tz).format("%Y-%m-%d %H:%M");
+        let time_line = match resolve_event_reset_time(ev) {
+            Some(r) => {
+                let r_local = r.at.with_timezone(&tz).format("%Y-%m-%d %H:%M");
+                let suffix = match r.qualifier {
+                    ResetTimeQualifier::Before => " 前",
+                    ResetTimeQualifier::At | ResetTimeQualifier::Completed => "",
+                };
+                format!("重置：{r_local}{suffix} | {pub_lbl}：{pub_str}")
+            }
+            None => format!("{pub_lbl}：{pub_str}"),
+        };
         let title_raw = clean_event_body_text(&ev.title, url_mode);
         let title_zh = extra_str(ev, "title_zh").map(|s| clean_event_body_text(s, url_mode));
         let title_display = match title_zh {
@@ -1416,7 +1502,7 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
             _ => truncate_chars(&title_raw, 90),
         };
         let mut item = format!(
-            "• [{prod}·{tier}·{kind}] {title_display}\n  {pub_lbl}：{t_str}{reset_part} · {}",
+            "• {emoji} [{prod}·{tier}·{kind}] {title_display}\n  {time_line} · {}",
             ev.source_label
         );
         if url_mode == "raw" {
@@ -1426,9 +1512,9 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
         } else if let Some(tid) = ev.tweet_id.as_deref().filter(|s| !s.is_empty()) {
             item.push_str(&format!(" (推文 {tid})"));
         }
-        lines.push(item);
+        blocks.push(item);
     }
-    truncate_qq(&lines.join("\n"), MAX_QQ_TEXT_LEN)
+    truncate_qq(&blocks.join("\n\n"), MAX_QQ_TEXT_LEN)
 }
 
 /// Convert Markdown-flavored LLM output into clean, phone-readable plain text for QQ `msg_type=0`.

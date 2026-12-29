@@ -799,21 +799,22 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
     // Target 1: attempt 1 (raw URL -> rejected 40054005) + attempt 2 (defanged URL -> OK)
     // Target 2: attempt 1 (raw URL -> OK)
     assert_eq!(sent.len(), 3);
+    assert!(sent[0].contains("🔔【Codex 额度重置 · 权威】"));
     assert!(sent[0].contains("• 状态：官方意向/预告（全量额度）"));
-    assert!(sent[0].contains("• 发布时间：2026-12-27 09:21 (北京时间)"));
     assert!(sent[0].contains("• 重置时间：2026-12-28 08:00 (北京时间)"));
-    assert!(sent[0].contains("• 标题：不如我这几天每天都重置一次吧。"));
-    assert!(sent[0].contains("  原文：How about I reset every single day for a few days."));
-    assert!(sent[0].contains("• 摘要：不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。"));
+    assert!(sent[0].contains("• 发布时间：2026-12-27 09:21 (北京时间)"));
+    // Smart dedup merges summary that subsumes title into a single clean 内容 block (no 4x repetition!)
+    assert!(sent[0].contains("• 内容：不如我这几天每天都重置一次吧。另外，圣诞快乐 Chubby。"));
     assert!(sent[0].contains("  原文：How about I reset every single day for a few days. Also, merry Christmas Chubby."));
+    assert!(!sent[0].contains("• 补充："), "subsumed summary must not emit redundant 补充: {}", sent[0]);
     assert!(!sent[0].contains("t.co/abc123"));
-    assert!(sent[0].contains("• 参考：https://x.com/thsottiaux/status/2136713824992731588"));
+    assert!(sent[0].contains("• 原帖：https://x.com/thsottiaux/status/2136713824992731588"));
     assert!(!sent[0].contains("resetbeacon.com"));
-    assert!(sent[1].contains("• 参考：x[.]com/thsottiaux/status/2136713824992731588"));
+    assert!(sent[1].contains("• 原帖：x[.]com/thsottiaux/status/2136713824992731588"));
     // Target 2 must ALSO receive cached LLM reset_at + reset_qualifier ("at", no " 前")
     assert!(sent[2].contains("• 重置时间：2026-12-28 08:00 (北京时间)"));
     assert!(!sent[2].contains("08:00 前"));
-    assert!(sent[2].contains("• 参考：https://x.com/thsottiaux/status/2136713824992731588"));
+    assert!(sent[2].contains("• 原帖：https://x.com/thsottiaux/status/2136713824992731588"));
 
     // Verify translation + reset_at were persisted into SQLite seen_events.extra_json
     let stored = store.get_latest_events(None, 5, false).unwrap();
@@ -920,7 +921,7 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
     assert!(extract_reset_time_from_text("昨天重置之后有张重置卡今天早上 7 点过期", pub_a).is_none());
     assert!(extract_reset_time_from_text("跑了两次5小时限额，现在就剩16%周限额量了", pub_a).is_none());
 
-    // Case I: Full formatted message clearly separates 发布时间 and 重置时间 with unordered bullets
+    // Case I: Full formatted message clearly separates 发布时间 and 重置时间 in 3 clean visual blocks
     let mut ev_sched = ev.clone();
     ev_sched.extra.clear();
     ev_sched.published_at = pub_a;
@@ -930,11 +931,27 @@ async fn test_bilingual_reset_translation_and_original_url_fallback() {
     ev_sched.extra.insert("title_zh".into(), json!("明天还有一波，庆祝节日。"));
     assert!(resolve_event_reset_time(&ev_sched).is_some());
     let formatted_sched = format_event_message(&ev_sched, "Asia/Shanghai", "raw");
-    assert!(formatted_sched.contains("• 发布时间：2026-12-27 09:21 (北京时间)"));
+    assert!(formatted_sched.contains("🔔【Codex 额度重置 · 权威】"));
     assert!(formatted_sched.contains("• 重置时间：2026-12-28 08:00 前 (北京时间)"));
-    assert!(formatted_sched.contains("• 标题：明天还有一波，庆祝节日。"));
+    assert!(formatted_sched.contains("• 发布时间：2026-12-27 09:21 (北京时间)"));
+    // When only title has Chinese translation (summary_zh absent), title_zh is preserved rather than dropped
+    assert!(formatted_sched.contains("• 内容：明天还有一波，庆祝节日。"));
     assert!(formatted_sched.contains("  原文：Tomorrow there is another one to celebrate the holidays."));
-    assert!(formatted_sched.contains("• 参考：https://x.com/thsottiaux/status/2136713824992731588"));
+    assert!(formatted_sched.contains("• 补充：Plus reset got a bit stuck"));
+    assert!(formatted_sched.contains("• 原帖：https://x.com/thsottiaux/status/2136713824992731588"));
+
+    // Distinct Chinese note in summary (AIHOT style) keeps both 内容 + 补充 cleanly
+    let mut ev_sup = ev_sched.clone();
+    ev_sup.event_kind = "in_progress".into();
+    ev_sup.extra.clear();
+    ev_sup.title = "今天太平洋时间下午4点，有人的手指按了下去。".into();
+    ev_sup.summary = "重置（方式未说明）有进展，尚未确认启动".into();
+    ev_sup.extra.insert("title_en".into(), json!("At 4pm PST today, something was pressed."));
+    let formatted_sup = format_event_message(&ev_sup, "Asia/Shanghai", "raw");
+    assert!(formatted_sup.contains("⚡【Codex 额度重置 · 权威】"));
+    assert!(formatted_sup.contains("• 内容：今天太平洋时间下午4点，有人的手指按了下去。"));
+    assert!(formatted_sup.contains("  原文：At 4pm PST today, something was pressed."));
+    assert!(formatted_sup.contains("• 补充：重置（方式未说明）有进展，尚未确认启动"));
 
     // Case J: Adversarial audit regressions (boundaries, midnight/evening, explicit dates, completed events, consumption phrasing)
     // 1. No ASCII TZ substring false positives inside English words

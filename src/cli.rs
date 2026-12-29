@@ -145,6 +145,9 @@ pub enum Commands {
         target_id: Option<String>,
         #[arg(short = 'm', long)]
         message: Option<String>,
+        /// Push the most recent recorded reset event using the live event formatter
+        #[arg(long)]
+        latest: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -385,6 +388,7 @@ pub async fn run_cli(cli: Cli) -> i32 {
             target_type,
             target_id,
             message,
+            latest,
             dry_run,
         } => {
             let targets: Vec<PushTarget> = match (target_type, target_id) {
@@ -398,6 +402,28 @@ pub async fn run_cli(cli: Cli) -> i32 {
                     "未找到任何推送目标（请在 .env 配置 OpenID 或先通过 QQ 发送 /subscribe）。"
                 );
                 return 1;
+            }
+            if latest && message.is_none() {
+                let events = service.store.get_latest_events(None, 1, false).unwrap_or_default();
+                let Some(ev) = events.first() else {
+                    eprintln!("暂无已记录的重置事件可推送。");
+                    return 1;
+                };
+                let mut failed = 0usize;
+                for tgt in targets {
+                    match service
+                        .qq_client
+                        .send_event(&tgt, ev, if dry_run { Some(true) } else { None })
+                        .await
+                    {
+                        Ok(_) => println!("[OK]   {}", tgt.session_key()),
+                        Err(err) => {
+                            failed += 1;
+                            eprintln!("[FAIL] {}: {err}", tgt.session_key());
+                        }
+                    }
+                }
+                return if failed == 0 { 0 } else { 1 };
             }
             let now_str = format_local_time(Utc::now(), &service.config.app.timezone);
             let body = message.unwrap_or_else(|| {
