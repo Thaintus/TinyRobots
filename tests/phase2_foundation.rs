@@ -172,8 +172,8 @@ fn test_formatter_and_model_helpers() {
     assert!(!raw_msg.contains("resetbeacon.com"));
 
     let digest = format_latest_digest(&[ev], "Asia/Shanghai", "omit");
-    assert!(digest.contains("📋 最近 1 条重置记录（北京时间）"));
-    assert!(digest.contains("• ✅ [Codex·权威·"));
+    assert!(digest.contains("最近 1 条重置记录（北京时间）："));
+    assert!(digest.contains("• [Codex·权威·"));
     assert!(digest.contains("发布：2026-12-17 10:00"));
     assert!(digest.contains("(推文 1234567890123456)"));
 }

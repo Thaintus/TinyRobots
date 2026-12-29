@@ -1253,17 +1253,6 @@ pub fn format_reset_time_display(resolved: ResolvedResetTime, tz_name: &str) -> 
     format_reset_time_display_tz(resolved, get_zone(tz_name), tz_name)
 }
 
-fn event_kind_emoji(kind: &str) -> &'static str {
-    match kind {
-        "completed" | "regular" | "special_global" => "✅",
-        "in_progress" | "started" | "rolling_out" => "⚡",
-        "credit_granted" | "banked" => "🎁",
-        "cancelled" => "🚫",
-        "policy_change" => "📌",
-        _ => "🔔",
-    }
-}
-
 fn norm_for_overlap(s: &str) -> String {
     s.trim()
         .trim_end_matches(|c: char| {
@@ -1299,10 +1288,10 @@ fn push_bilingual_field(
     }
     if let Some(zh) = zh_opt.filter(|s| !s.is_empty() && *s != raw) {
         lines.push(format!("• {label}：{}", truncate_chars(zh, max_primary)));
-        lines.push(format!("  原文：{}", truncate_chars(raw, max_orig)));
+        lines.push(format!("  （{}）", truncate_chars(raw, max_orig)));
     } else if let Some(en) = en_opt.filter(|s| !s.is_empty() && *s != raw) {
         lines.push(format!("• {label}：{}", truncate_chars(raw, max_primary)));
-        lines.push(format!("  原文：{}", truncate_chars(en, max_orig)));
+        lines.push(format!("  （{}）", truncate_chars(en, max_orig)));
     } else {
         lines.push(format!("• {label}：{}", truncate_chars(raw, max_primary)));
     }
@@ -1312,10 +1301,9 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
     let prod_label = event.product.label();
     let tier_label = event.tier.label_zh();
     let kind_label = event_kind_label(&event.event_kind);
-    let emoji = event_kind_emoji(&event.event_kind);
 
     let mut head: Vec<String> = Vec::with_capacity(4);
-    head.push(format!("{emoji}【{prod_label} 额度重置 · {tier_label}】"));
+    head.push(format!("【{prod_label} 额度重置 · {tier_label}】"));
 
     let status_line = if !event.scope.is_empty() {
         format!("• 状态：{kind_label}（{}）", event.scope)
@@ -1323,13 +1311,6 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
         format!("• 状态：{kind_label}")
     };
     head.push(status_line);
-
-    if let Some(reset_time) = resolve_event_reset_time(event) {
-        head.push(format!(
-            "• 重置时间：{}",
-            format_reset_time_display(reset_time, tz_name)
-        ));
-    }
 
     let pub_prefix = if event.published_is_fallback {
         "收录时间"
@@ -1340,6 +1321,13 @@ pub fn format_event_message(event: &ResetEvent, tz_name: &str, url_mode: &str) -
         "• {pub_prefix}：{}",
         format_local_time(event.published_at, tz_name)
     ));
+
+    if let Some(reset_time) = resolve_event_reset_time(event) {
+        head.push(format!(
+            "• 重置时间：{}",
+            format_reset_time_display(reset_time, tz_name)
+        ));
+    }
 
     let title = clean_event_body_text(&event.title, url_mode);
     let summary = clean_event_body_text(&event.summary, url_mode);
@@ -1470,12 +1458,11 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
         tz_name
     };
     let mut blocks: Vec<String> = Vec::with_capacity(events.len() + 1);
-    blocks.push(format!("📋 最近 {} 条重置记录（{tz_label}）", events.len()));
+    blocks.push(format!("最近 {} 条重置记录（{tz_label}）：", events.len()));
     for ev in events {
         let prod = ev.product.label();
         let tier = ev.tier.label_zh();
         let kind = event_kind_label(&ev.event_kind);
-        let emoji = event_kind_emoji(&ev.event_kind);
         let pub_lbl = if ev.published_is_fallback { "收录" } else { "发布" };
         let pub_str = ev.published_at.with_timezone(&tz).format("%Y-%m-%d %H:%M");
         let time_line = match resolve_event_reset_time(ev) {
@@ -1485,7 +1472,7 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
                     ResetTimeQualifier::Before => " 前",
                     ResetTimeQualifier::At | ResetTimeQualifier::Completed => "",
                 };
-                format!("重置：{r_local}{suffix} | {pub_lbl}：{pub_str}")
+                format!("{pub_lbl}：{pub_str} | 重置：{r_local}{suffix}")
             }
             None => format!("{pub_lbl}：{pub_str}"),
         };
@@ -1502,7 +1489,7 @@ pub fn format_latest_digest(events: &[ResetEvent], tz_name: &str, url_mode: &str
             _ => truncate_chars(&title_raw, 90),
         };
         let mut item = format!(
-            "• {emoji} [{prod}·{tier}·{kind}] {title_display}\n  {time_line} · {}",
+            "• [{prod}·{tier}·{kind}] {title_display}\n  {time_line} · {}",
             ev.source_label
         );
         if url_mode == "raw" {
