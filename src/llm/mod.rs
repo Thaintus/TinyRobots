@@ -351,6 +351,10 @@ impl LLMClient {
         self.get_client(use_proxy)
     }
 
+    pub(crate) fn no_redir_client_for(&self, use_proxy: bool) -> Client {
+        self.get_no_redir_client(use_proxy)
+    }
+
     pub(crate) fn get_openai_quirks(&self, key: &QuirkKey, model: &str) -> OpenAiQuirks {
         self.openai_quirks
             .lock()

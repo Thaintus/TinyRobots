@@ -843,6 +843,7 @@ pub(crate) struct ChatServiceInner {
     pub(crate) no_redir_client: reqwest::Client,
     pub(crate) skip_ssrf_for_test: bool,
     pub(crate) tz_name: String,
+    pub(crate) tz: chrono_tz::Tz,
     pub(crate) locks: StdMutex<LruCache<String, Arc<AsyncMutex<()>>>>,
     pub(crate) recent_images: StdMutex<RecentImageCache>,
     pub(crate) cooldowns: StdMutex<LruCache<String, SessionCooldowns>>,
@@ -866,21 +867,8 @@ impl ChatService {
         remote_memes: Option<Arc<RemoteMemeClient>>,
         tz_name: impl Into<String>,
     ) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .no_proxy()
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("build chat http client");
-        let no_redir_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("build chat no-redir client");
+        let http_client = llm.client_for(false);
+        let no_redir_client = llm.no_redir_client_for(false);
         Self::with_http_clients(
             store,
             llm,
@@ -899,6 +887,8 @@ impl ChatService {
         no_redir_client: reqwest::Client,
         tz_name: impl Into<String>,
     ) -> Self {
+        let tz_name = tz_name.into();
+        let tz = get_zone(&tz_name);
         Self {
             inner: Arc::new(ChatServiceInner {
                 store,
@@ -909,7 +899,8 @@ impl ChatService {
                 http_client,
                 no_redir_client,
                 skip_ssrf_for_test: false,
-                tz_name: tz_name.into(),
+                tz_name,
+                tz,
                 locks: StdMutex::new(LruCache::new(NonZeroUsize::new(256).expect("non-zero"))),
                 recent_images: StdMutex::new(RecentImageCache::new()),
                 cooldowns: StdMutex::new(LruCache::new(
@@ -1001,7 +992,7 @@ impl ChatService {
         &self,
         current_sub: Option<&WeatherSubscription>,
     ) -> String {
-        let local_now = Utc::now().with_timezone(&get_zone(&self.inner.tz_name));
+        let local_now = Utc::now().with_timezone(&self.inner.tz);
         let today_str = local_now.format("%Y-%m-%d").to_string();
         let weekday_lbl = WEEKDAY_ZH[local_now.weekday().num_days_from_monday() as usize];
         let cur_desc = match current_sub {
@@ -1205,7 +1196,7 @@ impl ChatService {
         };
 
         if let Some(ref sub) = updated {
-            let local_now = Utc::now().with_timezone(&get_zone(&self.inner.tz_name));
+            let local_now = Utc::now().with_timezone(&self.inner.tz);
             let cur_hhmm = local_now.format("%H:%M").to_string();
             let today_str = local_now.format("%Y-%m-%d").to_string();
             // Avoid immediate duplicate push today when notify_time has already passed
@@ -1361,7 +1352,7 @@ impl ChatService {
     }
 
     pub async fn backfill_session_embeddings(&self, session_key: &str) -> usize {
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         self.backfill_session_embeddings_with(session_key, &settings)
             .await
     }
@@ -2160,7 +2151,7 @@ impl ChatService {
                     };
                     lines.push(format!("- {prefix}{}", ep.fact));
                 }
-                let tz = get_zone(&self.inner.tz_name);
+                let tz = self.inner.tz;
                 for msg in rec.messages.iter().take(4) {
                     let d_tag = parse_iso_utc(Some(&msg.created_at))
                         .map(|dt| dt.with_timezone(&tz).format("%m-%d %H:%M").to_string())
@@ -2372,7 +2363,7 @@ impl ChatService {
         if title_in.is_none() && summary_in.is_none() {
             return None;
         }
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         if settings.daily_token_limit > 0
             && self
                 .inner
@@ -2510,11 +2501,10 @@ impl ChatService {
         session_key: &str,
         episode: &UserMemory,
     ) -> Option<String> {
-        static STRIP_TAG_RE: OnceLock<Regex> = OnceLock::new();
         if is_bot_operational_episode(&episode.fact) {
             return None;
         }
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         if !settings.enabled || !settings.human_mode || !settings.memory_enabled {
             return None;
         }
@@ -2599,15 +2589,7 @@ impl ChatService {
             latency_ms: res.latency_ms,
         });
 
-        let strip_re = STRIP_TAG_RE.get_or_init(|| {
-            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT|WEATHER_SET)\s*:[^\]]*\]")
-                .expect("valid regex")
-        });
-        let text = strip_re
-            .replace_all(&res.text, "")
-            .replace("**", "")
-            .trim()
-            .to_string();
+        let text = strip_internal_control_tags(&res.text);
         if text.chars().count() < 4 {
             None
         } else {
@@ -2621,7 +2603,7 @@ impl ChatService {
         prompt: &str,
         source_images: &[ImageInput],
     ) -> Result<(Vec<u8>, String, String, String, i64, bool), LLMError> {
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         if !settings.image_gen_enabled {
             return Err(LLMError::new("IMAGE_GEN_DISABLED"));
         }
@@ -2833,9 +2815,8 @@ impl ChatService {
         enabled: bool,
         fallback: &str,
     ) -> String {
-        static STRIP_TAG_RE: OnceLock<Regex> = OnceLock::new();
         let card = format_weather_card(report, mode, notify_time, enabled, scene != "push");
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         if !settings.enabled || !settings.human_mode {
             return fallback.to_string();
         }
@@ -2884,7 +2865,7 @@ impl ChatService {
         let sys_prompt = sys_parts.join("\n\n");
 
         let mode_lbl = weather_mode_label(mode);
-        let now_local = Utc::now().with_timezone(&get_zone(&self.inner.tz_name));
+        let now_local = Utc::now().with_timezone(&self.inner.tz);
         let now_hhmm = now_local.format("%H:%M").to_string();
         let weekday_lbl = WEEKDAY_ZH[now_local.weekday().num_days_from_monday() as usize];
         let facts = build_weather_fact_sheet(report, mode, notify_time, enabled);
@@ -2983,15 +2964,7 @@ impl ChatService {
             latency_ms: res.latency_ms,
         });
 
-        let strip_re = STRIP_TAG_RE.get_or_init(|| {
-            Regex::new(r"(?i)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT|WEATHER_SET)\s*:[^\]]*\]")
-                .expect("valid regex")
-        });
-        let remark = strip_re
-            .replace_all(&res.text, "")
-            .replace("**", "")
-            .trim()
-            .to_string();
+        let remark = strip_internal_control_tags(&res.text);
         if remark.is_empty() {
             return fallback.to_string();
         }
@@ -3029,7 +3002,7 @@ impl ChatService {
         let lock = self.get_session_lock(session_key);
         let _guard = lock.lock().await;
 
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         if !settings.enabled {
             return Err(LLMError::new("CHAT_DISABLED"));
         }
@@ -4365,4 +4338,20 @@ pub fn extract_reminder_set_directive(text: &str) -> (String, Option<Value>) {
     }
     let cleaned = any_re.replace_all(text, "").trim().to_string();
     (cleaned, parsed)
+}
+
+/// Strip internal bot control tags (`[MEME:...]`, `[DRAW:...]`, `[WEATHER_SET:...]`,
+/// `[REMINDER_SET:...]`) and bold markdown markers from short proactive/weather remarks.
+pub fn strip_internal_control_tags(text: &str) -> String {
+    static STRIP_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = STRIP_TAG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?is)\[(?:MEME|MEME_SEARCH|DRAW|DRAW_EDIT|WEATHER_SET|REMINDER_SET)\s*[:：][^\]]*\]?",
+        )
+        .expect("valid control tag strip regex")
+    });
+    re.replace_all(text, "")
+        .replace("**", "")
+        .trim()
+        .to_string()
 }

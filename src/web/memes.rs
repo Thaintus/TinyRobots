@@ -219,7 +219,7 @@ pub async fn search_remote_memecub(
     if q.q.trim().is_empty() {
         return Err(ApiError::bad_request("搜索关键词不能为空"));
     }
-    let cfg_s = state.service.store.get_chat_settings().unwrap_or_default();
+    let cfg_s = state.service.store.get_chat_settings_arc().unwrap_or_default();
     let items = state
         .service
         .remote_memes
@@ -603,8 +603,15 @@ pub async fn auto_tag_meme(
     let raw = tokio::fs::read(&path)
         .await
         .map_err(|_| ApiError::not_found("表情包文件已丢失"))?;
-    let img = ImageInput::from_bytes(&raw, item.mime_type.clone(), item.filename.clone());
-    drop(raw);
+    let mime = item.mime_type.clone();
+    let filename = item.filename.clone();
+    let img = tokio::task::spawn_blocking(move || {
+        let out = ImageInput::from_bytes(&raw, mime, filename);
+        drop(raw);
+        out
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let tags = state
         .service
         .chat_service

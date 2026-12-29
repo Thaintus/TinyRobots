@@ -1750,3 +1750,73 @@ async fn test_ponytail_pass3_bilingual_url_html_reminders_embeddings_and_web_sec
     assert_eq!(bkp_bytes.len(), cl);
     assert!(bkp_bytes.starts_with(b"SQLite format 3\0"));
 }
+
+#[test]
+fn test_ponytail_perf_cache_coherency_and_control_tag_strip() {
+    use tinyrobots::llm::chat::strip_internal_control_tags;
+
+    // 1. Control tag stripping handles all internal directives including REMINDER_SET,
+    //    fullwidth colons, and max_tokens-truncated trailing tags without closing ']'.
+    let raw = "明天记得带伞 **别淋湿了** [MEME:cat] [DRAW：下雨] [WEATHER_SET:{\"mode\":\"daily\"}] [REMINDER_SET:{\"action\":\"add\",\"spec\":\"明天8点 带伞\"}]";
+    assert_eq!(strip_internal_control_tags(raw), "明天记得带伞 别淋湿了");
+    assert_eq!(
+        strip_internal_control_tags("今天降温注意保暖 [MEME:瑟瑟发抖"),
+        "今天降温注意保暖"
+    );
+    assert_eq!(
+        strip_internal_control_tags("气温 10~20°C [正常括号保留]"),
+        "气温 10~20°C [正常括号保留]"
+    );
+
+    // 2. ChatSettings Arc cache: hit reuses same Arc allocation, save updates atomically,
+    //    and delete_provider invalidates stale memory_provider_id / embedding_provider_id.
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path().join("cache_test.db")).unwrap();
+
+    let s1 = store.get_chat_settings_arc().unwrap();
+    let s2 = store.get_chat_settings_arc().unwrap();
+    assert!(
+        Arc::ptr_eq(&s1, &s2),
+        "repeated get_chat_settings_arc must return the same Arc without re-querying SQLite"
+    );
+
+    let p = store
+        .create_provider(&ProviderInput {
+            name: "CacheProv".into(),
+            protocol: "openai".into(),
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("sk-cache".into()),
+            clear_api_key: false,
+            model: "gpt-test".into(),
+            models: vec!["gpt-test".into()],
+            extra_headers: HashMap::new(),
+            use_proxy: false,
+            set_active: Some(true),
+            thinking_enabled: Some(false),
+            thinking_effort: Some("off".into()),
+            model_thinking: None,
+        })
+        .unwrap();
+
+    let mut next = (*s1).clone();
+    next.system_prompt = "Custom Cached Persona".into();
+    next.memory_provider_id = Some(p.id);
+    next.embedding_provider_id = Some(p.id);
+    let saved = store.save_chat_settings(&next).unwrap();
+    assert_eq!(saved.system_prompt, "Custom Cached Persona");
+    assert_eq!(saved.memory_provider_id, Some(p.id));
+
+    let s3 = store.get_chat_settings_arc().unwrap();
+    assert!(!Arc::ptr_eq(&s1, &s3));
+    assert_eq!(s3.system_prompt, "Custom Cached Persona");
+    assert_eq!(s3.memory_provider_id, Some(p.id));
+    assert_eq!(s3.embedding_provider_id, Some(p.id));
+
+    // Deleting referenced provider must invalidate cache so callers immediately see NULL ids
+    assert!(store.delete_provider(p.id).unwrap());
+    let s4 = store.get_chat_settings_arc().unwrap();
+    assert!(!Arc::ptr_eq(&s3, &s4));
+    assert_eq!(s4.memory_provider_id, None);
+    assert_eq!(s4.embedding_provider_id, None);
+    assert_eq!(s4.system_prompt, "Custom Cached Persona");
+}

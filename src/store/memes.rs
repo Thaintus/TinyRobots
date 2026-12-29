@@ -262,14 +262,13 @@ impl Store {
     }
 
     pub fn list_memes(&self, only_enabled: bool, limit: usize) -> StoreResult<Vec<MemeItem>> {
-        let where_sql = if only_enabled {
-            "WHERE enabled = 1"
+        let sql = if only_enabled {
+            "SELECT * FROM memes WHERE enabled = 1 ORDER BY id DESC LIMIT ?"
         } else {
-            ""
+            "SELECT * FROM memes ORDER BY id DESC LIMIT ?"
         };
-        let sql = format!("SELECT * FROM memes {where_sql} ORDER BY id DESC LIMIT ?");
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt
             .query_map(params![limit.clamp(1, 500) as i64], row_to_meme)?
             .collect::<Result<Vec<_>, _>>()?;

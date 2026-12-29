@@ -758,7 +758,7 @@ impl ChatService {
             return Ok(make_empty(true, "busy", DEFAULT_AFFINITY));
         };
 
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         let Some(mem_prov) = self.resolve_memory_provider(&settings) else {
             if raise_on_error {
                 return Err(LLMError::new("尚未配置可用的模型供应商"));
@@ -829,7 +829,7 @@ impl ChatService {
             .store
             .list_user_memories(skey, Some("episode"), false, 15)
             .unwrap_or_default();
-        let tz = get_zone(&self.inner.tz_name);
+        let tz = self.inner.tz;
         let (_, today_str) = fmt_minute_time(&self.inner.tz_name, None);
 
         let facts_block = if facts.is_empty() {
@@ -1338,7 +1338,7 @@ impl ChatService {
             return Ok(make_empty(true, "busy"));
         };
 
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         let Some(mem_prov) = self.resolve_memory_provider(&settings) else {
             if raise_on_error {
                 return Err(LLMError::new("尚未配置可用的模型供应商"));
@@ -1362,7 +1362,7 @@ impl ChatService {
             .get_session_notes(skey)
             .map(|n| n.rolling_summary)
             .unwrap_or_default();
-        let tz = get_zone(&self.inner.tz_name);
+        let tz = self.inner.tz;
 
         let persona_name = extract_persona_name(&settings.system_prompt);
         let self_tag = if persona_name == "我" {
@@ -1554,7 +1554,7 @@ impl ChatService {
             truncate_chars(user_text, 400),
             truncate_chars(assistant_text, 200),
         );
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         let Ok((res, used_prov)) = self
             .call_chat_with_failover(
                 &fast_provider,
@@ -1689,7 +1689,7 @@ impl ChatService {
             return Ok(make_skip("busy"));
         };
 
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         let Some(mem_prov) = self.resolve_memory_provider(&settings) else {
             if raise_on_error {
                 return Err(LLMError::new("尚未配置可用的模型供应商"));
@@ -1697,7 +1697,7 @@ impl ChatService {
             return Ok(make_skip("no_provider"));
         };
 
-        let tz = get_zone(&self.inner.tz_name);
+        let tz = self.inner.tz;
         let today_local = Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
         let archived_stale = self
             .inner
@@ -1945,7 +1945,7 @@ impl ChatService {
             *last = Some(now);
         }
 
-        let settings = self.inner.store.get_chat_settings().unwrap_or_default();
+        let settings = self.inner.store.get_chat_settings_arc().unwrap_or_default();
         if !settings.memory_enabled || self.resolve_memory_provider(&settings).is_none() {
             return 0;
         }

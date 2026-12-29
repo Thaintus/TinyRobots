@@ -297,11 +297,13 @@ impl RemoteMemeClient {
 
         let status = resp.status().as_u16();
         if status == 429 {
+            let now = Instant::now();
             let mut map = self
                 .memecub_cooldown
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.insert(bucket, Instant::now() + MEMECUB_429_COOLDOWN);
+            map.retain(|_, until| *until > now);
+            map.insert(bucket, now + MEMECUB_429_COOLDOWN);
             return Err(RemoteMemeError::new(
                 "MemeCub 触发 429 频率限制，已自动冷却 30 分钟",
                 429,

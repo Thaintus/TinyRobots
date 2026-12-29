@@ -11,7 +11,7 @@ pub use providers::{ProviderInput, UsageRecord};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::formatter::get_zone;
-use crate::models::{iso_utc, truncate_chars, DailyState, DEFAULT_AFFINITY};
+use crate::models::{iso_utc, truncate_chars, ChatSettings, DailyState, DEFAULT_AFFINITY};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -43,6 +43,7 @@ pub struct Store {
     pub memes_dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
     backup_lock: Arc<Mutex<()>>,
+    chat_settings_cache: Arc<RwLock<Option<Arc<ChatSettings>>>>,
     fts_enabled: bool,
 }
 
@@ -161,6 +162,7 @@ impl Store {
             memes_dir,
             conn: Arc::new(Mutex::new(conn)),
             backup_lock: Arc::new(Mutex::new(())),
+            chat_settings_cache: Arc::new(RwLock::new(None)),
             fts_enabled,
         })
     }
@@ -171,6 +173,29 @@ impl Store {
 
     pub(crate) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn cached_chat_settings(&self) -> Option<Arc<ChatSettings>> {
+        self.chat_settings_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_chat_settings_cache(&self, settings: ChatSettings) -> Arc<ChatSettings> {
+        let arc = Arc::new(settings);
+        *self
+            .chat_settings_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&arc));
+        arc
+    }
+
+    pub(crate) fn invalidate_chat_settings_cache(&self) {
+        *self
+            .chat_settings_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn close(&self) {
@@ -933,15 +958,22 @@ impl Store {
             "DELETE FROM llm_usage_logs WHERE created_at < ?",
             params![cut_usage],
         )?;
-        let _ = tx.execute(
-            "DELETE FROM app_meta WHERE key LIKE 'proactive_cnt:%' AND substr(key, 15, 10) < ?",
-            params![cut_proactive_day],
-        );
-        let _ = tx.execute(
-            "DELETE FROM reminders WHERE status IN ('fired', 'cancelled', 'failed') AND created_at < ?",
-            params![cut_seen],
-        );
+        let meta_del = tx
+            .execute(
+                "DELETE FROM app_meta WHERE key LIKE 'proactive_cnt:%' AND substr(key, 15, 10) < ?",
+                params![cut_proactive_day],
+            )
+            .unwrap_or(0);
+        let rem_del = tx
+            .execute(
+                "DELETE FROM reminders WHERE status IN ('fired', 'cancelled', 'failed') AND created_at < ?",
+                params![cut_seen],
+            )
+            .unwrap_or(0);
         tx.commit()?;
+        if pq + seen + usage + meta_del + rem_del > 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
         let _ = conn.execute_batch("PRAGMA optimize;");
         Ok((pq, seen, usage))
     }

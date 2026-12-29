@@ -35,6 +35,7 @@ pub struct WeatherTickStats {
 
 pub struct MonitorService {
     pub config: Config,
+    pub tz: chrono_tz::Tz,
     pub store: Store,
     pub fetch_client: Client,
     pub no_redir_client: Client,
@@ -126,8 +127,10 @@ impl MonitorService {
             .with_monitor_sources(config.sources.clone()),
         );
         let chat: Arc<dyn ChatBackend> = chat_service.clone();
+        let tz = get_zone(&config.app.timezone);
         Ok(Self {
             config,
+            tz,
             store,
             fetch_client,
             no_redir_client,
@@ -188,8 +191,10 @@ impl MonitorService {
             .with_weather(Arc::clone(&weather))
             .with_monitor_sources(config.sources.clone()),
         );
+        let tz = get_zone(&config.app.timezone);
         Self {
             config,
+            tz,
             store,
             fetch_client,
             no_redir_client,
@@ -293,8 +298,7 @@ impl MonitorService {
         if start == end {
             return false;
         }
-        let tz = get_zone(&self.config.app.timezone);
-        let local_t = now.unwrap_or_else(Utc::now).with_timezone(&tz).time();
+        let local_t = now.unwrap_or_else(Utc::now).with_timezone(&self.tz).time();
         if start < end {
             local_t >= start && local_t < end
         } else {
@@ -688,7 +692,7 @@ impl MonitorService {
         }
         let effective_dry = dry_run || self.config.qq.effective_dry_run();
         let today_str = now
-            .with_timezone(&get_zone(&self.config.app.timezone))
+            .with_timezone(&self.tz)
             .format("%Y-%m-%d")
             .to_string();
         let mut touched_fps: HashSet<String> = HashSet::new();
@@ -904,7 +908,7 @@ impl MonitorService {
         let tz_name = &self.config.app.timezone;
         let local_now = now
             .unwrap_or_else(Utc::now)
-            .with_timezone(&get_zone(tz_name));
+            .with_timezone(&self.tz);
         let today_str = local_now.format("%Y-%m-%d").to_string();
         let cur_hhmm = local_now.format("%H:%M").to_string();
         let mut stats = WeatherTickStats::default();
@@ -929,7 +933,7 @@ impl MonitorService {
 
         let daily_cap = self
             .store
-            .get_chat_settings()
+            .get_chat_settings_arc()
             .map(|s| s.proactive_daily_limit)
             .unwrap_or(4);
         let mut tick_reports: HashMap<(i64, i64), WeatherReport> = HashMap::new();
@@ -1184,7 +1188,7 @@ impl MonitorService {
                 return 0;
             }
             let local_hhmm = now_utc
-                .with_timezone(&get_zone(tz_name))
+                .with_timezone(&self.tz)
                 .format("%H:%M")
                 .to_string();
             // Only send gentle daytime check-ins (10:00..=21:30)
@@ -1201,12 +1205,12 @@ impl MonitorService {
             return 0;
         }
         let today_str = now_utc
-            .with_timezone(&get_zone(tz_name))
+            .with_timezone(&self.tz)
             .format("%Y-%m-%d")
             .to_string();
         let daily_cap = self
             .store
-            .get_chat_settings()
+            .get_chat_settings_arc()
             .map(|s| s.proactive_daily_limit)
             .unwrap_or(4);
         let mut sent = 0usize;
@@ -1396,12 +1400,12 @@ impl MonitorService {
         }
         let tz_name = &self.config.app.timezone;
         let today_str = now_utc
-            .with_timezone(&get_zone(tz_name))
+            .with_timezone(&self.tz)
             .format("%Y-%m-%d")
             .to_string();
         let daily_cap = self
             .store
-            .get_chat_settings()
+            .get_chat_settings_arc()
             .map(|s| s.proactive_daily_limit)
             .unwrap_or(4);
         let effective_dry = dry_run || self.config.qq.effective_dry_run();
@@ -1573,13 +1577,12 @@ impl MonitorService {
             }
             *last = Some(now_inst);
         }
-        let settings = self.store.get_chat_settings().unwrap_or_default();
+        let settings = self.store.get_chat_settings_arc().unwrap_or_default();
         if !settings.memory_enabled || !settings.night_reflection_enabled {
             return;
         }
-        let tz = get_zone(&self.config.app.timezone);
         let now_utc = Utc::now();
-        let local_now = now_utc.with_timezone(&tz);
+        let local_now = now_utc.with_timezone(&self.tz);
         let hhmm = local_now.format("%H:%M").to_string();
         // Low-peak Sleep-Time Compute window: 02:30 - 04:30 local time
         if hhmm.as_str() < "02:30" || hhmm.as_str() > "04:30" {
@@ -1622,7 +1625,7 @@ impl MonitorService {
             *last = Some(now_inst);
         }
         let tz_name = self.config.app.timezone.clone();
-        let local_now = Utc::now().with_timezone(&get_zone(&tz_name));
+        let local_now = Utc::now().with_timezone(&self.tz);
         let cur_hhmm = local_now.format("%H:%M").to_string();
         if cur_hhmm.as_str() < "03:00" {
             return;

@@ -136,16 +136,28 @@
         triggerEl?.focus();
       }
     };
-    const onViewportChange = () => computeMenuPosition();
+    let posRafId: number | null = null;
+    const scheduleReposition = () => {
+      if (posRafId !== null) return;
+      posRafId = requestAnimationFrame(() => {
+        posRafId = null;
+        computeMenuPosition();
+      });
+    };
+    const onViewportChange = () => scheduleReposition();
     const onScroll = (ev: Event) => {
       if (menuEl?.contains(ev.target as Node)) return;
-      computeMenuPosition();
+      scheduleReposition();
     };
     document.addEventListener('mousedown', onDocClick);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('scroll', onScroll, true);
     return () => {
+      if (posRafId !== null) {
+        cancelAnimationFrame(posRafId);
+        posRafId = null;
+      }
       document.removeEventListener('mousedown', onDocClick);
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onViewportChange);

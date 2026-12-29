@@ -44,7 +44,12 @@
   let busyMap = $state<Record<string, boolean>>({});
   let expandedUsage = $state<Record<number, boolean>>({});
   let expandedConfig = $state<Record<number, boolean>>({});
-  let quotaModal = $state<{ provider: ProviderPublic; quota: QuotaInfo } | null>(null);
+  let quotaModal = $state<{ providerId: number; fallbackName: string; quota: QuotaInfo } | null>(
+    null
+  );
+  const quotaModalProvider = $derived(
+    quotaModal ? (providers.find((p) => p.id === quotaModal!.providerId) ?? null) : null
+  );
 
   function compactUrl(url: string): string {
     return url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
@@ -209,7 +214,7 @@
       } else {
         await onrefresh();
       }
-      quotaModal = { provider: p, quota: res.quota };
+      quotaModal = { providerId: p.id, fallbackName: p.name, quota: res.quota };
     });
   }
 
@@ -415,7 +420,13 @@
                       <button
                         type="button"
                         onclick={() => {
-                          if (p.last_quota) quotaModal = { provider: p, quota: p.last_quota };
+                          if (p.last_quota) {
+                            quotaModal = {
+                              providerId: p.id,
+                              fallbackName: p.name,
+                              quota: p.last_quota,
+                            };
+                          }
                         }}
                         title={`查询于 ${p.last_quota.checked_at}，点击查看详情`}
                         class="ui-badge ui-badge-emerald cursor-pointer rounded-full px-2 py-0.5 text-[11px]"
@@ -645,7 +656,9 @@
 <!-- Quota Result Modal (On-Demand Alert for Unsupported / Permission Denied / Balance Details) -->
 <Modal
   open={quotaModal !== null}
-  title={quotaModal ? `${quotaModal.provider.name} · 额度查询` : '额度查询'}
+  title={quotaModal
+    ? `${quotaModalProvider?.name ?? quotaModal.fallbackName} · 额度查询`
+    : '额度查询'}
   maxWidth="max-w-sm"
   dismissOnBackdrop={true}
   onclose={() => (quotaModal = null)}
@@ -736,8 +749,8 @@
   {/if}
 
   {#snippet footer()}
-    {#if quotaModal}
-      {@const prov = quotaModal.provider}
+    {#if quotaModalProvider}
+      {@const prov = quotaModalProvider}
       <button
         type="button"
         disabled={busyMap[`quota-${prov.id}`]}

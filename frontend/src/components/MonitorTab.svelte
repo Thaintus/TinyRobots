@@ -116,13 +116,21 @@
     { value: '__custom__', label: '手动输入会话 ID…' },
   ]);
   let remSelectedTarget = $state('');
+  const validRemSelectedTarget = $derived(
+    remSelectedTarget === '__custom__'
+      ? '__custom__'
+      : remSelectedTarget &&
+          overview.targets.some((t) => `${t.target_type}:${t.target_id}` === remSelectedTarget)
+        ? remSelectedTarget
+        : ''
+  );
   const effectiveRemSession = $derived(
-    remSelectedTarget && remSelectedTarget !== '__custom__'
-      ? remSelectedTarget
-      : remSession.trim() ||
+    validRemSelectedTarget === '__custom__'
+      ? remSession.trim()
+      : validRemSelectedTarget ||
           (overview.targets[0]
             ? `${overview.targets[0].target_type}:${overview.targets[0].target_id}`
-            : '')
+            : remSession.trim())
   );
 
   function openNewCustomSource() {
@@ -296,6 +304,7 @@
   let lastSwapX = 0;
   let lastSwapY = 0;
   let autoScrollRaf: number | null = null;
+  let dropRafId: number | null = null;
   let suppressClickUntil = 0;
   let windowListenersAttached = false;
   let touchBlockerAttached = false;
@@ -348,6 +357,21 @@
     }
   }
 
+  function cancelPendingDropUpdate() {
+    if (dropRafId !== null) {
+      cancelAnimationFrame(dropRafId);
+      dropRafId = null;
+    }
+  }
+
+  function scheduleDropTargetUpdate() {
+    if (dropRafId !== null) return;
+    dropRafId = requestAnimationFrame(() => {
+      dropRafId = null;
+      updateDropTarget();
+    });
+  }
+
   function detachWindowListeners() {
     if (windowListenersAttached) {
       window.removeEventListener('pointermove', handleWindowPointerMove);
@@ -379,6 +403,7 @@
       pressTimer = null;
     }
     stopAutoScroll();
+    cancelPendingDropUpdate();
     detachWindowListeners();
     if (sourceGridEl && activePointerId !== null) {
       try {
@@ -575,13 +600,17 @@
         x: e.clientX - grabOffsetX,
         y: e.clientY - grabOffsetY,
       };
-      updateDropTarget();
+      scheduleDropTargetUpdate();
       maybeStartAutoScroll();
     }
   }
 
   function finishDrag(commit: boolean) {
     const wasDragging = draggingName !== null;
+    if (wasDragging && commit && dropRafId !== null) {
+      cancelPendingDropUpdate();
+      updateDropTarget();
+    }
     const finalOrder = pendingOrder ? [...pendingOrder] : null;
     const origOrder = [...preDragOrder];
     teardownDragSession();
@@ -1207,13 +1236,13 @@
         </p>
       </div>
       <form onsubmit={handleCreateReminder} class="mb-3 flex flex-wrap gap-2">
-        {#if overview.targets.length > 0 && remSelectedTarget !== '__custom__'}
+        {#if overview.targets.length > 0 && validRemSelectedTarget !== '__custom__'}
           <div class="w-44">
             <CustomSelect
               size="sm"
               ariaLabel="提醒推送对象"
               options={remTargetOptions}
-              value={remSelectedTarget || `${overview.targets[0].target_type}:${overview.targets[0].target_id}`}
+              value={validRemSelectedTarget || `${overview.targets[0].target_type}:${overview.targets[0].target_id}`}
               onchange={(v) => (remSelectedTarget = v)}
             />
           </div>

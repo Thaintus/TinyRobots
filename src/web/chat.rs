@@ -340,7 +340,7 @@ pub async fn get_chat_settings(
     let settings = state
         .service
         .store
-        .get_chat_settings()
+        .get_chat_settings_arc()
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let ds = state
         .service
@@ -364,17 +364,17 @@ pub async fn put_chat_settings(
     Json(body): Json<ChatSettingsWriteRequest>,
 ) -> ApiResult<Json<Value>> {
     let tz = &state.service.config.app.timezone;
-    let existing = state.service.store.get_chat_settings().unwrap_or_default();
+    let existing = state.service.store.get_chat_settings_arc().unwrap_or_default();
     let final_memecub_key = if body.clear_memecub_api_key {
         String::new()
     } else if let Some(k) = body.memecub_api_key.as_deref().map(str::trim) {
         if !k.is_empty() {
             truncate_chars(k, 256)
         } else {
-            existing.memecub_api_key
+            existing.memecub_api_key.clone()
         }
     } else {
-        existing.memecub_api_key
+        existing.memecub_api_key.clone()
     };
 
     let next = ChatSettings {
@@ -422,7 +422,7 @@ pub async fn put_chat_settings(
         },
         embedding_model: body
             .embedding_model
-            .unwrap_or(existing.embedding_model),
+            .unwrap_or_else(|| existing.embedding_model.clone()),
         night_reflection_enabled: body
             .night_reflection_enabled
             .unwrap_or(existing.night_reflection_enabled),
@@ -434,7 +434,7 @@ pub async fn put_chat_settings(
                 if existing.stt_model.is_empty() {
                     DEFAULT_STT_MODEL.to_string()
                 } else {
-                    existing.stt_model
+                    existing.stt_model.clone()
                 }
             }
         },
@@ -446,7 +446,7 @@ pub async fn put_chat_settings(
                 if existing.tts_model.is_empty() {
                     DEFAULT_TTS_MODEL.to_string()
                 } else {
-                    existing.tts_model
+                    existing.tts_model.clone()
                 }
             }
         },
@@ -457,7 +457,7 @@ pub async fn put_chat_settings(
                 if existing.tts_voice.is_empty() {
                     DEFAULT_TTS_VOICE.to_string()
                 } else {
-                    existing.tts_voice
+                    existing.tts_voice.clone()
                 }
             }
         },
@@ -706,7 +706,7 @@ pub async fn get_chat_memories(
         let mems_json: Vec<Value> = rows.iter().map(|m| memory_to_json(m, tz)).collect();
 
         let win_msgs = (store
-            .get_chat_settings()
+            .get_chat_settings_arc()
             .map(|s| s.history_turns.max(0) as usize)
             .unwrap_or(10))
             * 2;
@@ -1021,7 +1021,7 @@ pub async fn send_playground_message(
         return Err(ApiError::bad_request("请输入消息或选择至少一张图片"));
     }
 
-    let reply = state
+    let mut reply = state
         .service
         .chat_service
         .reply(PLAYGROUND_SESSION_KEY, &message, parsed_images)
@@ -1052,18 +1052,29 @@ pub async fn send_playground_message(
     } else {
         reply.bubbles
     };
-    let image_data_url: Option<String> = reply.meme_bytes.as_ref().map(|bytes| {
-        use base64::Engine;
+    let image_data_url: Option<String> = if let Some(bytes) = reply.meme_bytes.take() {
         let mime = if reply.meme_mime.trim().is_empty() {
-            "image/png"
+            "image/png".to_string()
         } else {
-            reply.meme_mime.as_str()
+            std::mem::take(&mut reply.meme_mime)
         };
-        format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        )
-    });
+        let encoded = tokio::task::spawn_blocking(move || {
+            use base64::Engine;
+            let b64_len = bytes.len().div_ceil(3) * 4;
+            let mut out = String::with_capacity(13 + mime.len() + b64_len);
+            out.push_str("data:");
+            out.push_str(&mime);
+            out.push_str(";base64,");
+            base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut out);
+            drop(bytes);
+            out
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        Some(encoded)
+    } else {
+        None
+    };
     Ok(Json(json!({
         "reply": reply.text,
         "bubbles": bubbles,

@@ -170,17 +170,10 @@ fn default_true() -> bool {
     true
 }
 
-fn weather_sub_with_label(
-    w: &WeatherSubscription,
-    labels: &HashMap<String, String>,
-    today_str: &str,
-) -> Value {
+fn weather_sub_to_json(w: &WeatherSubscription, label: &str, today_str: &str) -> Value {
     let mut v = serde_json::to_value(w).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
-        obj.insert(
-            "label".to_string(),
-            Value::String(labels.get(&w.session_key).cloned().unwrap_or_default()),
-        );
+        obj.insert("label".to_string(), Value::String(label.to_string()));
         obj.insert(
             "weekdays_label".to_string(),
             Value::String(weather_weekdays_label(&w.weekdays)),
@@ -199,7 +192,7 @@ pub async fn monitor_overview(State(state): State<WebState>) -> ApiResult<Json<V
         let states = svc.store.list_source_states().unwrap_or_default();
         let targets = svc.get_push_targets();
         let active_provider = svc.store.get_active_provider().ok().flatten();
-        let chat_settings = svc.store.get_chat_settings().unwrap_or_default();
+        let chat_settings = svc.store.get_chat_settings_arc().unwrap_or_default();
         let overrides = svc.store.get_source_overrides().unwrap_or_default();
         let saved_order = svc.store.get_source_order().unwrap_or_default();
         let all_sources = svc.all_sources();
@@ -309,7 +302,13 @@ pub async fn monitor_overview(State(state): State<WebState>) -> ApiResult<Json<V
             .list_weather_subscriptions(false)
             .unwrap_or_default()
             .iter()
-            .map(|w| weather_sub_with_label(w, &session_labels, &today_str))
+            .map(|w| {
+                let lbl = session_labels
+                    .get(&w.session_key)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                weather_sub_to_json(w, lbl, &today_str)
+            })
             .collect();
 
         let reminders: Vec<Value> = svc
@@ -742,7 +741,10 @@ pub async fn list_weather_subs(
         .list_weather_subscriptions(false)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .iter()
-        .map(|w| weather_sub_with_label(w, &labels, &today_str))
+        .map(|w| {
+            let lbl = labels.get(&w.session_key).map(String::as_str).unwrap_or("");
+            weather_sub_to_json(w, lbl, &today_str)
+        })
         .collect();
     Ok(Json(json!({ "subscriptions": subs })))
 }
@@ -752,12 +754,6 @@ pub async fn put_weather_sub(
     Json(body): Json<WeatherSubWriteRequest>,
 ) -> ApiResult<Json<Value>> {
     let skey = body.session_key.trim();
-    let existing = state
-        .service
-        .store
-        .get_weather_subscription(skey)
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("未找到该会话的天气订阅"))?;
 
     let clean_mode = if let Some(ref m) = body.mode {
         let norm = normalize_weather_mode(m).ok_or_else(|| {
@@ -798,6 +794,16 @@ pub async fn put_weather_sub(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // Guard before external geocoding call so unknown sessions fail fast without network I/O
+        if state
+            .service
+            .store
+            .get_weather_subscription(skey)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .is_none()
+        {
+            return Err(ApiError::not_found("未找到该会话的天气订阅"));
+        }
         let geo = state
             .service
             .weather
@@ -852,12 +858,16 @@ pub async fn put_weather_sub(
                 .store
                 .mark_weather_checked(skey, &today_str, None, &updated.last_summary);
     }
-    let _ = existing;
-
-    let labels = state.service.store.get_session_labels().unwrap_or_default();
+    let label = state
+        .service
+        .store
+        .get_session_label(skey)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     Ok(Json(json!({
         "ok": true,
-        "subscription": weather_sub_with_label(&updated, &labels, &today_str),
+        "subscription": weather_sub_to_json(&updated, &label, &today_str),
     })))
 }
 

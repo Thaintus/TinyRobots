@@ -340,7 +340,7 @@ impl Store {
         let conn = self.lock_conn();
         let mut labels = HashMap::new();
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT target_type, target_id, label FROM subscribers WHERE label != ''",
             )?;
             for row in stmt.query_map([], |r| {
@@ -358,8 +358,8 @@ impl Store {
             }
         }
         {
-            let mut stmt =
-                conn.prepare("SELECT session_key, label FROM session_labels WHERE label != ''")?;
+            let mut stmt = conn
+                .prepare_cached("SELECT session_key, label FROM session_labels WHERE label != ''")?;
             for row in
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             {
@@ -436,7 +436,7 @@ impl Store {
     pub fn list_chat_sessions(&self) -> StoreResult<Vec<ChatSessionSummary>> {
         let labels = self.get_session_labels()?;
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT
                 agg.session_key,
@@ -586,41 +586,29 @@ impl Store {
         include_archived: bool,
         limit: usize,
     ) -> StoreResult<Vec<UserMemory>> {
-        let mut clauses = vec!["session_key = ?".to_string()];
-        let mut bind: Vec<rusqlite::types::Value> =
-            vec![rusqlite::types::Value::Text(session_key.trim().to_string())];
-        if let Some(k) = kind {
-            clauses.push("kind = ?".to_string());
-            bind.push(rusqlite::types::Value::Text(
-                norm_memory_kind(Some(k)).to_string(),
-            ));
-        }
-        if !include_archived {
-            clauses.push("archived = 0".to_string());
-        }
+        let skey = session_key.trim();
         let lim = limit.clamp(1, 200) as i64;
-        bind.push(rusqlite::types::Value::Integer(lim));
-        let sql = format!(
-            "
-            SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at
-            FROM user_memories
-            WHERE {}
-            ORDER BY archived ASC, follow_up DESC, updated_at DESC, id DESC
-            LIMIT ?
-            ",
-            clauses.join(" AND ")
-        );
+        let sql = match (kind.is_some(), include_archived) {
+            (true, true) => "SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at FROM user_memories WHERE session_key = ? AND kind = ? ORDER BY archived ASC, follow_up DESC, updated_at DESC, id DESC LIMIT ?",
+            (true, false) => "SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at FROM user_memories WHERE session_key = ? AND kind = ? AND archived = 0 ORDER BY archived ASC, follow_up DESC, updated_at DESC, id DESC LIMIT ?",
+            (false, true) => "SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at FROM user_memories WHERE session_key = ? ORDER BY archived ASC, follow_up DESC, updated_at DESC, id DESC LIMIT ?",
+            (false, false) => "SELECT id, session_key, fact, kind, event_date, follow_up, archived, created_at, updated_at FROM user_memories WHERE session_key = ? AND archived = 0 ORDER BY archived ASC, follow_up DESC, updated_at DESC, id DESC LIMIT ?",
+        };
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind.iter()), row_to_memory)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = if let Some(k) = kind {
+            stmt.query_map(params![skey, norm_memory_kind(Some(k)), lim], row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map(params![skey, lim], row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
         Ok(rows)
     }
 
     pub fn count_user_memories_by_session(&self) -> StoreResult<HashMap<String, i64>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT session_key, COUNT(*) FROM user_memories WHERE archived = 0 GROUP BY session_key",
         )?;
         let mut out = HashMap::new();
@@ -1474,7 +1462,7 @@ impl Store {
             .optional()?
             .unwrap_or(0);
         let lim = limit.clamp(1, 100) as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "
             SELECT id, session_key, role, content, provider_name, model, created_at
             FROM chat_messages
@@ -1661,7 +1649,7 @@ impl Store {
                 .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            let fts_res = conn.prepare(
+            let fts_res = conn.prepare_cached(
                 "
                 SELECT m.id, m.role, m.content, m.created_at, bm25(chat_messages_fts) AS rank
                 FROM chat_messages_fts f

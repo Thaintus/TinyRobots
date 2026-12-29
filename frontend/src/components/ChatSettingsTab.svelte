@@ -472,7 +472,19 @@
           image_data_url: isLast ? res.image_data_url : null,
         });
       }
-      pgMessages = [...pgMessages, ...nextMsgs].slice(-60);
+      // Cap retained inline base64 data URLs to newest 6 image messages to bound browser RAM
+      const merged = [...pgMessages, ...nextMsgs].slice(-60);
+      let keptImages = 0;
+      for (let i = merged.length - 1; i >= 0; i--) {
+        if (merged[i].image_data_url) {
+          if (keptImages < 6) {
+            keptImages++;
+          } else {
+            merged[i] = { ...merged[i], image_data_url: null };
+          }
+        }
+      }
+      pgMessages = merged;
       onplaygroundChanged?.('sent');
       await onupdated();
     } catch (err) {

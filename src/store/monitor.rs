@@ -451,7 +451,7 @@ impl Store {
         bind_vals.push(tier.as_str().to_string());
         bind_vals.push(since_iso);
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let res = stmt
             .query_row(rusqlite::params_from_iter(bind_vals.iter()), |r| {
                 r.get::<_, String>(0)
@@ -554,7 +554,7 @@ impl Store {
             "SELECT * FROM seen_events {where_sql} ORDER BY published_at DESC, first_seen_at DESC LIMIT ?"
         );
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let raw_items = stmt
             .query_map(rusqlite::params_from_iter(bind.iter()), row_to_event)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -576,7 +576,8 @@ impl Store {
 
     pub fn count_events_by_status(&self) -> StoreResult<HashMap<String, i64>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM seen_events GROUP BY status")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT status, COUNT(*) FROM seen_events GROUP BY status")?;
         let mut out = HashMap::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (k, v) = row?;
@@ -626,7 +627,7 @@ impl Store {
 
     pub fn list_subscribers(&self) -> StoreResult<Vec<PushTarget>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT target_type, target_id, label FROM subscribers WHERE enabled = 1 ORDER BY created_at ASC",
         )?;
         let rows = stmt
@@ -863,7 +864,8 @@ impl Store {
 
     pub fn refresh_event_push_status(&self, fingerprint: &str) -> StoreResult<()> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT status FROM push_queue WHERE fingerprint = ?")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT status FROM push_queue WHERE fingerprint = ?")?;
         let statuses: Vec<String> = stmt
             .query_map(params![fingerprint], |r| r.get(0))?
             .collect::<Result<_, _>>()?;

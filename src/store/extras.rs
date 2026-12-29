@@ -907,7 +907,7 @@ impl Store {
         let conn = self.lock_conn();
         let lim = limit.clamp(1, 200) as i64;
         if let Some(sk) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, session_key, url, title, summary, tags, created_at, updated_at FROM bookmarks WHERE session_key = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
             )?;
             let rows = stmt
@@ -915,7 +915,7 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, session_key, url, title, summary, tags, created_at, updated_at FROM bookmarks ORDER BY updated_at DESC, id DESC LIMIT ?",
             )?;
             let rows = stmt
@@ -991,7 +991,7 @@ impl Store {
                         ],
                     )
                 };
-                if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(mut stmt) = conn.prepare_cached(sql) {
                     if let Ok(iter) =
                         stmt.query_map(rusqlite::params_from_iter(bind.iter()), row_to_bookmark)
                     {
@@ -1152,7 +1152,7 @@ impl Store {
             "SELECT * FROM custom_tools ORDER BY enabled DESC, id ASC"
         };
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt
             .query_map([], row_to_custom_tool)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1268,7 +1268,7 @@ impl Store {
         limit: usize,
     ) -> StoreResult<Vec<(i64, String)>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, fact FROM user_memories WHERE session_key = ? AND embedding IS NULL ORDER BY updated_at DESC LIMIT ?",
         )?;
         let rows = stmt

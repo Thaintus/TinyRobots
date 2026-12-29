@@ -562,7 +562,7 @@ impl CommandHandler {
         let debounce_sec = if self.debounce_enabled {
             self.service
                 .store
-                .get_chat_settings()
+                .get_chat_settings_arc()
                 .map(|s| s.debounce_seconds)
                 .unwrap_or(0.0)
         } else {
@@ -864,7 +864,7 @@ impl CommandHandler {
     ) -> String {
         let raw = text.trim();
         let session_key = target.session_key();
-        let settings = self.service.store.get_chat_settings().unwrap_or_default();
+        let settings = self.service.store.get_chat_settings_arc().unwrap_or_default();
 
         // 0. Empty message
         if raw.is_empty() && attachments.is_empty() {
@@ -1301,7 +1301,7 @@ impl CommandHandler {
             if sub_arg.is_empty() {
                 return "请提供检索关键词，例如：/bookmark 搜 Rust".to_string();
             }
-            let settings = self.service.store.get_chat_settings().unwrap_or_default();
+            let settings = self.service.store.get_chat_settings_arc().unwrap_or_default();
             let qvec = if self.service.store.has_session_embeddings(session_key) {
                 self.service
                     .chat_service
@@ -1353,7 +1353,7 @@ impl CommandHandler {
             .upsert_bookmark(session_key, url, &title, &summary, &extra_tags)
         {
             Ok(bm) => {
-                let settings = self.service.store.get_chat_settings().unwrap_or_default();
+                let settings = self.service.store.get_chat_settings_arc().unwrap_or_default();
                 if let Some(vec) = self
                     .service
                     .chat_service
@@ -1463,7 +1463,7 @@ impl CommandHandler {
                     let mem_on = self
                         .service
                         .store
-                        .get_chat_settings()
+                        .get_chat_settings_arc()
                         .map(|s| s.memory_enabled)
                         .unwrap_or(true);
                     let suffix = if mem_on {
@@ -1708,7 +1708,7 @@ impl CommandHandler {
         let enabled = self.service.get_enabled_sources();
         let targets = self.service.get_push_targets();
         let pending = self.service.store.count_pending_pushes().unwrap_or(0);
-        let chat_s = self.service.store.get_chat_settings().unwrap_or_default();
+        let chat_s = self.service.store.get_chat_settings_arc().unwrap_or_default();
         let active_p = self.service.store.get_active_provider().ok().flatten();
         let states = self.service.store.list_source_states().unwrap_or_default();
 
@@ -2352,7 +2352,7 @@ impl CommandHandler {
             && self
                 .service
                 .store
-                .get_chat_settings()
+                .get_chat_settings_arc()
                 .map(|s| s.typing_delay_enabled)
                 .unwrap_or(true);
         let mut sent_any_text = false;

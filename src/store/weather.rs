@@ -85,16 +85,13 @@ impl Store {
         &self,
         only_enabled: bool,
     ) -> StoreResult<Vec<WeatherSubscription>> {
-        let where_sql = if only_enabled {
-            "WHERE enabled = 1"
+        let sql = if only_enabled {
+            "SELECT * FROM weather_subscriptions WHERE enabled = 1 ORDER BY enabled DESC, updated_at DESC"
         } else {
-            ""
+            "SELECT * FROM weather_subscriptions ORDER BY enabled DESC, updated_at DESC"
         };
-        let sql = format!(
-            "SELECT * FROM weather_subscriptions {where_sql} ORDER BY enabled DESC, updated_at DESC"
-        );
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt
             .query_map([], row_to_weather_sub)?
             .collect::<Result<Vec<_>, _>>()?;

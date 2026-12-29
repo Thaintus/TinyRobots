@@ -29,7 +29,6 @@ use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tracing::{error, info, warn};
 
 use crate::assets::{get_asset, get_asset_etag};
-use crate::formatter::get_zone;
 use crate::models::parse_iso_utc;
 use crate::qq::webhook_bot::webhook_router;
 use crate::service::MonitorService;
@@ -434,7 +433,7 @@ pub fn create_web_app(service: Arc<MonitorService>, include_webhook: bool) -> Ro
     };
     let index_etag = get_asset_etag("index.html").unwrap_or_else(|| "W/\"0\"".to_string());
     let signing_key = derive_signing_key(&service.config.web.admin_password, &install_secret);
-    let tz = get_zone(&service.config.app.timezone);
+    let tz = service.tz;
 
     let state = WebState {
         service: Arc::clone(&service),

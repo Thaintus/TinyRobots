@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use rusqlite::{params, OptionalExtension, Row};
@@ -104,8 +105,9 @@ impl Store {
 
     pub fn list_providers(&self) -> StoreResult<Vec<LLMProvider>> {
         let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare("SELECT * FROM llm_providers ORDER BY is_active DESC, priority ASC, id ASC")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT * FROM llm_providers ORDER BY is_active DESC, priority ASC, id ASC",
+        )?;
         let rows = stmt
             .query_map([], row_to_provider)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -114,7 +116,7 @@ impl Store {
 
     pub fn list_failover_providers(&self, exclude_id: i64) -> StoreResult<Vec<LLMProvider>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT * FROM llm_providers WHERE id != ? AND fallback_enabled != 0 ORDER BY priority ASC, id ASC",
         )?;
         let rows = stmt
@@ -489,6 +491,8 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.invalidate_chat_settings_cache();
+        drop(conn);
         Ok(true)
     }
 
@@ -560,51 +564,74 @@ impl Store {
                 .unwrap_or_else(Utc::now),
         );
 
-        let where_sql = if provider_id.is_some() {
-            "provider_id = ?"
-        } else {
-            "provider_id IS NOT NULL"
+        let (sql, bind): (&'static str, Vec<rusqlite::types::Value>) = match provider_id {
+            Some(pid) => (
+                "
+                SELECT
+                    provider_id,
+                    model,
+                    COUNT(*) AS calls,
+                    SUM(prompt_tokens) AS p_tok,
+                    SUM(completion_tokens) AS c_tok,
+                    SUM(reasoning_tokens) AS r_tok,
+                    SUM(total_tokens) AS t_tok,
+                    SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today_calls,
+                    SUM(CASE WHEN created_at >= ?1 THEN prompt_tokens ELSE 0 END) AS today_p,
+                    SUM(CASE WHEN created_at >= ?1 THEN completion_tokens ELSE 0 END) AS today_c,
+                    SUM(CASE WHEN created_at >= ?1 THEN reasoning_tokens ELSE 0 END) AS today_r,
+                    SUM(CASE WHEN created_at >= ?1 THEN total_tokens ELSE 0 END) AS today_t,
+                    SUM(CASE WHEN created_at >= ?2 THEN 1 ELSE 0 END) AS month_calls,
+                    SUM(CASE WHEN created_at >= ?2 THEN prompt_tokens ELSE 0 END) AS month_p,
+                    SUM(CASE WHEN created_at >= ?2 THEN completion_tokens ELSE 0 END) AS month_c,
+                    SUM(CASE WHEN created_at >= ?2 THEN reasoning_tokens ELSE 0 END) AS month_r,
+                    SUM(CASE WHEN created_at >= ?2 THEN total_tokens ELSE 0 END) AS month_t,
+                    MAX(created_at) AS last_used_at
+                FROM llm_usage_logs
+                WHERE provider_id = ?3
+                GROUP BY provider_id, model
+                ORDER BY t_tok DESC, calls DESC
+                ",
+                vec![
+                    rusqlite::types::Value::Text(today_start_utc),
+                    rusqlite::types::Value::Text(month_start_utc),
+                    rusqlite::types::Value::Integer(pid),
+                ],
+            ),
+            None => (
+                "
+                SELECT
+                    provider_id,
+                    model,
+                    COUNT(*) AS calls,
+                    SUM(prompt_tokens) AS p_tok,
+                    SUM(completion_tokens) AS c_tok,
+                    SUM(reasoning_tokens) AS r_tok,
+                    SUM(total_tokens) AS t_tok,
+                    SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today_calls,
+                    SUM(CASE WHEN created_at >= ?1 THEN prompt_tokens ELSE 0 END) AS today_p,
+                    SUM(CASE WHEN created_at >= ?1 THEN completion_tokens ELSE 0 END) AS today_c,
+                    SUM(CASE WHEN created_at >= ?1 THEN reasoning_tokens ELSE 0 END) AS today_r,
+                    SUM(CASE WHEN created_at >= ?1 THEN total_tokens ELSE 0 END) AS today_t,
+                    SUM(CASE WHEN created_at >= ?2 THEN 1 ELSE 0 END) AS month_calls,
+                    SUM(CASE WHEN created_at >= ?2 THEN prompt_tokens ELSE 0 END) AS month_p,
+                    SUM(CASE WHEN created_at >= ?2 THEN completion_tokens ELSE 0 END) AS month_c,
+                    SUM(CASE WHEN created_at >= ?2 THEN reasoning_tokens ELSE 0 END) AS month_r,
+                    SUM(CASE WHEN created_at >= ?2 THEN total_tokens ELSE 0 END) AS month_t,
+                    MAX(created_at) AS last_used_at
+                FROM llm_usage_logs
+                WHERE provider_id IS NOT NULL
+                GROUP BY provider_id, model
+                ORDER BY t_tok DESC, calls DESC
+                ",
+                vec![
+                    rusqlite::types::Value::Text(today_start_utc),
+                    rusqlite::types::Value::Text(month_start_utc),
+                ],
+            ),
         };
-        let sql = format!(
-            "
-            SELECT
-                provider_id,
-                model,
-                COUNT(*) AS calls,
-                SUM(prompt_tokens) AS p_tok,
-                SUM(completion_tokens) AS c_tok,
-                SUM(reasoning_tokens) AS r_tok,
-                SUM(total_tokens) AS t_tok,
-                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_calls,
-                SUM(CASE WHEN created_at >= ? THEN prompt_tokens ELSE 0 END) AS today_p,
-                SUM(CASE WHEN created_at >= ? THEN completion_tokens ELSE 0 END) AS today_c,
-                SUM(CASE WHEN created_at >= ? THEN reasoning_tokens ELSE 0 END) AS today_r,
-                SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END) AS today_t,
-                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS month_calls,
-                SUM(CASE WHEN created_at >= ? THEN prompt_tokens ELSE 0 END) AS month_p,
-                SUM(CASE WHEN created_at >= ? THEN completion_tokens ELSE 0 END) AS month_c,
-                SUM(CASE WHEN created_at >= ? THEN reasoning_tokens ELSE 0 END) AS month_r,
-                SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END) AS month_t,
-                MAX(created_at) AS last_used_at
-            FROM llm_usage_logs
-            WHERE {where_sql}
-            GROUP BY provider_id, model
-            ORDER BY t_tok DESC, calls DESC
-            "
-        );
-        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(11);
-        for _ in 0..5 {
-            bind.push(rusqlite::types::Value::Text(today_start_utc.clone()));
-        }
-        for _ in 0..5 {
-            bind.push(rusqlite::types::Value::Text(month_start_utc.clone()));
-        }
-        if let Some(pid) = provider_id {
-            bind.push(rusqlite::types::Value::Integer(pid));
-        }
 
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let mut summary: HashMap<i64, ProviderUsageSummary> = HashMap::new();
         let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
             Ok((
@@ -738,8 +765,16 @@ impl Store {
 
     // -------------------- Chat Settings (singleton id=1) --------------------
 
-    pub fn get_chat_settings(&self) -> StoreResult<ChatSettings> {
+    /// Read-through cached singleton `ChatSettings` (`Arc` clone = 0 SQLite locks, 0 heap allocs).
+    /// Invalidated automatically by `save_chat_settings` and `delete_provider`.
+    pub fn get_chat_settings_arc(&self) -> StoreResult<Arc<ChatSettings>> {
+        if let Some(cached) = self.cached_chat_settings() {
+            return Ok(cached);
+        }
         let conn = self.lock_conn();
+        if let Some(cached) = self.cached_chat_settings() {
+            return Ok(cached);
+        }
         let mut stmt = conn.prepare_cached("SELECT * FROM chat_settings WHERE id = 1")?;
         let row = stmt
             .query_row([], |r| {
@@ -845,7 +880,14 @@ impl Store {
                 })
             })
             .optional()?;
-        Ok(row.unwrap_or_default())
+        drop(stmt);
+        let arc = self.set_chat_settings_cache(row.unwrap_or_default());
+        drop(conn);
+        Ok(arc)
+    }
+
+    pub fn get_chat_settings(&self) -> StoreResult<ChatSettings> {
+        Ok((*self.get_chat_settings_arc()?).clone())
     }
 
     pub fn save_chat_settings(&self, s: &ChatSettings) -> StoreResult<ChatSettings> {
@@ -868,7 +910,21 @@ impl Store {
         };
         let mem_pid = s.memory_provider_id.filter(|&id| id > 0);
         let emb_pid = s.embedding_provider_id.filter(|&id| id > 0);
-        let debounce = (s.debounce_seconds.clamp(0.0, 8.0) * 10.0).round() / 10.0;
+        let temperature = if s.temperature.is_finite() {
+            s.temperature.clamp(0.0, 2.0)
+        } else {
+            0.8
+        };
+        let timeout_seconds = if s.timeout_seconds.is_finite() {
+            s.timeout_seconds.clamp(5.0, 180.0)
+        } else {
+            60.0
+        };
+        let debounce = if s.debounce_seconds.is_finite() {
+            (s.debounce_seconds.clamp(0.0, 8.0) * 10.0).round() / 10.0
+        } else {
+            2.0
+        };
         let stt_model = {
             let t = s.stt_model.trim();
             if t.is_empty() {
@@ -893,9 +949,52 @@ impl Store {
                 truncate_chars(t, 64)
             }
         };
+        let normalized = ChatSettings {
+            enabled: s.enabled,
+            system_prompt: prompt,
+            temperature,
+            max_tokens: s.max_tokens.clamp(64, 16384),
+            history_turns: s.history_turns.clamp(0, 30),
+            timeout_seconds,
+            inject_reset_context: s.inject_reset_context,
+            human_mode: s.human_mode,
+            split_bubbles: s.split_bubbles,
+            memory_enabled: s.memory_enabled,
+            meme_enabled: s.meme_enabled,
+            meme_cooldown_turns: s.meme_cooldown_turns.clamp(0, 20),
+            meme_online_search: s.meme_online_search,
+            meme_auto_save_online: s.meme_auto_save_online,
+            memecub_api_key: truncate_chars(s.memecub_api_key.trim(), 256),
+            memory_provider_id: mem_pid,
+            memory_model: truncate_chars(s.memory_model.trim(), 180),
+            memory_batch_messages: s.memory_batch_messages.clamp(4, 50),
+            memory_idle_minutes: s.memory_idle_minutes.clamp(1, 180),
+            memory_recall_enabled: s.memory_recall_enabled,
+            memory_familiarity_enabled: s.memory_familiarity_enabled,
+            debounce_seconds: debounce,
+            daily_state_enabled: s.daily_state_enabled,
+            daily_user_limit: s.daily_user_limit.clamp(0, 2000),
+            daily_token_limit: s.daily_token_limit.clamp(0, 50_000_000),
+            image_gen_enabled: s.image_gen_enabled,
+            image_model: img_model,
+            daily_image_limit: s.daily_image_limit.clamp(0, 200),
+            failover_enabled: s.failover_enabled,
+            tool_calling_enabled: s.tool_calling_enabled,
+            typing_delay_enabled: s.typing_delay_enabled,
+            proactive_daily_limit: s.proactive_daily_limit.clamp(0, 50),
+            embedding_provider_id: emb_pid,
+            embedding_model: truncate_chars(s.embedding_model.trim(), 180),
+            night_reflection_enabled: s.night_reflection_enabled,
+            voice_stt_enabled: s.voice_stt_enabled,
+            stt_model,
+            voice_tts_enabled: s.voice_tts_enabled,
+            tts_model,
+            tts_voice,
+            updated_at: now,
+        };
 
         let conn = self.lock_conn();
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "
             INSERT INTO chat_settings (
                 id, enabled, system_prompt, temperature, max_tokens, history_turns,
@@ -955,52 +1054,54 @@ impl Store {
                 tts_voice = excluded.tts_voice,
                 updated_at = excluded.updated_at
             ",
-            params![
-                if s.enabled { 1 } else { 0 },
-                prompt,
-                s.temperature.clamp(0.0, 2.0),
-                s.max_tokens.clamp(64, 16384),
-                s.history_turns.clamp(0, 30),
-                s.timeout_seconds.clamp(5.0, 180.0),
-                if s.inject_reset_context { 1 } else { 0 },
-                if s.human_mode { 1 } else { 0 },
-                if s.split_bubbles { 1 } else { 0 },
-                if s.memory_enabled { 1 } else { 0 },
-                if s.meme_enabled { 1 } else { 0 },
-                s.meme_cooldown_turns.clamp(0, 20),
-                if s.meme_online_search { 1 } else { 0 },
-                if s.meme_auto_save_online { 1 } else { 0 },
-                truncate_chars(s.memecub_api_key.trim(), 256),
-                mem_pid,
-                truncate_chars(s.memory_model.trim(), 180),
-                s.memory_batch_messages.clamp(4, 50),
-                s.memory_idle_minutes.clamp(1, 180),
-                if s.memory_recall_enabled { 1 } else { 0 },
-                if s.memory_familiarity_enabled { 1 } else { 0 },
-                debounce,
-                if s.daily_state_enabled { 1 } else { 0 },
-                s.daily_user_limit.clamp(0, 2000),
-                s.daily_token_limit.clamp(0, 50_000_000),
-                if s.image_gen_enabled { 1 } else { 0 },
-                img_model,
-                s.daily_image_limit.clamp(0, 200),
-                if s.failover_enabled { 1 } else { 0 },
-                if s.tool_calling_enabled { 1 } else { 0 },
-                if s.typing_delay_enabled { 1 } else { 0 },
-                s.proactive_daily_limit.clamp(0, 50),
-                emb_pid,
-                truncate_chars(s.embedding_model.trim(), 180),
-                if s.night_reflection_enabled { 1 } else { 0 },
-                if s.voice_stt_enabled { 1 } else { 0 },
-                stt_model,
-                if s.voice_tts_enabled { 1 } else { 0 },
-                tts_model,
-                tts_voice,
-                now,
-            ],
         )?;
+        stmt.execute(params![
+            if normalized.enabled { 1 } else { 0 },
+            normalized.system_prompt,
+            normalized.temperature,
+            normalized.max_tokens,
+            normalized.history_turns,
+            normalized.timeout_seconds,
+            if normalized.inject_reset_context { 1 } else { 0 },
+            if normalized.human_mode { 1 } else { 0 },
+            if normalized.split_bubbles { 1 } else { 0 },
+            if normalized.memory_enabled { 1 } else { 0 },
+            if normalized.meme_enabled { 1 } else { 0 },
+            normalized.meme_cooldown_turns,
+            if normalized.meme_online_search { 1 } else { 0 },
+            if normalized.meme_auto_save_online { 1 } else { 0 },
+            normalized.memecub_api_key,
+            normalized.memory_provider_id,
+            normalized.memory_model,
+            normalized.memory_batch_messages,
+            normalized.memory_idle_minutes,
+            if normalized.memory_recall_enabled { 1 } else { 0 },
+            if normalized.memory_familiarity_enabled { 1 } else { 0 },
+            normalized.debounce_seconds,
+            if normalized.daily_state_enabled { 1 } else { 0 },
+            normalized.daily_user_limit,
+            normalized.daily_token_limit,
+            if normalized.image_gen_enabled { 1 } else { 0 },
+            normalized.image_model,
+            normalized.daily_image_limit,
+            if normalized.failover_enabled { 1 } else { 0 },
+            if normalized.tool_calling_enabled { 1 } else { 0 },
+            if normalized.typing_delay_enabled { 1 } else { 0 },
+            normalized.proactive_daily_limit,
+            normalized.embedding_provider_id,
+            normalized.embedding_model,
+            if normalized.night_reflection_enabled { 1 } else { 0 },
+            if normalized.voice_stt_enabled { 1 } else { 0 },
+            normalized.stt_model,
+            if normalized.voice_tts_enabled { 1 } else { 0 },
+            normalized.tts_model,
+            normalized.tts_voice,
+            normalized.updated_at,
+        ])?;
+        drop(stmt);
+        let arc = self.set_chat_settings_cache(normalized);
         drop(conn);
-        self.get_chat_settings()
+        Ok((*arc).clone())
     }
 
     pub fn update_meme_remote_config(
