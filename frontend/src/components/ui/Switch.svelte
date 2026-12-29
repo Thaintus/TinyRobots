@@ -29,12 +29,13 @@
   aria-label={label || '切换开关'}
   {disabled}
   onclick={toggle}
-  class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
-  style="background-color: {checked ? 'var(--accent)' : 'var(--switch-off-bg)'}; border-color: {checked ? 'var(--accent-border)' : 'var(--switch-off-border)'};"
+  class="relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 ease-out disabled:cursor-not-allowed disabled:opacity-45"
+  style="background-color: {checked ? 'var(--accent)' : 'var(--switch-off-bg)'};"
 >
   <span
-    class="inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-150 {checked
+    class="inline-block h-[18px] w-[18px] rounded-full bg-white transition-transform duration-200 {checked
       ? 'translate-x-[18px]'
-      : 'translate-x-[3px]'}"
+      : 'translate-x-[2px]'}"
+    style="box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24), 0 0.5px 1px rgba(0, 0, 0, 0.12); transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);"
   ></span>
 </button>

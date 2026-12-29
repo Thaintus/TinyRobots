@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  let selectSeq = 0;
+</script>
+
 <script lang="ts">
   export interface SelectOption {
     value: string;
@@ -10,6 +14,8 @@
     placeholder = '请选择',
     size = 'md',
     disabled = false,
+    ariaLabel,
+    ariaLabelledby,
     onchange,
   }: {
     options: SelectOption[];
@@ -17,10 +23,16 @@
     placeholder?: string;
     size?: 'sm' | 'md';
     disabled?: boolean;
+    ariaLabel?: string;
+    ariaLabelledby?: string;
     onchange?: (next: string) => void;
   } = $props();
 
+  const uid = `csel-${++selectSeq}`;
+  const listboxId = `${uid}-list`;
+
   let open = $state(false);
+  let highlightedIdx = $state(-1);
   let rootEl = $state<HTMLDivElement | null>(null);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -28,6 +40,11 @@
 
   const selectedLabel = $derived(
     options.find((o) => o.value === value)?.label ?? placeholder
+  );
+  const activeOptionId = $derived(
+    open && highlightedIdx >= 0 && highlightedIdx < options.length
+      ? `${uid}-opt-${highlightedIdx}`
+      : undefined
   );
 
   function computeMenuPosition() {
@@ -52,11 +69,17 @@
     }
   }
 
+  function openMenu() {
+    computeMenuPosition();
+    const cur = options.findIndex((o) => o.value === value);
+    highlightedIdx = cur >= 0 ? cur : 0;
+    open = true;
+  }
+
   function toggleOpen() {
     if (disabled) return;
     if (!open) {
-      computeMenuPosition();
-      open = true;
+      openMenu();
     } else {
       open = false;
     }
@@ -69,6 +92,7 @@
     } else {
       value = val;
     }
+    triggerEl?.focus();
   }
 
   function handleTriggerKeyDown(ev: KeyboardEvent) {
@@ -76,14 +100,25 @@
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       ev.preventDefault();
       if (!open) {
-        computeMenuPosition();
-        open = true;
+        openMenu();
       } else if (options.length > 0) {
-        const cur = options.findIndex((o) => o.value === value);
         const delta = ev.key === 'ArrowDown' ? 1 : -1;
-        const nextIdx = cur === -1 ? 0 : (cur + delta + options.length) % options.length;
-        choose(options[nextIdx].value);
+        const base = highlightedIdx < 0 ? 0 : highlightedIdx;
+        highlightedIdx = (base + delta + options.length) % options.length;
       }
+    } else if (ev.key === 'Home' && open && options.length > 0) {
+      ev.preventDefault();
+      highlightedIdx = 0;
+    } else if (ev.key === 'End' && open && options.length > 0) {
+      ev.preventDefault();
+      highlightedIdx = options.length - 1;
+    } else if (ev.key === 'Enter' || ev.key === ' ') {
+      if (open && highlightedIdx >= 0 && highlightedIdx < options.length) {
+        ev.preventDefault();
+        choose(options[highlightedIdx].value);
+      }
+    } else if (ev.key === 'Tab' && open) {
+      open = false;
     }
   }
 
@@ -123,14 +158,19 @@
   <button
     bind:this={triggerEl}
     type="button"
+    role="combobox"
     {disabled}
     aria-haspopup="listbox"
     aria-expanded={open}
+    aria-controls={open ? listboxId : undefined}
+    aria-activedescendant={activeOptionId}
+    aria-label={ariaLabel}
+    aria-labelledby={ariaLabelledby}
     onclick={toggleOpen}
     onkeydown={handleTriggerKeyDown}
     class="ui-input flex w-full cursor-pointer items-center justify-between gap-2 text-left {size === 'sm'
       ? 'px-2.5 py-1 text-xs'
-      : 'px-3 py-2 text-sm'}"
+      : 'px-3 py-1.5 text-sm'}"
   >
     <span class="truncate">{selectedLabel}</span>
     <svg
@@ -152,22 +192,30 @@
   {#if open}
     <div
       bind:this={menuEl}
+      id={listboxId}
       role="listbox"
-      class="fixed z-[70] overflow-y-auto rounded-xl border border-[var(--border-default)] bg-[var(--bg-elevated)] p-1 backdrop-blur-md"
+      aria-label={ariaLabel}
+      class="fixed z-[70] overflow-y-auto rounded-xl bg-[var(--bg-elevated)] p-1"
       style="top: {menuPos.top}px; left: {menuPos.left}px; width: {menuPos.width}px; max-height: {menuPos.maxHeight}px; box-shadow: var(--shadow-float);"
     >
-      {#each options as opt (opt.value)}
+      {#each options as opt, idx (opt.value)}
         {@const selected = opt.value === value}
+        {@const active = idx === highlightedIdx}
         <button
+          id={`${uid}-opt-${idx}`}
           type="button"
           role="option"
+          tabindex="-1"
           aria-selected={selected}
+          onmouseenter={() => (highlightedIdx = idx)}
           onclick={() => choose(opt.value)}
-          class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 {size === 'sm'
+          class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-100 {size === 'sm'
             ? 'text-xs'
             : 'text-sm'} {selected
             ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent-text)]'
-            : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
+            : active
+              ? 'bg-[var(--bg-hover)] text-[var(--text-primary)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
         >
           <span class="truncate">{opt.label}</span>
           {#if selected}

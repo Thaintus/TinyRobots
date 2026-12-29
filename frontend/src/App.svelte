@@ -7,6 +7,7 @@
   import MonitorTab from './components/MonitorTab.svelte';
   import ThemeToggle from './components/ui/ThemeToggle.svelte';
   import ToastStack from './components/ui/ToastStack.svelte';
+  import ConfirmDialog from './components/ui/ConfirmDialog.svelte';
   import {
     fetchAuthMe,
     fetchChatSettings,
@@ -57,6 +58,19 @@
     if (!visitedTabs[id]) {
       visitedTabs = { ...visitedTabs, [id]: true };
     }
+  }
+
+  function handleTabKeyDown(ev: KeyboardEvent, idx: number) {
+    let nextIdx = -1;
+    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = tabs.length - 1;
+    if (nextIdx === -1) return;
+    ev.preventDefault();
+    const target = tabs[nextIdx];
+    selectTab(target.id);
+    document.getElementById(`console-tab-${target.id}`)?.focus();
   }
 
   let presets = $state<ProviderPreset[]>([]);
@@ -330,25 +344,16 @@
 {/snippet}
 
 {#if authChecking}
-  <div class="mx-auto max-w-7xl space-y-4 px-4 pt-6">
-    <div class="ui-panel flex items-center justify-between px-4 py-3">
-      <div class="flex items-center gap-3">
-        <div class="h-8 w-8 animate-pulse rounded-xl bg-[var(--bg-recessed)]"></div>
-        <div class="space-y-1.5">
-          <div class="h-3.5 w-36 animate-pulse rounded bg-[var(--bg-recessed)]"></div>
-          <div class="h-2.5 w-48 animate-pulse rounded bg-[var(--bg-recessed)]"></div>
-        </div>
+  <div class="mx-auto max-w-7xl space-y-3 px-4 pt-5">
+    <div class="ui-panel flex items-center justify-between px-4 py-2.5">
+      <div class="flex items-center gap-2.5">
+        <div class="h-7 w-7 animate-pulse rounded-lg bg-[var(--bg-recessed)]"></div>
+        <div class="h-3.5 w-32 animate-pulse rounded bg-[var(--bg-recessed)]"></div>
       </div>
-      <div class="h-7 w-28 animate-pulse rounded-lg bg-[var(--bg-recessed)]"></div>
+      <div class="h-7 w-64 animate-pulse rounded-lg bg-[var(--bg-recessed)]"></div>
+      <div class="h-7 w-24 animate-pulse rounded-lg bg-[var(--bg-recessed)]"></div>
     </div>
-    <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
-      {#each [1, 2, 3, 4] as k (k)}
-        <div class="ui-panel h-16 animate-pulse p-3">
-          <div class="h-2.5 w-20 rounded bg-[var(--bg-recessed)]"></div>
-          <div class="mt-2.5 h-4 w-28 rounded bg-[var(--bg-recessed)]"></div>
-        </div>
-      {/each}
-    </div>
+    <div class="ui-panel h-10 animate-pulse px-4"></div>
   </div>
 {:else if !authenticated}
   <LoginView
@@ -361,49 +366,48 @@
   />
 {:else}
   <div class="min-h-screen pb-8">
-    <!-- Topbar -->
+    <!-- Frosted Apple Topbar -->
     <header
-      class="sticky top-0 z-30 border-b border-[var(--border-subtle)] backdrop-blur-md"
+      class="sticky top-0 z-30 border-b border-[var(--border-subtle)] backdrop-blur-xl backdrop-saturate-150"
       style="background-color: var(--bg-topbar);"
     >
-      <div class="mx-auto max-w-7xl px-4 py-2.5">
-        <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <div class="mx-auto max-w-7xl px-4 py-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <!-- Brand -->
           <div class="flex items-center gap-2.5">
-            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]">
-              <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <div class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <rect x="4" y="6" width="16" height="12" rx="3" />
                 <circle cx="9.5" cy="11.5" r="1.2" fill="currentColor" />
                 <circle cx="14.5" cy="11.5" r="1.2" fill="currentColor" />
                 <path d="M9 15h6M12 6V3" stroke-linecap="round" />
               </svg>
             </div>
-            <div>
-              <h1 class="text-sm font-semibold leading-tight tracking-[-0.015em] text-[var(--text-primary)]">
-                坤坤 · QQ 机器人控制台
+            <div class="min-w-0">
+              <h1 class="text-[13px] font-semibold leading-tight tracking-[-0.015em] text-[var(--text-primary)]">
+                坤坤 · 控制台
               </h1>
-              <p class="hidden text-[11px] text-[var(--text-muted)] sm:block">
-                Codex / Antigravity 重置监控 &amp; AI 长期记忆聊天
+              <p class="hidden text-[11px] leading-tight text-[var(--text-muted)] xl:block">
+                重置监控 &amp; AI 记忆聊天
               </p>
             </div>
           </div>
 
-          <!-- Segmented Tab Navigation -->
+          <!-- macOS Segmented Navigation -->
           <nav aria-label="控制台面板切换" class="order-3 w-full lg:order-2 lg:w-auto">
-            <div
-              class="flex flex-wrap gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-1"
-              role="tablist"
-            >
-              {#each tabs as tab (tab.id)}
+            <div class="ui-segment flex w-full flex-wrap lg:w-auto" role="tablist">
+              {#each tabs as tab, idx (tab.id)}
                 {@const isActive = activeTab === tab.id}
                 <button
+                  id={`console-tab-${tab.id}`}
                   type="button"
                   role="tab"
+                  tabindex={isActive ? 0 : -1}
                   aria-selected={isActive}
+                  aria-controls={`console-panel-${tab.id}`}
                   onclick={() => selectTab(tab.id)}
-                  class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all duration-150 {isActive
-                    ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs ring-1 ring-[var(--accent-border)]'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'}"
+                  onkeydown={(e) => handleTabKeyDown(e, idx)}
+                  class="ui-segment-item flex-1 px-2.5 py-1 text-xs lg:flex-none"
                 >
                   {@render tabIcon(tab.id)}
                   <span>{tab.label}</span>
@@ -413,11 +417,11 @@
           </nav>
 
           <!-- Right Utility Controls -->
-          <div class="order-2 flex items-center gap-2 lg:order-3">
+          <div class="order-2 flex items-center gap-1.5 lg:order-3">
             {#if overview}
               {@const isDegraded = overview.qq_dry_run || !overview.qq_has_credentials}
               <span
-                class="ui-badge rounded-full px-2.5 py-1 text-[11px] {isDegraded
+                class="ui-badge rounded-full px-2 py-0.5 text-[11px] {isDegraded
                   ? 'ui-badge-amber'
                   : 'ui-badge-emerald'}"
               >
@@ -426,12 +430,11 @@
                   style="background-color: {isDegraded ? 'var(--tone-amber-text)' : 'var(--accent-text)'};"
                 ></span>
                 <span>
-                  {overview.qq_mode === 'websocket' ? 'WebSocket' : overview.qq_mode}
                   {!overview.qq_has_credentials
-                    ? ' (未配凭据)'
+                    ? '未配凭据'
                     : overview.qq_dry_run
-                      ? ' (Dry-Run)'
-                      : ' 在线'}
+                      ? '演练模式'
+                      : 'QQ 在线'}
                 </span>
               </span>
             {/if}
@@ -443,7 +446,8 @@
               disabled={refreshing}
               onclick={refreshAll}
               title="刷新控制台数据"
-              class="ui-btn-secondary px-2.5 py-1.5 text-xs"
+              aria-label="刷新控制台数据"
+              class="ui-btn-secondary px-2 py-1 text-xs"
             >
               <svg
                 class="h-3.5 w-3.5 {refreshing ? 'animate-spin' : ''}"
@@ -464,7 +468,7 @@
             <button
               type="button"
               onclick={handleLogout}
-              class="ui-btn-ghost border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs"
+              class="ui-btn-ghost px-2 py-1 text-xs"
             >
               退出
             </button>
@@ -473,86 +477,85 @@
       </div>
     </header>
 
-    <main class="mx-auto max-w-7xl space-y-4 px-4 pt-4">
-      <!-- Compact 4-Card KPI Ribbon -->
-      <section class="grid grid-cols-2 gap-3 md:grid-cols-4" aria-label="运行状态概览">
+    <main class="mx-auto max-w-7xl space-y-3.5 px-4 pt-3.5">
+      <!-- Sleek Single-Line Apple Status Bar -->
+      <section
+        aria-label="运行状态概览"
+        class="ui-panel grid grid-cols-2 overflow-hidden text-xs lg:flex lg:items-center lg:divide-x lg:divide-[var(--border-subtle)]"
+      >
         <button
           type="button"
           onclick={() => selectTab('providers')}
-          class="ui-panel group cursor-pointer px-3.5 py-2.5 text-left transition-colors duration-150 hover:border-[var(--accent-border)]"
+          class="group flex min-w-0 cursor-pointer items-center gap-2 px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] lg:shrink-0"
         >
-          <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-            <span>当前对话模型</span>
-            <span class="truncate text-[10px] text-[var(--text-faint)] transition-colors group-hover:text-[var(--accent-text)]">
-              {activeProvider ? `${activeProvider.name} · ${activeProvider.effective_thinking}` : '去配置'}
-            </span>
-          </div>
-          <div class="mt-1 truncate font-mono text-sm font-semibold text-[var(--accent-text)]">
+          <span class="shrink-0 text-[11px] text-[var(--text-muted)]">模型</span>
+          <span class="truncate font-mono font-semibold text-[var(--accent-text)]">
             {activeProvider ? activeProvider.model : '未配置'}
-          </div>
+          </span>
+          {#if activeProvider}
+            <span class="hidden shrink-0 text-[11px] text-[var(--text-faint)] sm:inline">
+              {activeProvider.name}{activeProvider.effective_thinking !== 'off' ? ` · ${activeProvider.effective_thinking}` : ''}
+            </span>
+          {/if}
         </button>
 
-        <div class="ui-panel px-3.5 py-2.5">
-          <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-            <span>今日 Token</span>
-            <span class="truncate text-[10px] text-[var(--text-faint)]">
-              {todayUsage.requests} 次 · {todayUsage.user_turns} 轮
-            </span>
-          </div>
-          <div class="mt-1 text-sm font-semibold text-[var(--text-primary)]">
+        <div class="flex min-w-0 items-center gap-2 border-l border-[var(--border-subtle)] px-3.5 py-2 lg:shrink-0 lg:border-l-0">
+          <span class="shrink-0 text-[11px] text-[var(--text-muted)]">今日</span>
+          <span class="font-semibold text-[var(--text-primary)]">
             {formatCompactTokens(todayUsage.tokens)}
-          </div>
+          </span>
+          <span class="truncate text-[11px] text-[var(--text-faint)]">
+            {todayUsage.requests}次 · {todayUsage.user_turns}轮
+          </span>
         </div>
 
         <button
           type="button"
           onclick={() => selectTab('monitor')}
-          class="ui-panel group cursor-pointer px-3.5 py-2.5 text-left transition-colors duration-150 hover:border-[var(--tone-sky-border)]"
+          class="group flex min-w-0 cursor-pointer items-center gap-2 border-t border-[var(--border-subtle)] px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] lg:shrink-0 lg:border-t-0"
         >
-          <div class="flex items-center justify-between gap-1.5 text-[11px] text-[var(--text-muted)]">
-            <span>监控 / 订阅</span>
-            {#if failingSourcesCount > 0}
-              <span class="ui-badge ui-badge-rose px-1.5 py-0.5 text-[10px]">
-                {failingSourcesCount} 异常
-              </span>
-            {:else}
-              <span class="truncate text-[10px] text-[var(--text-faint)]">
-                {overview?.targets.length ?? 0} 目标 · {overview?.weather_subscriptions.length ?? 0} 天气
-              </span>
-            {/if}
-          </div>
-          <div class="mt-1 text-sm font-semibold text-[var(--tone-sky-text)]">
-            {enabledSourcesCount} / {overview?.sources.length ?? 0} 源启用
-          </div>
+          <span class="shrink-0 text-[11px] text-[var(--text-muted)]">监控</span>
+          <span class="font-semibold text-[var(--text-primary)]">
+            {enabledSourcesCount}/{overview?.sources.length ?? 0}
+          </span>
+          {#if failingSourcesCount > 0}
+            <span class="ui-badge ui-badge-rose px-1.5 py-0.5 text-[11px]">
+              {failingSourcesCount} 异常
+            </span>
+          {:else}
+            <span class="hidden truncate text-[11px] text-[var(--text-faint)] sm:inline">
+              {overview?.weather_subscriptions.length ?? 0} 天气
+            </span>
+          {/if}
         </button>
 
         <button
           type="button"
           onclick={() => selectTab('chat')}
           title={dailyState.text || '（今日状态未生成）'}
-          class="ui-panel group cursor-pointer px-3.5 py-2.5 text-left transition-colors duration-150 hover:border-[var(--accent-border)]"
+          class="group flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-l border-t border-[var(--border-subtle)] px-3.5 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] lg:border-l-0 lg:border-t-0"
         >
-          <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-            <span>今日小状态</span>
-            <span class="inline-flex items-center gap-0.5 text-[10px] text-[var(--text-faint)] transition-colors group-hover:text-[var(--accent-text)]">
-              <span>调整</span>
-              <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                <path
-                  fill-rule="evenodd"
-                  d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
-                  clip-rule="evenodd"
-                />
-              </svg>
-            </span>
-          </div>
-          <div class="mt-1 truncate text-xs leading-snug text-[var(--text-secondary)]">
+          <span class="shrink-0 text-[11px] text-[var(--text-muted)]">今日状态</span>
+          <span class="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
             {dailyState.text || '（今日状态未生成）'}
-          </div>
+          </span>
+          <svg class="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--text-primary)]" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path
+              fill-rule="evenodd"
+              d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+              clip-rule="evenodd"
+            />
+          </svg>
         </button>
       </section>
 
       <!-- Lazy-mounted, retained Tab Panels -->
-      <div class:hidden={activeTab !== 'providers'}>
+      <div
+        id="console-panel-providers"
+        role="tabpanel"
+        aria-labelledby="console-tab-providers"
+        class:hidden={activeTab !== 'providers'}
+      >
         <ProvidersTab
           {presets}
           {providers}
@@ -564,9 +567,15 @@
       </div>
 
       {#if visitedTabs.chat}
-        <div class:hidden={activeTab !== 'chat'}>
+        <div
+          id="console-panel-chat"
+          role="tabpanel"
+          aria-labelledby="console-tab-chat"
+          class:hidden={activeTab !== 'chat'}
+        >
           {#if chatSettings}
             <ChatSettingsTab
+              active={activeTab === 'chat'}
               settings={chatSettings}
               {dailyState}
               {todayUsage}
@@ -598,7 +607,12 @@
       {/if}
 
       {#if visitedTabs.history}
-        <div class:hidden={activeTab !== 'history'}>
+        <div
+          id="console-panel-history"
+          role="tabpanel"
+          aria-labelledby="console-tab-history"
+          class:hidden={activeTab !== 'history'}
+        >
           <HistoryTab
             active={activeTab === 'history'}
             {historyVersion}
@@ -608,7 +622,12 @@
       {/if}
 
       {#if visitedTabs.memes}
-        <div class:hidden={activeTab !== 'memes'}>
+        <div
+          id="console-panel-memes"
+          role="tabpanel"
+          aria-labelledby="console-tab-memes"
+          class:hidden={activeTab !== 'memes'}
+        >
           {#if chatSettings}
             <MemesTab
               settings={chatSettings}
@@ -634,7 +653,12 @@
       {/if}
 
       {#if visitedTabs.monitor}
-        <div class:hidden={activeTab !== 'monitor'}>
+        <div
+          id="console-panel-monitor"
+          role="tabpanel"
+          aria-labelledby="console-tab-monitor"
+          class:hidden={activeTab !== 'monitor'}
+        >
           {#if overview}
             <MonitorTab
               {overview}
@@ -663,3 +687,4 @@
 {/if}
 
 <ToastStack />
+<ConfirmDialog />

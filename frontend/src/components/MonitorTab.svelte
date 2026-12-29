@@ -19,6 +19,7 @@
     updateMonitorSource,
     updateWeatherSub,
   } from '../lib/api';
+  import { confirmDialog } from '../lib/confirm.svelte';
   import { formatBytes, safeExternalUrl, shortId } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type {
@@ -47,6 +48,42 @@
       .trim();
   }
 
+  function eventStatusLabel(st: string): string {
+    switch (st) {
+      case 'sent':
+        return '已推送';
+      case 'pending':
+        return '待推送';
+      case 'seeded':
+        return '历史基线';
+      case 'suppressed':
+        return '已去重';
+      case 'failed':
+        return '失败';
+      default:
+        return st;
+    }
+  }
+
+  function sourceTypeLabel(t: string): string {
+    switch (t) {
+      case 'rss':
+        return 'RSS';
+      case 'json_api':
+        return 'JSON 接口';
+      case 'v2ex':
+        return 'V2EX';
+      case 'aihot':
+        return 'AIHOT';
+      case 'resetbeacon':
+        return 'Reset Beacon';
+      case 'antigravity_resets':
+        return 'Antigravity 专源';
+      default:
+        return t;
+    }
+  }
+
   let checking = $state(false);
   let pushing = $state(false);
   let testingSourceName = $state<string | null>(null);
@@ -70,6 +107,23 @@
   let remSpec = $state('');
   let remSaving = $state(false);
   let backupCreating = $state(false);
+
+  const remTargetOptions = $derived([
+    ...overview.targets.map((t) => ({
+      value: `${t.target_type}:${t.target_id}`,
+      label: `${t.label || shortId(t.target_id)} (${t.target_type})`,
+    })),
+    { value: '__custom__', label: '手动输入会话 ID…' },
+  ]);
+  let remSelectedTarget = $state('');
+  const effectiveRemSession = $derived(
+    remSelectedTarget && remSelectedTarget !== '__custom__'
+      ? remSelectedTarget
+      : remSession.trim() ||
+          (overview.targets[0]
+            ? `${overview.targets[0].target_type}:${overview.targets[0].target_id}`
+            : '')
+  );
 
   function openNewCustomSource() {
     editingCustomSrcName = null;
@@ -123,7 +177,13 @@
   }
 
   async function handleDeleteCustomSource(s: MonitorSource) {
-    if (!confirm(`确定删除自定义监控源「${s.label} (${s.name})」吗？`)) return;
+    const ok = await confirmDialog.ask({
+      title: `删除自定义源「${s.label}」`,
+      message: `将永久移除数据源 ${s.name}，不再轮询抓取。`,
+      confirmLabel: '删除',
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await deleteMonitorSource(s.name);
       toast.success(`已删除数据源 ${s.name}`);
@@ -159,11 +219,9 @@
 
   async function handleCreateReminder(ev: SubmitEvent) {
     ev.preventDefault();
-    const sk =
-      remSession.trim() ||
-      (overview.targets[0] ? `${overview.targets[0].target_type}:${overview.targets[0].target_id}` : '');
+    const sk = effectiveRemSession;
     if (!sk) {
-      toast.error('请先填写目标会话标识（如 c2c:xxx）或至少有一个已订阅推送对象');
+      toast.error('请先选择推送对象或手动填写会话标识');
       return;
     }
     if (!remSpec.trim()) return;
@@ -187,14 +245,21 @@
     }
   }
 
-  async function handleDeleteReminder(id: number) {
+  async function handleDeleteReminder(r: { id: number; content: string }) {
+    const ok = await confirmDialog.ask({
+      title: '删除定时提醒',
+      message: `确定取消提醒「${r.content}」吗？`,
+      confirmLabel: '删除',
+      destructive: true,
+    });
+    if (!ok) return;
     try {
-      await deleteReminder(id);
-      toast.success(`已删除提醒 #${id}`);
+      await deleteReminder(r.id);
+      toast.success(`已删除提醒 #${r.id}`);
       if (onoverviewPatched) {
         onoverviewPatched((cur) => ({
           ...cur,
-          reminders: (cur.reminders ?? []).filter((r) => r.id !== id),
+          reminders: (cur.reminders ?? []).filter((x) => x.id !== r.id),
         }));
       } else {
         await onrefresh();
@@ -605,6 +670,19 @@
     void persistSourceOrder([], true);
   }
 
+  function handleMoveSource(name: string, delta: -1 | 1) {
+    if (orderSaving || draggingName !== null) return;
+    const names = displayedSources.map((s) => s.name);
+    const idx = names.indexOf(name);
+    const targetIdx = idx + delta;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= names.length) return;
+    const next = [...names];
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved);
+    pendingOrder = next;
+    void persistSourceOrder(next, false);
+  }
+
   $effect(() => {
     return () => {
       teardownDragSession();
@@ -801,7 +879,13 @@
   }
 
   async function handleDeleteWeather(w: WeatherSubItem) {
-    if (!confirm(`确定删除 ${w.label || shortId(w.target_id)} 的天气订阅吗？`)) return;
+    const ok = await confirmDialog.ask({
+      title: `删除天气订阅`,
+      message: `确定移除「${w.label || shortId(w.target_id)}」的 ${w.location_name} 天气提醒吗？`,
+      confirmLabel: '删除',
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await deleteWeatherSub(w.session_key);
       toast.success('已删除天气订阅');
@@ -821,36 +905,36 @@
   }
 </script>
 
-{#snippet sourceCardBody(s: MonitorSource, isOverlay: boolean)}
+{#snippet sourceCardBody(s: MonitorSource, isOverlay: boolean, idx: number)}
   <div>
     <div class="flex items-start justify-between gap-2">
       <div class="min-w-0">
         <div class="flex items-center gap-1.5">
           <span class="truncate font-semibold text-[var(--text-primary)]">{s.label}</span>
           <span
-            class="ui-badge shrink-0 px-1.5 py-0.5 text-[10px] {s.tier === 'official'
+            class="ui-badge shrink-0 px-1.5 py-0.5 text-[11px] {s.tier === 'official'
               ? 'ui-badge-emerald'
               : 'ui-badge-sky'}"
           >
             {s.tier === 'official' ? '权威' : '社区'}
           </span>
           {#if s.is_custom}
-            <span class="ui-badge ui-badge-violet shrink-0 px-1.5 py-0.5 text-[10px]">自定义</span>
+            <span class="ui-badge ui-badge-violet shrink-0 px-1.5 py-0.5 text-[11px]">自定义</span>
           {/if}
         </div>
-        <div class="mt-0.5 font-mono text-[10px] text-[var(--text-faint)]">
-          {s.name} · {s.type} · 每 {s.interval_seconds}s
+        <div class="mt-0.5 text-[11px] text-[var(--text-faint)]">
+          {sourceTypeLabel(s.type)} · 每 {s.interval_seconds} 秒
         </div>
       </div>
       {#if isOverlay}
         <span
-          class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border"
-          style="background-color: {s.enabled ? 'var(--accent)' : 'var(--switch-off-bg)'}; border-color: {s.enabled ? 'var(--accent-border)' : 'var(--switch-off-border)'};"
+          class="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full"
+          style="background-color: {s.enabled ? 'var(--accent)' : 'var(--switch-off-bg)'};"
         >
           <span
-            class="inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm {s.enabled
+            class="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm {s.enabled
               ? 'translate-x-[18px]'
-              : 'translate-x-[3px]'}"
+              : 'translate-x-[2px]'}"
           ></span>
         </span>
       {:else}
@@ -869,9 +953,9 @@
         抓取 {s.last_raw_count} 条 · 累计命中 {s.total_seen} · {s.last_duration_ms}ms
       </div>
       {#if s.last_error}
-        <div class="mt-1.5 rounded-md border border-[var(--tone-rose-border)] bg-[var(--tone-rose-bg)] px-2 py-1 text-[var(--tone-rose-text)] break-words">
+        <div class="mt-1.5 rounded-lg bg-[var(--tone-rose-bg)] px-2.5 py-1.5 text-[var(--tone-rose-text)] break-words">
           {#if s.last_error.includes('Schema')}
-            <span class="ui-badge ui-badge-amber mr-1 px-1 py-0.5 text-[10px] font-semibold">Schema 异常</span>
+            <span class="ui-badge ui-badge-amber mr-1 px-1 py-0.5 text-[11px] font-semibold">Schema 异常</span>
           {/if}
           异常({s.consecutive_errors}): {s.last_error}
         </div>
@@ -879,30 +963,61 @@
     </div>
   </div>
 
-  <div class="mt-2.5 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
-    <span
-      class="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-[var(--text-faint)]"
-      title="长按卡片可拖拽调整顺序"
-    >
-      <svg
-        class="h-3 w-3 shrink-0 opacity-60 transition-opacity group-hover:opacity-100"
-        viewBox="0 0 12 12"
-        fill="currentColor"
-        aria-hidden="true"
+  <div class="mt-2.5 flex items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+    <div class="flex min-w-0 items-center gap-1">
+      <span
+        class="inline-flex min-w-0 items-center gap-1 text-[11px] text-[var(--text-faint)]"
+        title="长按卡片可拖拽调整顺序"
       >
-        <circle cx="3.5" cy="2.5" r="1" />
-        <circle cx="8.5" cy="2.5" r="1" />
-        <circle cx="3.5" cy="6" r="1" />
-        <circle cx="8.5" cy="6" r="1" />
-        <circle cx="3.5" cy="9.5" r="1" />
-        <circle cx="8.5" cy="9.5" r="1" />
-      </svg>
-      <span class="truncate">{s.overridden ? '已手动覆盖' : '默认配置'}</span>
-    </span>
+        <svg
+          class="h-3 w-3 shrink-0 opacity-60 transition-opacity group-hover:opacity-100"
+          viewBox="0 0 12 12"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <circle cx="3.5" cy="2.5" r="1" />
+          <circle cx="8.5" cy="2.5" r="1" />
+          <circle cx="3.5" cy="6" r="1" />
+          <circle cx="8.5" cy="6" r="1" />
+          <circle cx="3.5" cy="9.5" r="1" />
+          <circle cx="8.5" cy="9.5" r="1" />
+        </svg>
+        <span class="truncate">{s.overridden ? '已覆盖' : '默认'}</span>
+      </span>
+      {#if !isOverlay && displayedSources.length > 1}
+        <div class="ml-0.5 inline-flex items-center" data-no-drag>
+          <button
+            type="button"
+            disabled={orderSaving || idx <= 0}
+            onclick={() => handleMoveSource(s.name, -1)}
+            aria-label={`前移 ${s.label}`}
+            title="前移一位"
+            class="ui-btn-ghost p-1 disabled:opacity-25"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M14.77 12.79a.75.75 0 01-1.06-.02L10 8.832 6.29 12.77a.75.75 0 11-1.08-1.04l4.25-4.5a.75.75 0 011.08 0l4.25 4.5a.75.75 0 01-.02 1.06z" clip-rule="evenodd" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            disabled={orderSaving || idx >= displayedSources.length - 1}
+            onclick={() => handleMoveSource(s.name, 1)}
+            aria-label={`后移 ${s.label}`}
+            title="后移一位"
+            class="ui-btn-ghost p-1 disabled:opacity-25"
+          >
+            <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd" />
+            </svg>
+          </button>
+        </div>
+      {/if}
+    </div>
+
     {#if isOverlay}
-      <span class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]">单源测试</span>
+      <span class="ui-btn-secondary px-2 py-0.5 text-[11px]">单源测试</span>
     {:else}
-      <div class="flex items-center gap-1">
+      <div class="flex shrink-0 items-center gap-1">
         {#if s.is_custom}
           <button
             type="button"
@@ -916,14 +1031,14 @@
             onclick={() => handleDeleteCustomSource(s)}
             class="ui-btn-danger px-2 py-0.5 text-[11px]"
           >
-            删
+            删除
           </button>
         {/if}
         <button
           type="button"
           disabled={testingSourceName === s.name}
           onclick={() => handleTestSource(s.name)}
-          class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]"
+          class="ui-btn-secondary px-2 py-0.5 text-[11px]"
         >
           {testingSourceName === s.name ? '探测中…' : '单源测试'}
         </button>
@@ -942,22 +1057,22 @@
             监控运行状态与推送目标
           </h2>
           <span class="ui-badge ui-badge-emerald rounded-full px-2 py-0.5 text-[11px]">
-            模式：{overview.qq_mode}
+            通道：{overview.qq_mode === 'websocket' ? 'WebSocket 长连接' : overview.qq_mode === 'webhook' ? 'Webhook 回调' : overview.qq_mode}
           </span>
           {#if overview.qq_dry_run}
             <span class="ui-badge ui-badge-amber rounded-full px-2 py-0.5 text-[11px]">
-              Dry-Run（不真实发 QQ）
+              演练模式（不实际发 QQ）
             </span>
           {/if}
-          <span class="text-xs text-[var(--text-muted)]">待重试队列：{overview.pending_pushes}</span>
+          <span class="text-xs text-[var(--text-muted)]">待重试：{overview.pending_pushes}</span>
           {#each eventCountEntries as [st, cnt] (st)}
-            <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[10px]">
-              {st}: {cnt}
+            <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[11px]">
+              {eventStatusLabel(st)} {cnt}
             </span>
           {/each}
           {#if overview.last_failover}
             <span
-              class="ui-badge ui-badge-amber rounded-full px-2 py-0.5 text-[10px]"
+              class="ui-badge ui-badge-amber rounded-full px-2 py-0.5 text-[11px]"
               title={overview.last_failover.reason}
             >
               最近备援：{overview.last_failover.from} → {overview.last_failover.to}
@@ -1017,21 +1132,21 @@
     {:else}
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#each overview.weather_subscriptions as w (w.session_key)}
-          <div class="ui-card p-3 text-xs">
+          <div class="ui-well p-3 text-xs">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-semibold text-[var(--text-primary)]">{w.location_name}</span>
-                  <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[10px]">
+                  <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[11px]">
                     {w.mode === 'daily' ? '定时播报' : '仅雨雪'} · {w.weekdays_label || '每天'} {w.notify_time}
                   </span>
                   {#if w.paused_active && w.paused_until}
-                    <span class="ui-badge ui-badge-amber px-1.5 py-0.5 text-[10px]">
+                    <span class="ui-badge ui-badge-amber px-1.5 py-0.5 text-[11px]">
                       暂停至 {w.paused_until}
                     </span>
                   {/if}
                   {#if !w.enabled}
-                    <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[10px]">已停用</span>
+                    <span class="ui-badge ui-badge-neutral px-1.5 py-0.5 text-[11px]">已停用</span>
                   {/if}
                 </div>
                 <div class="mt-1 text-[11px] text-[var(--text-muted)]">
@@ -1041,12 +1156,12 @@
                   <div class="mt-1 text-[11px] text-[var(--text-secondary)]">{w.last_summary}</div>
                 {/if}
               </div>
-              <div class="flex shrink-0 items-center gap-1.5">
+              <div class="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
                   disabled={wTestingKey !== null}
                   onclick={() => handleTestWeather(w, false)}
-                  class="ui-btn-sky-soft px-2 py-1 text-[11px]"
+                  class="ui-btn-secondary px-2 py-1 text-[11px]"
                 >
                   {wTestingKey === `${w.session_key}:preview` ? '加载中…' : '预览'}
                 </button>
@@ -1054,9 +1169,9 @@
                   type="button"
                   disabled={wTestingKey !== null}
                   onclick={() => handleTestWeather(w, true)}
-                  class="ui-btn-accent-soft px-2 py-1 text-[11px]"
+                  class="ui-btn-secondary px-2 py-1 text-[11px]"
                 >
-                  {wTestingKey === `${w.session_key}:send` ? '发送中…' : '测试推送'}
+                  {wTestingKey === `${w.session_key}:send` ? '发送中…' : '推送'}
                 </button>
                 <button
                   type="button"
@@ -1070,7 +1185,7 @@
                   onclick={() => handleDeleteWeather(w)}
                   class="ui-btn-danger px-2 py-1 text-[11px]"
                 >
-                  删
+                  删除
                 </button>
               </div>
             </div>
@@ -1088,19 +1203,40 @@
           定时提醒与个人备忘 ({(overview.reminders || []).length})
         </h2>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          支持 QQ 聊天随口说或 /remind 设提醒，60 分钟内短时提醒自动复用被动 msg_id 零配额消耗
+          支持在聊天中随口说或发 /remind 创建，60 分钟内短时提醒优先复用回复通道，不占主动额度
         </p>
       </div>
       <form onsubmit={handleCreateReminder} class="mb-3 flex flex-wrap gap-2">
-        <input
-          type="text"
-          bind:value={remSession}
-          aria-label="提醒目标会话标识"
-          placeholder={overview.targets[0]
-            ? `默认 ${overview.targets[0].target_type}:${shortId(overview.targets[0].target_id)}`
-            : '会话 key（如 c2c:xxx）'}
-          class="ui-input w-44 px-2.5 py-1.5 font-mono text-xs"
-        />
+        {#if overview.targets.length > 0 && remSelectedTarget !== '__custom__'}
+          <div class="w-44">
+            <CustomSelect
+              size="sm"
+              ariaLabel="提醒推送对象"
+              options={remTargetOptions}
+              value={remSelectedTarget || `${overview.targets[0].target_type}:${overview.targets[0].target_id}`}
+              onchange={(v) => (remSelectedTarget = v)}
+            />
+          </div>
+        {:else}
+          <div class="flex items-center gap-1">
+            <input
+              type="text"
+              bind:value={remSession}
+              aria-label="提醒目标会话标识"
+              placeholder="会话 ID（如 c2c:xxx）"
+              class="ui-input w-40 px-2.5 py-1.5 font-mono text-xs"
+            />
+            {#if overview.targets.length > 0}
+              <button
+                type="button"
+                onclick={() => (remSelectedTarget = '')}
+                class="ui-btn-ghost px-1.5 py-1 text-[11px]"
+              >
+                选已有
+              </button>
+            {/if}
+          </div>
+        {/if}
         <input
           type="text"
           bind:value={remSpec}
@@ -1110,24 +1246,27 @@
         />
         <button
           type="submit"
-          disabled={remSaving || !remSpec.trim() || (!remSession.trim() && overview.targets.length === 0)}
+          disabled={remSaving || !remSpec.trim() || !effectiveRemSession}
           class="ui-btn-accent-soft px-3 py-1.5 text-xs"
         >
-          {remSaving ? '创建中…' : '+ 新增'}
+          <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
+          </svg>
+          <span>{remSaving ? '创建中…' : '新增'}</span>
         </button>
       </form>
       {#if (overview.reminders || []).length === 0}
         <p class="py-3 text-center text-xs text-[var(--text-faint)]">暂无待执行提醒</p>
       {:else}
-        <div class="max-h-56 space-y-2 overflow-y-auto">
+        <div class="ui-list max-h-56 overflow-y-auto text-xs">
           {#each overview.reminders || [] as r (r.id)}
-            <div class="ui-well flex items-center justify-between gap-2 px-3 py-2 text-xs">
+            <div class="ui-list-row">
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-medium text-[var(--text-primary)]">{r.content}</span>
-                  <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[10px]">{r.repeat_label}</span>
+                  <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[11px]">{r.repeat_label}</span>
                   {#if r.has_passive_reply}
-                    <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[10px]">零配额被动</span>
+                    <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[11px]">免额度通道</span>
                   {/if}
                 </div>
                 <div class="mt-0.5 text-[11px] text-[var(--text-muted)]">
@@ -1136,10 +1275,10 @@
               </div>
               <button
                 type="button"
-                onclick={() => handleDeleteReminder(r.id)}
-                class="ui-btn-danger shrink-0 px-2 py-0.5 text-[11px]"
+                onclick={() => handleDeleteReminder(r)}
+                class="ui-btn-danger shrink-0 px-2 py-1 text-[11px]"
               >
-                删
+                删除
               </button>
             </div>
           {/each}
@@ -1151,10 +1290,10 @@
       <div class="mb-3 flex items-center justify-between gap-2">
         <div>
           <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
-            数据库在线热备 ({(overview.backups || []).length} / 7)
+            数据库在线备份 ({(overview.backups || []).length} / 7)
           </h2>
           <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-            每日凌晨自动 SQLite VACUUM INTO 滚动保留 7 份，支持随时一键热备并下载
+            每日凌晨自动在线快照，滚动保留最近 7 份，支持随时一键备份与下载
           </p>
         </div>
         <button
@@ -1163,20 +1302,20 @@
           onclick={handleCreateBackup}
           class="ui-btn-accent-soft shrink-0 px-3 py-1.5 text-xs"
         >
-          {backupCreating ? '热备中…' : '立即热备'}
+          {backupCreating ? '备份中…' : '立即备份'}
         </button>
       </div>
       {#if (overview.backups || []).length === 0}
         <p class="py-6 text-center text-xs text-[var(--text-faint)]">
-          尚未生成热备文件，点击右上角「立即热备」即可一键打包当前完整记忆与配置
+          尚未生成备份文件，点击右上角「立即备份」即可打包当前完整记忆与配置
         </p>
       {:else}
-        <div class="max-h-56 space-y-1.5 overflow-y-auto">
+        <div class="ui-list max-h-56 overflow-y-auto text-xs">
           {#each overview.backups || [] as b (b.filename)}
-            <div class="ui-well flex items-center justify-between gap-2 px-3 py-2 text-xs">
+            <div class="ui-list-row">
               <div class="min-w-0">
                 <div class="truncate font-mono font-medium text-[var(--text-primary)]">{b.filename}</div>
-                <div class="text-[10px] text-[var(--text-muted)]">{formatBytes(b.size_bytes)}</div>
+                <div class="text-[11px] text-[var(--text-muted)]">{formatBytes(b.size_bytes)}</div>
               </div>
               <a
                 href={`/api/monitor/backups/${encodeURIComponent(b.filename)}`}
@@ -1192,15 +1331,15 @@
     </section>
   </div>
 
-  <!-- Monitoring Sources -->
-  <section class="ui-panel p-4">
-    <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
+  <!-- Monitoring Sources (Unwrapped Flat Panel Grid — Zero Nested Cards) -->
+  <section class="space-y-2.5">
+    <div class="flex flex-wrap items-center justify-between gap-2 px-0.5">
       <div>
         <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
-          监控数据源 ({displayedSources.length})
+          监控数据源 <span class="font-normal text-[var(--text-muted)]">({displayedSources.length})</span>
         </h2>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          支持运行时动态启停（写入 SQLite 持久化覆盖）、单源实时探测，长按卡片可拖拽调整顺序
+          支持动态启停、单源探测，长按卡片或点击上下箭头可调整顺序
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -1224,7 +1363,10 @@
           onclick={openNewCustomSource}
           class="ui-btn-accent-soft px-2.5 py-1 text-[11px]"
         >
-          + 新增自定义源
+          <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
+          </svg>
+          <span>新增自定义源</span>
         </button>
       </div>
     </div>
@@ -1234,32 +1376,32 @@
       onclickcapture={handleGridClickCapture}
       class="relative grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
     >
-      {#each displayedSources as s (s.name)}
+      {#each displayedSources as s, idx (s.name)}
         {@const isDragged = draggingName === s.name}
         {@const isPressing = pressingName === s.name}
         <div animate:flip={{ duration: 180 }} class="relative h-full">
           <div
             use:longPressCard={s.name}
-            class="group relative flex h-full flex-col justify-between overflow-hidden rounded-xl border p-3 text-xs transition-all duration-150 {isDragged
+            class="ui-panel group relative flex h-full flex-col justify-between overflow-hidden p-3.5 text-xs transition-all duration-150 {isDragged
               ? 'border-dashed border-[var(--accent-border)] bg-[var(--accent-soft)]'
               : isPressing
-                ? 'scale-[0.985] select-none border-[var(--accent-border)] bg-[var(--bg-surface)] ring-1 ring-[var(--accent-border)]'
+                ? 'scale-[0.985] select-none border-[var(--accent)]'
                 : s.enabled
-                  ? 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] hover:border-[var(--border-strong)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-recessed)] opacity-70 hover:border-[var(--border-default)]'}"
+                  ? 'hover:border-[var(--border-strong)]'
+                  : 'opacity-65 hover:border-[var(--border-default)]'}"
           >
             {#if isDragged}
               <div
                 class="pointer-events-none flex h-full flex-col justify-between opacity-0"
                 aria-hidden="true"
               >
-                {@render sourceCardBody(s, true)}
+                {@render sourceCardBody(s, true, idx)}
               </div>
               <div class="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] font-medium text-[var(--accent-text)]">
                 松手放置到此处
               </div>
             {:else}
-              {@render sourceCardBody(s, false)}
+              {@render sourceCardBody(s, false, idx)}
             {/if}
 
             {#if isPressing}
@@ -1277,14 +1419,14 @@
   {#if draggingSource}
     <div
       aria-hidden="true"
-      class="pointer-events-none fixed left-0 top-0 z-50 flex flex-col justify-between rounded-xl border border-[var(--accent-border)] bg-[var(--bg-elevated)] p-3 text-xs ring-2 ring-[var(--accent-border)] backdrop-blur-sm"
-      style="width: {dragCardPos.width}px; min-height: {dragCardPos.height}px; transform: translate3d({dragCardPos.x}px, {dragCardPos.y}px, 0) scale(1.03); will-change: transform; box-shadow: var(--shadow-float);"
+      class="pointer-events-none fixed left-0 top-0 z-50 flex flex-col justify-between rounded-[0.875rem] bg-[var(--bg-elevated)] p-3.5 text-xs"
+      style="width: {dragCardPos.width}px; min-height: {dragCardPos.height}px; transform: translate3d({dragCardPos.x}px, {dragCardPos.y}px, 0) scale(1.03); will-change: transform; box-shadow: var(--shadow-drag);"
     >
-      {@render sourceCardBody(draggingSource, true)}
+      {@render sourceCardBody(draggingSource, true, -1)}
     </div>
   {/if}
 
-  <!-- Latest Reset Events -->
+  <!-- Latest Reset Events (Borderless Grouped Inset Feed) -->
   <section class="ui-panel p-4">
     <h2 class="mb-3 text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
       近期重置事件记录 ({overview.latest_events.length})
@@ -1292,7 +1434,7 @@
     {#if overview.latest_events.length === 0}
       <p class="py-6 text-center text-xs text-[var(--text-faint)]">暂无记录到的重置公告</p>
     {:else}
-      <div class="space-y-2">
+      <div class="ui-list text-xs">
         {#each overview.latest_events as ev (ev.fingerprint)}
           {@const extUrl = safeExternalUrl(ev.url)}
           {@const cleanTitle = cleanEventText(ev.title)}
@@ -1306,8 +1448,11 @@
           {@const primarySummary = cleanSummaryZh || cleanSummary}
           {@const origSummary = cleanSummaryZh ? cleanSummary : cleanSummaryEn}
           {@const showSummary =
-            !!primarySummary && cleanSummary !== cleanTitle && primarySummary !== primaryTitle}
-          <div class="ui-card p-3 text-xs">
+            !!primarySummary &&
+            cleanSummary !== cleanTitle &&
+            primarySummary !== primaryTitle &&
+            !primaryTitle.includes(primarySummary)}
+          <div class="ui-list-row block py-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="ui-badge ui-badge-emerald px-1.5 py-0.5">
@@ -1377,6 +1522,7 @@
   open={sourceTestModal !== null}
   title={sourceTestModal ? `数据源探测 · ${sourceTestModal.label}` : ''}
   maxWidth="max-w-xl"
+  dismissOnBackdrop={true}
   onclose={() => (sourceTestModal = null)}
 >
   {#if sourceTestModal}
@@ -1423,6 +1569,7 @@
   open={weatherPreviewModal !== null}
   title={weatherPreviewModal ? weatherPreviewModal.title : ''}
   maxWidth="max-w-lg"
+  dismissOnBackdrop={true}
   onclose={() => (weatherPreviewModal = null)}
 >
   {#if weatherPreviewModal}
@@ -1467,6 +1614,7 @@
       <div>
         <span class="mb-1 block font-medium text-[var(--text-secondary)]">提醒模式</span>
         <CustomSelect
+          ariaLabel="天气提醒模式"
           options={[
             { value: 'daily', label: '每天提醒' },
             { value: 'rain_snow', label: '仅雨雪提醒' },
@@ -1477,14 +1625,13 @@
       </div>
       <div>
         <label for="w-time" class="mb-1 block font-medium text-[var(--text-secondary)]">
-          推送时间 (HH:MM)
+          推送时间
         </label>
         <input
           id="w-time"
-          type="text"
+          type="time"
           bind:value={wTime}
-          placeholder="07:30"
-          class="ui-input w-full px-3 py-2 font-mono text-sm"
+          class="ui-input w-full px-3 py-1.5 font-mono text-sm"
         />
       </div>
     </div>
@@ -1614,6 +1761,7 @@
       <div>
         <span class="mb-1 block font-medium text-[var(--text-secondary)]">抓取器类型</span>
         <CustomSelect
+          ariaLabel="抓取器类型"
           options={[
             { value: 'rss', label: 'RSS / Atom' },
             { value: 'json_api', label: 'JSON API' },
@@ -1629,9 +1777,10 @@
       <div>
         <span class="mb-1 block font-medium text-[var(--text-secondary)]">权威级别</span>
         <CustomSelect
+          ariaLabel="权威级别"
           options={[
-            { value: 'community', label: '社区 (community)' },
-            { value: 'official', label: '权威 (official)' },
+            { value: 'community', label: '社区来源' },
+            { value: 'official', label: '官方权威' },
           ]}
           value={csTier}
           onchange={(v) => (csTier = v as 'community' | 'official')}

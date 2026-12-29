@@ -17,6 +17,13 @@
   let showPassword = $state(false);
   let loading = $state(false);
   let errorMsg = $state('');
+  let pwdInput = $state<HTMLInputElement | null>(null);
+
+  $effect(() => {
+    if (configured) {
+      queueMicrotask(() => pwdInput?.focus());
+    }
+  });
 
   async function submit(ev: SubmitEvent) {
     ev.preventDefault();
@@ -42,12 +49,12 @@
   </div>
 
   <div
-    class="ui-panel w-full max-w-[392px] p-7"
+    class="w-full max-w-[380px] rounded-2xl bg-[var(--bg-elevated)] p-7"
     style="box-shadow: var(--shadow-float);"
   >
-    <div class="mb-6 flex items-center gap-3.5">
-      <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]">
-        <svg class="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+    <div class="mb-6 flex items-center gap-3">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
           <rect x="4" y="6" width="16" height="12" rx="3" />
           <circle cx="9.5" cy="11.5" r="1.2" fill="currentColor" />
           <circle cx="14.5" cy="11.5" r="1.2" fill="currentColor" />
@@ -55,25 +62,21 @@
         </svg>
       </div>
       <div class="min-w-0">
-        <h1 class="text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+        <h1 class="text-[17px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
           坤坤 · 控制台登录
         </h1>
         <p class="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
           <span>TinyRobots</span>
           {#if tls}
-            <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[10px]">HTTPS 安全通道</span>
+            <span class="ui-badge ui-badge-emerald px-1.5 py-0.5 text-[11px]">HTTPS</span>
           {/if}
         </p>
       </div>
     </div>
 
     {#if !configured}
-      <div class="rounded-xl border border-[var(--tone-amber-border)] bg-[var(--tone-amber-bg)] p-4 text-xs leading-relaxed text-[var(--tone-amber-text)]">
-        管理控制台尚未配置
-        <code class="rounded bg-[var(--bg-recessed)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">ADMIN_PASSWORD</code>
-        ，服务端已自动安全锁定。请在服务器
-        <code class="rounded bg-[var(--bg-recessed)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">.env</code>
-        中设置管理员密码后重启服务。
+      <div class="rounded-xl bg-[var(--tone-amber-bg)] p-4 text-xs leading-relaxed text-[var(--tone-amber-text)]">
+        控制台尚未设置管理员密码，服务已自动锁定。请在服务器配置文件中设置管理员密码后重启服务。
       </div>
     {:else}
       <form onsubmit={submit} class="space-y-4">
@@ -83,11 +86,12 @@
           </label>
           <div class="relative">
             <input
+              bind:this={pwdInput}
               id="admin-pwd"
               type={showPassword ? 'text' : 'password'}
               autocomplete="current-password"
               bind:value={password}
-              placeholder="输入 ADMIN_PASSWORD"
+              placeholder="请输入管理员密码"
               class="ui-input w-full py-2.5 pl-3.5 pr-10 text-sm"
             />
             <button
@@ -114,7 +118,10 @@
         </div>
 
         {#if errorMsg}
-          <p class="rounded-lg border border-[var(--tone-rose-border)] bg-[var(--tone-rose-bg)] px-3 py-2 text-xs text-[var(--tone-rose-text)]">
+          <p
+            role="alert"
+            class="rounded-lg bg-[var(--tone-rose-bg)] px-3 py-2 text-xs text-[var(--tone-rose-text)]"
+          >
             {errorMsg}
           </p>
         {/if}

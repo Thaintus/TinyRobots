@@ -344,6 +344,7 @@
       <div>
         <span class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">接口协议</span>
         <CustomSelect
+          ariaLabel="接口协议"
           options={protocolOptions}
           value={protocol}
           onchange={(v) => (protocol = v as Protocol)}
@@ -450,51 +451,48 @@
       ></textarea>
     </div>
 
-    <!-- Thinking config -->
-    <div class="ui-well p-3.5">
-      <div class="flex flex-wrap items-center justify-between gap-3">
+    <!-- Thinking config (macOS Grouped Inset List) -->
+    <div class="ui-list text-xs">
+      <div class="ui-list-row">
         <div class="flex items-center gap-2.5">
-          <Switch bind:checked={thinkingEnabled} label="开启思考 Thinking" />
-          <span class="text-sm font-medium text-[var(--text-primary)]">开启思考 (Thinking)</span>
+          <span class="text-[13px] font-medium text-[var(--text-primary)]">开启思考</span>
+          {#if thinkingEnabled}
+            <div class="w-32">
+              <CustomSelect
+                size="sm"
+                ariaLabel="默认思考强度"
+                options={THINKING_EFFORT_OPTIONS}
+                bind:value={thinkingEffort}
+              />
+            </div>
+          {/if}
         </div>
-        <div class="flex items-center gap-2">
-          <span class="text-xs text-[var(--text-muted)]">默认强度</span>
-          <div class="w-36">
-            <CustomSelect
-              size="sm"
-              options={THINKING_EFFORT_OPTIONS}
-              bind:value={thinkingEffort}
-              disabled={!thinkingEnabled}
-            />
-          </div>
-        </div>
+        <Switch bind:checked={thinkingEnabled} label="开启思考 Thinking" />
       </div>
 
-      {#if parsedModelsList.length > 0}
-        <div class="mt-3 space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-          <div class="text-[11px] text-[var(--text-muted)]">
-            各模型独立思考强度（不支持的参数值将自动兼容降级）
-          </div>
-          {#each parsedModelsList as m (m)}
-            <div class="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
-              <span class="truncate font-mono text-xs text-[var(--text-secondary)]">
-                {m}
-                {#if m === model.trim()}
-                  <span class="ml-1 text-[10px] font-sans font-medium text-[var(--accent-text)]">(默认)</span>
-                {/if}
-              </span>
-              <div class="w-24 shrink-0">
-                <CustomSelect
-                  size="sm"
-                  options={MODEL_THINKING_OPTIONS}
-                  value={modelThinking[m] || 'inherit'}
-                  disabled={!thinkingEnabled}
-                  onchange={(v) => setModelEffort(m, v)}
-                />
-              </div>
-            </div>
-          {/each}
+      {#if thinkingEnabled && parsedModelsList.length > 0}
+        <div class="ui-list-row bg-transparent py-1.5 text-[11px] text-[var(--text-muted)]">
+          <span>各模型独立思考强度（不支持的参数值自动兼容降级）</span>
         </div>
+        {#each parsedModelsList as m (m)}
+          <div class="ui-list-row">
+            <span class="truncate font-mono text-xs text-[var(--text-secondary)]">
+              {m}
+              {#if m === model.trim()}
+                <span class="ml-1 font-sans text-[11px] font-medium text-[var(--accent-text)]">(默认)</span>
+              {/if}
+            </span>
+            <div class="w-24 shrink-0">
+              <CustomSelect
+                size="sm"
+                ariaLabel={`${m} 思考强度`}
+                options={MODEL_THINKING_OPTIONS}
+                value={modelThinking[m] || 'inherit'}
+                onchange={(v) => setModelEffort(m, v)}
+              />
+            </div>
+          </div>
+        {/each}
       {/if}
     </div>
 
@@ -502,6 +500,7 @@
     <div class="ui-well px-3.5 py-2.5">
       <button
         type="button"
+        aria-expanded={showAdvanced}
         onclick={() => (showAdvanced = !showAdvanced)}
         class="flex w-full cursor-pointer items-center justify-between text-xs font-medium text-[var(--text-secondary)]"
       >
@@ -551,9 +550,9 @@
 
     {#if testOutput}
       <div
-        class="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed {testOutput.startsWith('成功')
-          ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
-          : 'border-[var(--tone-rose-border)] bg-[var(--tone-rose-bg)] text-[var(--tone-rose-text)]'}"
+        class="rounded-xl px-3.5 py-2.5 text-xs leading-relaxed {testOutput.startsWith('成功')
+          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+          : 'bg-[var(--tone-rose-bg)] text-[var(--tone-rose-text)]'}"
       >
         {testOutput}
       </div>
@@ -565,25 +564,44 @@
       type="button"
       disabled={testing || saving}
       onclick={handleTest}
-      class="ui-btn-secondary mr-auto px-3.5 py-2 text-xs"
+      class="ui-btn-secondary mr-auto px-3 py-1.5 text-xs"
     >
       {testing ? '测试中…' : '测试连接'}
     </button>
     <button
       type="button"
       disabled={saving}
-      onclick={() => handleSave(false)}
-      class="ui-btn-secondary px-3.5 py-2 text-xs"
+      onclick={onclose}
+      class="ui-btn-ghost px-3 py-1.5 text-xs"
     >
-      仅保存
+      取消
     </button>
-    <button
-      type="button"
-      disabled={saving}
-      onclick={() => handleSave(true)}
-      class="ui-btn-primary px-4 py-2 text-xs"
-    >
-      {saving ? '保存中…' : '保存并设为当前'}
-    </button>
+    {#if editing?.is_active}
+      <button
+        type="button"
+        disabled={saving}
+        onclick={() => handleSave(false)}
+        class="ui-btn-primary px-4 py-1.5 text-xs"
+      >
+        {saving ? '保存中…' : '保存更改'}
+      </button>
+    {:else}
+      <button
+        type="button"
+        disabled={saving}
+        onclick={() => handleSave(false)}
+        class="ui-btn-secondary px-3 py-1.5 text-xs"
+      >
+        仅保存
+      </button>
+      <button
+        type="button"
+        disabled={saving}
+        onclick={() => handleSave(true)}
+        class="ui-btn-primary px-4 py-1.5 text-xs"
+      >
+        {saving ? '保存中…' : '保存并设为当前'}
+      </button>
+    {/if}
   {/snippet}
 </Modal>

@@ -14,6 +14,7 @@
     reflectMemories,
     saveSessionNotes,
   } from '../lib/api';
+  import { confirmDialog } from '../lib/confirm.svelte';
   import { affinityBadgeClass, affinityTierInfo, copyText } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type { SessionFamiliarity, UserMemoryItem } from '../lib/types';
@@ -233,14 +234,21 @@
     }
   }
 
-  async function handleDeleteMem(id: number) {
-    if (busyIds[id]) return;
+  async function handleDeleteMem(m: UserMemoryItem) {
+    if (busyIds[m.id]) return;
+    const ok = await confirmDialog.ask({
+      title: '删除记忆词条',
+      message: `确定移除「${m.fact}」吗？`,
+      confirmLabel: '删除',
+      destructive: true,
+    });
+    if (!ok) return;
     const skey = sessionKey;
-    setRowBusy(id, true);
+    setRowBusy(m.id, true);
     try {
-      await deleteMemory(id);
-      const target = memories.find((x) => x.id === id);
-      memories = memories.filter((x) => x.id !== id);
+      await deleteMemory(m.id);
+      const target = memories.find((x) => x.id === m.id);
+      memories = memories.filter((x) => x.id !== m.id);
       if (target && !target.archived) {
         if (onmemoryDelta) onmemoryDelta(skey, -1);
         else onchanged?.();
@@ -248,7 +256,7 @@
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除失败');
     } finally {
-      setRowBusy(id, false);
+      setRowBusy(m.id, false);
     }
   }
 
@@ -401,7 +409,13 @@
   }
 
   async function handleClearAll() {
-    if (!confirm('确定清空此会话的 L1/L2 记忆词条吗？')) return;
+    const ok = await confirmDialog.ask({
+      title: '清空长期记忆词条',
+      message: '将移除此会话的所有画像与日记记忆词条，对话记录与好感度不受影响。',
+      confirmLabel: '清空记忆',
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await clearMemories(sessionKey);
       if (destroyed) return;
@@ -495,7 +509,7 @@
               editingAffinity = !editingAffinity;
             }
           }}
-          class="ui-badge cursor-pointer rounded-full px-2 py-0.5 text-[11px] transition hover:brightness-105 {affinityBadgeClass(
+          class="ui-badge cursor-pointer rounded-full px-2 py-0.5 text-[11px] transition-opacity hover:opacity-85 {affinityBadgeClass(
             familiarity.affinity_tier
           )}"
           title="点击手动调整好感度 (-50 ~ 100)"
@@ -509,11 +523,24 @@
             title="当前短期心情（4小时自动回落，点击重置为平静）"
             class="ui-badge ui-badge-fuchsia cursor-pointer rounded-full px-2 py-0.5 text-[11px]"
           >
-            心情：{familiarity.mood} ×
+            <span>心情：{familiarity.mood}</span>
+            <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+            </svg>
           </button>
         {/if}
+        {#if familiarity.checkin_enabled}
+          <span
+            class="ui-badge ui-badge-sky rounded-full px-2 py-0.5 text-[11px]"
+            title={familiarity.last_checkin_local
+              ? `上次主动惦记：${familiarity.last_checkin_local}`
+              : '已开启主动惦记，展开档案可关闭'}
+          >
+            主动惦记
+          </span>
+        {/if}
         {#if loading}
-          <span class="text-[10px] text-[var(--text-faint)]">同步中…</span>
+          <span class="text-[11px] text-[var(--text-faint)]">同步中…</span>
         {:else if familiarity.uncurated_count > 0}
           <span class="text-[11px] font-medium text-[var(--tone-amber-text)]">
             待归纳 {familiarity.uncurated_count}
@@ -521,24 +548,10 @@
         {:else}
           <span class="text-[11px] text-[var(--text-faint)]">已同步</span>
         {/if}
-        <div
-          class="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5"
-          title={familiarity.last_checkin_local
-            ? `上次主动惦记：${familiarity.last_checkin_local}`
-            : '开启后会对到期未完成的待跟进日记克制问候'}
-        >
-          <span class="text-[10px] text-[var(--text-secondary)]">主动惦记</span>
-          <Switch
-            checked={Boolean(familiarity.checkin_enabled)}
-            disabled={checkinSaving}
-            label="切换主动惦记"
-            onchange={handleToggleCheckin}
-          />
-        </div>
       {/if}
     </div>
 
-    <div class="flex flex-wrap items-center gap-1.5">
+    <div class="flex items-center gap-1.5">
       <button
         type="button"
         disabled={curating}
@@ -547,47 +560,6 @@
       >
         {curating ? '归纳中…' : '立即归纳'}
       </button>
-      {#if expanded}
-        <button
-          type="button"
-          disabled={compacting}
-          onclick={handleCompact}
-          class="ui-btn-secondary px-2 py-1 text-[11px]"
-        >
-          {compacting
-            ? '压缩中…'
-            : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
-        </button>
-        <button
-          type="button"
-          disabled={reflecting}
-          onclick={handleReflect}
-          title="执行夜间反思：融合近期语气到人格印象、提炼黑话并归档旧日记"
-          class="ui-btn-secondary px-2 py-1 text-[11px]"
-        >
-          {reflecting ? '反思中…' : '夜间反思'}
-        </button>
-        <button
-          type="button"
-          onclick={handleCopyMarkdown}
-          class="ui-btn-secondary px-2 py-1 text-[11px]"
-        >
-          复制 MD
-        </button>
-        <label class="ml-0.5 flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-muted)]">
-          <input type="checkbox" bind:checked={includeArchived} />
-          含归档
-        </label>
-        {#if memories.length > 0}
-          <button
-            type="button"
-            onclick={handleClearAll}
-            class="ui-btn-danger px-2 py-1 text-[11px]"
-          >
-            清空
-          </button>
-        {/if}
-      {/if}
       <button
         type="button"
         onclick={() => (expanded = !expanded)}
@@ -600,12 +572,80 @@
   </div>
 
   {#if expanded}
-    <div class="max-h-72 space-y-3 overflow-y-auto border-t border-[var(--border-subtle)] p-3">
+    <div class="max-h-96 space-y-3 overflow-y-auto border-t border-[var(--border-subtle)] p-3">
+      <!-- Dedicated Maintenance Toolbar + Checkin Row -->
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-3 py-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={compacting}
+            onclick={handleCompact}
+            class="ui-btn-secondary px-2 py-1 text-[11px]"
+          >
+            {compacting
+              ? '压缩中…'
+              : `压缩前情${familiarity?.overflow_count ? ` (${familiarity.overflow_count})` : ''}`}
+          </button>
+          <button
+            type="button"
+            disabled={reflecting}
+            onclick={handleReflect}
+            title="执行夜间反思：融合近期语气到私人印象、提炼黑话并归档旧日记"
+            class="ui-btn-secondary px-2 py-1 text-[11px]"
+          >
+            {reflecting ? '反思中…' : '夜间反思'}
+          </button>
+          <button
+            type="button"
+            onclick={handleCopyMarkdown}
+            class="ui-btn-secondary px-2 py-1 text-[11px]"
+          >
+            复制档案
+          </button>
+          <label class="ml-1 flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-muted)]">
+            <input type="checkbox" bind:checked={includeArchived} />
+            含归档
+          </label>
+          {#if memories.length > 0}
+            <button
+              type="button"
+              onclick={handleClearAll}
+              class="ui-btn-danger px-2 py-1 text-[11px]"
+            >
+              清空词条
+            </button>
+          {/if}
+        </div>
+        {#if familiarity}
+          <div
+            class="flex items-center gap-2"
+            title={familiarity.last_checkin_local
+              ? `上次主动惦记：${familiarity.last_checkin_local}`
+              : '对到期未完成的待跟进事项克制问候'}
+          >
+            <span class="text-[11px] font-medium text-[var(--text-secondary)]">主动惦记</span>
+            <Switch
+              checked={Boolean(familiarity.checkin_enabled)}
+              disabled={checkinSaving}
+              label="切换主动惦记"
+              onchange={handleToggleCheckin}
+            />
+          </div>
+        {/if}
+      </div>
+
       <!-- Affinity Slider Editor -->
       {#if editingAffinity}
-        <div class="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+        <div class="flex flex-wrap items-center gap-3 rounded-lg bg-[var(--bg-surface)] px-3 py-2">
           <span class="text-[var(--text-secondary)]">好感度：</span>
-          <input type="range" min="-50" max="100" bind:value={affinityDraft} class="w-40" />
+          <input
+            type="range"
+            min="-50"
+            max="100"
+            aria-label="好感度数值"
+            bind:value={affinityDraft}
+            class="w-40"
+          />
           <span class="ui-badge rounded-full px-2 py-0.5 text-[11px] {affinityBadgeClass(liveAffPreview.tier)}">
             {liveAffPreview.label} · {affinityDraft}
           </span>
@@ -628,12 +668,13 @@
 
       <!-- Quick Add Memory -->
       <form onsubmit={handleAdd} class="flex flex-wrap items-center gap-2">
-        <div class="w-24">
+        <div class="w-28">
           <CustomSelect
             size="sm"
+            ariaLabel="记忆类型"
             options={[
-              { value: 'fact', label: 'L1 画像' },
-              { value: 'episode', label: 'L2 日记' },
+              { value: 'fact', label: '长期画像' },
+              { value: 'episode', label: '近期日记' },
             ]}
             value={newKind}
             onchange={(v) => (newKind = v as 'fact' | 'episode')}
@@ -642,6 +683,7 @@
         <input
           type="text"
           bind:value={newFact}
+          aria-label="新增记忆内容"
           placeholder="手动补充记忆（点击已有词条可编辑）"
           class="ui-input min-w-[12rem] flex-1 bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs"
         />
@@ -673,6 +715,7 @@
                 <input
                   type="text"
                   bind:value={editingMemText}
+                  aria-label="编辑画像词条"
                   class="ui-input w-44 bg-[var(--bg-surface)] px-2 py-0.5 text-xs"
                 />
                 <button
@@ -680,7 +723,7 @@
                   onclick={() => handleSaveEdit(m)}
                   class="ui-btn-primary px-2 py-0.5 text-[11px]"
                 >
-                  存
+                  保存
                 </button>
                 <button
                   type="button"
@@ -714,18 +757,18 @@
                   disabled={!!busyIds[m.id]}
                   onclick={() => handleToggleArchived(m)}
                   title={m.archived ? '恢复为活跃画像' : '归档此条画像'}
-                  class="cursor-pointer text-[10px] text-[var(--text-muted)] hover:text-[var(--tone-amber-text)] disabled:opacity-40"
+                  class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--tone-amber-text)] disabled:opacity-40"
                 >
-                  {m.archived ? '恢复' : '档'}
+                  {m.archived ? '恢复' : '归档'}
                 </button>
                 <button
                   type="button"
                   disabled={!!busyIds[m.id]}
-                  onclick={() => handleDeleteMem(m.id)}
+                  onclick={() => handleDeleteMem(m)}
                   aria-label="删除记忆"
-                  class="cursor-pointer text-[var(--text-muted)] hover:text-[var(--tone-rose-text)] disabled:opacity-40"
+                  class="-mr-1 cursor-pointer rounded-full p-1 text-[var(--text-muted)] hover:text-[var(--tone-rose-text)] disabled:opacity-40"
                 >
-                  <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                     <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
                   </svg>
                 </button>
@@ -745,12 +788,14 @@
                 <input
                   type="text"
                   bind:value={editingMemDate}
+                  aria-label="事件日期"
                   placeholder="YYYY-MM-DD"
                   class="ui-input w-24 bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px]"
                 />
                 <input
                   type="text"
                   bind:value={editingMemText}
+                  aria-label="编辑日记内容"
                   class="ui-input w-48 bg-[var(--bg-surface)] px-2 py-0.5 text-xs"
                 />
                 <button
@@ -758,7 +803,7 @@
                   onclick={() => handleSaveEdit(m)}
                   class="ui-btn-primary px-2 py-0.5 text-[11px]"
                 >
-                  存
+                  保存
                 </button>
                 <button
                   type="button"
@@ -821,18 +866,18 @@
                   disabled={!!busyIds[m.id]}
                   onclick={() => handleToggleArchived(m)}
                   title={m.archived ? '恢复日记' : '归档日记'}
-                  class="cursor-pointer text-[10px] opacity-75 hover:opacity-100 disabled:opacity-40"
+                  class="cursor-pointer text-[11px] opacity-75 hover:opacity-100 disabled:opacity-40"
                 >
-                  {m.archived ? '恢复' : '档'}
+                  {m.archived ? '恢复' : '归档'}
                 </button>
                 <button
                   type="button"
                   disabled={!!busyIds[m.id]}
-                  onclick={() => handleDeleteMem(m.id)}
+                  onclick={() => handleDeleteMem(m)}
                   aria-label="删除日记"
-                  class="cursor-pointer opacity-75 hover:text-[var(--tone-rose-text)] hover:opacity-100 disabled:opacity-40"
+                  class="-mr-1 cursor-pointer rounded-full p-1 opacity-75 hover:text-[var(--tone-rose-text)] hover:opacity-100 disabled:opacity-40"
                 >
-                  <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                  <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                     <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
                   </svg>
                 </button>
@@ -852,10 +897,12 @@
               <button
                 type="button"
                 onclick={() => handleRemoveSlang(s)}
-                aria-label="移除黑话"
-                class="ml-0.5 cursor-pointer opacity-75 hover:opacity-100"
+                aria-label={`移除黑话 ${s}`}
+                class="-mr-1 inline-flex cursor-pointer items-center justify-center rounded-full p-1 opacity-75 hover:opacity-100"
               >
-                ×
+                <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                  <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                </svg>
               </button>
             </span>
           {/each}
@@ -871,9 +918,12 @@
             <button
               type="submit"
               disabled={slangSaving || Array.from(newSlang.trim()).length < 2}
-              class="ui-btn-secondary px-2 py-0.5 text-[11px]"
+              aria-label="添加黑话"
+              class="ui-btn-secondary p-1 text-[11px]"
             >
-              +
+              <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
+              </svg>
             </button>
           </form>
         </div>
@@ -883,9 +933,9 @@
       {#if familiarity}
         <div class="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
           <!-- Persona Note -->
-          <div class="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] p-2.5">
+          <div class="rounded-xl bg-[var(--accent-soft)] p-3">
             <div class="mb-1 flex items-center justify-between">
-              <span class="font-medium text-[var(--accent-text)]">人格印象 (persona_note)</span>
+              <span class="font-medium text-[var(--accent-text)]">私人印象</span>
               {#if !editingPersona}
                 <button
                   type="button"
@@ -893,7 +943,7 @@
                     personaDraft = familiarity?.persona_note || '';
                     editingPersona = true;
                   }}
-                  class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-text)]"
+                  class="cursor-pointer text-[11px] font-medium text-[var(--accent-text)] opacity-80 hover:opacity-100"
                 >
                   编辑
                 </button>
@@ -903,6 +953,7 @@
               <textarea
                 rows="3"
                 bind:value={personaDraft}
+                aria-label="编辑私人印象"
                 placeholder="坤坤对TA的第一人称私房印象（≤200字）"
                 class="ui-input w-full bg-[var(--bg-surface)] p-2 text-xs"
               ></textarea>
@@ -930,9 +981,9 @@
           </div>
 
           <!-- Rolling Summary -->
-          <div class="rounded-lg border border-[var(--tone-sky-border)] bg-[var(--tone-sky-bg)] p-2.5">
+          <div class="rounded-xl bg-[var(--tone-sky-bg)] p-3">
             <div class="mb-1 flex items-center justify-between">
-              <span class="font-medium text-[var(--tone-sky-text)]">前情压缩 (rolling_summary)</span>
+              <span class="font-medium text-[var(--tone-sky-text)]">前情摘要</span>
               <div class="flex items-center gap-2">
                 {#if !editingSummary}
                   <button
@@ -941,19 +992,25 @@
                       summaryDraft = familiarity?.rolling_summary || '';
                       editingSummary = true;
                     }}
-                    class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--tone-sky-text)]"
+                    class="cursor-pointer text-[11px] font-medium text-[var(--tone-sky-text)] opacity-80 hover:opacity-100"
                   >
                     编辑
                   </button>
                   {#if familiarity.rolling_summary}
                     <button
                       type="button"
-                      onclick={() => {
-                        if (confirm('确定清空前情压缩摘要并重置摘要游标吗？')) {
+                      onclick={async () => {
+                        const ok = await confirmDialog.ask({
+                          title: '重置前情摘要',
+                          message: '将清空当前前情摘要并重新计算压缩进度。',
+                          confirmLabel: '重置',
+                          destructive: true,
+                        });
+                        if (ok) {
                           void handleSaveNotes({ rolling_summary: '', reset_summary_cursor: true });
                         }
                       }}
-                      class="cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-[var(--tone-rose-text)]"
+                      class="cursor-pointer text-[11px] font-medium text-[var(--tone-rose-text)] opacity-80 hover:opacity-100"
                     >
                       重置
                     </button>
@@ -965,6 +1022,7 @@
               <textarea
                 rows="3"
                 bind:value={summaryDraft}
+                aria-label="编辑前情摘要"
                 placeholder="第一人称前情小本本（≤360字）"
                 class="ui-input w-full bg-[var(--bg-surface)] p-2 text-xs"
               ></textarea>
@@ -979,7 +1037,7 @@
                 <button
                   type="button"
                   onclick={() => handleSaveNotes({ rolling_summary: summaryDraft })}
-                  class="ui-btn-sky-soft px-2.5 py-0.5 text-[11px]"
+                  class="ui-btn-primary px-2.5 py-0.5 text-[11px]"
                 >
                   保存
                 </button>

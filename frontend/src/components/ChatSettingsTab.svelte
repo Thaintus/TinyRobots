@@ -13,6 +13,7 @@
     sendPlayground,
     updateDailyState,
   } from '../lib/api';
+  import { confirmDialog } from '../lib/confirm.svelte';
   import { extractMemeIds, fileToDataUrl, formatCompactTokens } from '../lib/format';
   import { toast } from '../lib/toast.svelte';
   import type {
@@ -26,6 +27,7 @@
   } from '../lib/types';
 
   let {
+    active = true,
     settings,
     dailyState,
     todayUsage,
@@ -36,6 +38,7 @@
     onplaygroundChanged,
     onupdated,
   }: {
+    active?: boolean;
     settings: ChatSettingsPublic;
     dailyState: DailyState;
     todayUsage: TodayUsageStats;
@@ -117,6 +120,20 @@
 
   let saving = $state(false);
   let dailySaving = $state(false);
+  let showAdvancedPanel = $state(false);
+
+  $effect(() => {
+    if (!active) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+        if (!formDirty || saving) return;
+        ev.preventDefault();
+        void handleSaveSettings();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   // Custom Webhook Tools state (Item 2)
   let customTools = $state<CustomToolItem[]>([]);
@@ -164,7 +181,13 @@
   }
 
   async function handleDeleteCustomTool(t: CustomToolItem) {
-    if (!confirm(`确定删除自定义工具「${t.name}」吗？`)) return;
+    const ok = await confirmDialog.ask({
+      title: `删除自定义工具「${t.name}」`,
+      message: '删除后模型将无法再调用此 Webhook 接口。',
+      confirmLabel: '删除',
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await deleteCustomTool(t.id);
       toast.success(`已删除工具 ${t.name}`);
@@ -172,6 +195,11 @@
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '删除工具失败');
     }
+  }
+
+  function handleDiscardSettings() {
+    form = { ...baseSettings };
+    toast.info('已还原未保存的更改');
   }
 
   // Playground state
@@ -509,20 +537,20 @@
       <div class="space-y-4">
         <div>
           <label for="sys-prompt" class="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
-            系统人设提示词 (System Prompt)
+            系统人设提示词
           </label>
           <textarea
             id="sys-prompt"
-            rows="5"
+            rows="4"
             bind:value={form.system_prompt}
-            class="ui-input w-full px-3.5 py-2.5 text-xs leading-relaxed"
+            class="ui-input w-full px-3 py-2 text-xs leading-relaxed"
           ></textarea>
         </div>
 
         <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
           <div>
             <label for="cfg-temp" class="mb-1 block text-xs text-[var(--text-muted)]">
-              Temperature ({form.temperature})
+              回复随机度 ({form.temperature})
             </label>
             <input
               id="cfg-temp"
@@ -602,53 +630,58 @@
           </div>
         </div>
 
-        <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">活人聊天风格（短句口语）</span>
-            <Switch bind:checked={form.human_mode} label="活人聊天风格" />
+        <!-- Grouped macOS Inset Switch Lists (<=4 items per group) -->
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <div class="px-1 text-[11px] font-medium text-[var(--text-muted)]">聊天风格与节奏</div>
+            <div class="ui-list text-xs">
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">活人聊天风格（短句口语）</span>
+                <Switch bind:checked={form.human_mode} label="活人聊天风格" />
+              </div>
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">多气泡拆分（|| 分条）</span>
+                <Switch bind:checked={form.split_bubbles} label="多气泡拆分" />
+              </div>
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">拟人打字节奏（气泡停顿）</span>
+                <Switch bind:checked={form.typing_delay_enabled} label="拟人打字节奏" />
+              </div>
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">开启表情包主动斗图</span>
+                <Switch bind:checked={form.meme_enabled} label="开启表情包斗图" />
+              </div>
+            </div>
           </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">多气泡拆分（|| 分条）</span>
-            <Switch bind:checked={form.split_bubbles} label="多气泡拆分" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">自动注入重置监控上下文</span>
-            <Switch bind:checked={form.inject_reset_context} label="自动注入重置上下文" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">开启表情包主动斗图</span>
-            <Switch bind:checked={form.meme_enabled} label="开启表情包斗图" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">今日小状态 &amp; 作息节律</span>
-            <Switch bind:checked={form.daily_state_enabled} label="今日小状态" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">启用 AI 画图 / 改图</span>
-            <Switch bind:checked={form.image_gen_enabled} label="启用画图改图" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">拟人打字节奏（气泡停顿）</span>
-            <Switch bind:checked={form.typing_delay_enabled} label="拟人打字节奏" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">原生工具调用（天气/提醒/搜网/收藏）</span>
-            <Switch bind:checked={form.tool_calling_enabled} label="原生工具调用" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">主备模型自动故障转移</span>
-            <Switch bind:checked={form.failover_enabled} label="主备模型自动故障转移" />
-          </div>
-          <div class="ui-well flex items-center justify-between px-3 py-2">
-            <span class="text-xs text-[var(--text-secondary)]">夜间反思（Sleep-Time Compute）</span>
-            <Switch bind:checked={form.night_reflection_enabled} label="夜间记忆反思" />
+
+          <div class="space-y-1.5">
+            <div class="px-1 text-[11px] font-medium text-[var(--text-muted)]">上下文与容错</div>
+            <div class="ui-list text-xs">
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">今日小状态 &amp; 作息节律</span>
+                <Switch bind:checked={form.daily_state_enabled} label="今日小状态" />
+              </div>
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">自动注入重置监控上下文</span>
+                <Switch bind:checked={form.inject_reset_context} label="自动注入重置上下文" />
+              </div>
+              <div class="ui-list-row">
+                <span class="text-[var(--text-secondary)]">主备模型自动故障转移</span>
+                <Switch bind:checked={form.failover_enabled} label="主备模型自动故障转移" />
+              </div>
+            </div>
           </div>
         </div>
 
         <!-- Daily State Box -->
         <div class="ui-well p-3">
           <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span class="font-medium text-[var(--accent-text)]">今日小状态 ({dailyState.date})</span>
+            <span class="inline-flex items-center gap-1.5 font-medium text-[var(--accent-text)]">
+              <span>今日小状态 ({dailyState.date})</span>
+              {#if dailyDirty}
+                <span class="ui-badge ui-badge-amber rounded-full px-1.5 py-0.5 text-[11px]">待保存</span>
+              {/if}
+            </span>
             <span class="text-[11px] text-[var(--text-muted)]">
               今日：{todayUsage.requests} 次请求 · {formatCompactTokens(todayUsage.tokens)} tok · {todayUsage.active_sessions} 会话
             </span>
@@ -662,11 +695,11 @@
             />
             <button
               type="button"
-              disabled={dailySaving}
+              disabled={dailySaving || !dailyDirty}
               onclick={() => handleDailyState(false)}
-              class="ui-btn-secondary px-3 py-1.5 text-xs"
+              class="{dailyDirty ? 'ui-btn-primary' : 'ui-btn-secondary'} px-3 py-1.5 text-xs"
             >
-              保存
+              {dailySaving ? '保存中…' : '保存状态'}
             </button>
             <button
               type="button"
@@ -700,6 +733,7 @@
           <div>
             <span class="mb-1 block text-xs text-[var(--text-muted)]">记忆归纳专用供应商</span>
             <CustomSelect
+              ariaLabel="记忆归纳专用供应商"
               options={memProviderOptions}
               value={form.memory_provider_id ? String(form.memory_provider_id) : ''}
               onchange={(v) => {
@@ -721,7 +755,7 @@
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div class="grid grid-cols-2 gap-3">
           <div>
             <label for="cfg-mbatch" class="mb-1 block text-xs text-[var(--text-muted)]">
               批量阈值 (条)
@@ -748,274 +782,355 @@
               class="ui-input w-full px-2.5 py-1.5 text-sm"
             />
           </div>
-          <div class="ui-well flex items-center justify-between px-2.5 py-1.5">
-            <span class="text-xs text-[var(--text-secondary)]">L3 历史召回</span>
-            <Switch bind:checked={form.memory_recall_enabled} label="L3 历史召回" />
+        </div>
+
+        <div class="ui-list text-xs">
+          <div class="ui-list-row">
+            <span class="text-[var(--text-secondary)]">历史深度召回（检索过往对话片段）</span>
+            <Switch bind:checked={form.memory_recall_enabled} label="历史深度召回" />
           </div>
-          <div class="ui-well flex items-center justify-between px-2.5 py-1.5">
-            <span class="text-xs text-[var(--text-secondary)]">熟度/好感度</span>
+          <div class="ui-list-row">
+            <span class="text-[var(--text-secondary)]">熟度与动态好感度</span>
             <Switch bind:checked={form.memory_familiarity_enabled} label="熟度与好感度" />
           </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div class="sm:col-span-2">
-            <label for="cfg-img-model" class="mb-1 block text-xs text-[var(--text-muted)]">
-              生图 / 改图模型
-            </label>
-            <input
-              id="cfg-img-model"
-              type="text"
-              bind:value={form.image_model}
-              class="ui-input w-full px-2.5 py-1.5 font-mono text-xs"
-            />
-          </div>
-          <div>
-            <label for="cfg-ulim" class="mb-1 block text-xs text-[var(--text-muted)]">
-              单人日限 (轮, 0=不限)
-            </label>
-            <input
-              id="cfg-ulim"
-              type="number"
-              min="0"
-              max="2000"
-              bind:value={form.daily_user_limit}
-              class="ui-input w-full px-2.5 py-1.5 text-sm"
-            />
-          </div>
-          <div>
-            <label for="cfg-ilim" class="mb-1 block text-xs text-[var(--text-muted)]">
-              单人日生图上限
-            </label>
-            <input
-              id="cfg-ilim"
-              type="number"
-              min="0"
-              max="200"
-              bind:value={form.daily_image_limit}
-              class="ui-input w-full px-2.5 py-1.5 text-sm"
-            />
+          <div class="ui-list-row">
+            <span class="text-[var(--text-secondary)]">夜间记忆反思（融合语气、提炼黑话与归档）</span>
+            <Switch bind:checked={form.night_reflection_enabled} label="夜间记忆反思" />
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
-          <div class="flex flex-wrap items-center gap-3">
-            <div class="flex items-center gap-2">
-              <label for="cfg-tlim" class="text-xs text-[var(--text-muted)]">
-                全服日 Token 熔断 (0=不限)
-              </label>
-              <input
-                id="cfg-tlim"
-                type="number"
-                min="0"
-                step="10000"
-                bind:value={form.daily_token_limit}
-                class="ui-input w-32 px-2.5 py-1.5 text-sm"
-              />
-            </div>
-            <div class="flex items-center gap-2" title="按优先级（重置 > 提醒 > 天气 > 惦记）控制每个会话每日主动推送条数，0=不限">
-              <label for="cfg-plim" class="text-xs text-[var(--text-muted)]">
-                主动推送日配额
-              </label>
-              <input
-                id="cfg-plim"
-                type="number"
-                min="0"
-                max="50"
-                bind:value={form.proactive_daily_limit}
-                class="ui-input w-20 px-2.5 py-1.5 text-sm"
-              />
+        <!-- Co-located Image Gen & Quotas -->
+        <div class="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+          <div class="ui-list text-xs">
+            <div class="ui-list-row">
+              <span class="font-medium text-[var(--text-primary)]">启用 AI 画图 / 改图</span>
+              <Switch bind:checked={form.image_gen_enabled} label="启用画图改图" />
             </div>
           </div>
-          <button
-            type="button"
-            disabled={saving}
-            onclick={handleSaveSettings}
-            class="ui-btn-primary px-5 py-2 text-xs"
-          >
-            {#if formDirty && !saving}
-              <span class="h-1.5 w-1.5 rounded-full bg-current"></span>
-            {/if}
-            <span>{saving ? '保存中…' : formDirty ? '保存未提交的更改' : '保存全部聊天设置'}</span>
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Embeddings, Voice (STT/TTS) & Custom Webhook Tools -->
-    <section class="ui-panel p-5">
-      <div class="mb-3.5">
-        <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
-          向量语义召回、语音交互与自定义工具
-        </h2>
-        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          均按需启用，未填写 Embedding 模型或关闭语音时零额外开销
-        </p>
-      </div>
-
-      <div class="space-y-4">
-        <!-- Lightweight Embedding Vector Recall -->
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <span class="mb-1 block text-xs text-[var(--text-muted)]">Embedding 向量供应商</span>
-            <CustomSelect
-              options={memProviderOptions}
-              value={form.embedding_provider_id ? String(form.embedding_provider_id) : ''}
-              onchange={(v) => {
-                form.embedding_provider_id = v ? Number(v) : null;
-              }}
-            />
-          </div>
-          <div>
-            <label for="cfg-emb-model" class="mb-1 block text-xs text-[var(--text-muted)]">
-              Embedding 模型（留空关闭向量 RRF）
-            </label>
-            <input
-              id="cfg-emb-model"
-              type="text"
-              bind:value={form.embedding_model}
-              placeholder="如 text-embedding-3-small / text-embedding-004"
-              class="ui-input w-full px-2.5 py-2 font-mono text-xs"
-            />
-          </div>
-        </div>
-
-        <!-- Voice STT / TTS -->
-        <div class="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3.5 sm:grid-cols-2">
-          <div class="ui-well space-y-2 p-3">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-medium text-[var(--text-primary)]">语音听写 (STT)</span>
-              <Switch bind:checked={form.voice_stt_enabled} label="启用 QQ 语音听写" />
-            </div>
-            <input
-              type="text"
-              bind:value={form.stt_model}
-              aria-label="STT 转写模型"
-              placeholder="gpt-4o-mini-transcribe / whisper-1"
-              class="ui-input w-full bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs"
-            />
-          </div>
-          <div class="ui-well space-y-2 p-3">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-medium text-[var(--text-primary)]">按需语音回复 (TTS)</span>
-              <Switch bind:checked={form.voice_tts_enabled} label="启用按需 TTS 语音回复" />
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                bind:value={form.tts_model}
-                aria-label="TTS 语音模型"
-                placeholder="gpt-4o-mini-tts"
-                class="ui-input w-full bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-xs"
-              />
-              <input
-                type="text"
-                bind:value={form.tts_voice}
-                aria-label="TTS 音色"
-                placeholder="alloy"
-                class="ui-input w-full bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-xs"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div class="flex items-center justify-end gap-2 pt-1">
-          {#if formDirty}
-            <span class="text-[11px] text-[var(--tone-amber-text)]">上方向量/语音配置有未保存更改</span>
-          {/if}
-          <button
-            type="button"
-            disabled={saving}
-            onclick={handleSaveSettings}
-            class="ui-btn-primary px-3.5 py-1.5 text-xs"
-          >
-            {saving ? '保存中…' : '保存聊天配置'}
-          </button>
-        </div>
-
-        <!-- Custom Webhook Tools -->
-        <div class="space-y-2.5 border-t border-[var(--border-subtle)] pt-3.5">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-[var(--text-secondary)]">
-              自定义 HTTP Webhook 工具 ({customTools.length})
-            </span>
-            <span class="text-[11px] text-[var(--text-faint)]">供模型原生 Tool Calling 按需调用（带 SSRF 防护）</span>
-          </div>
-          {#if customTools.length > 0}
-            <div class="space-y-1.5">
-              {#each customTools as t (t.id)}
-                <div class="ui-well flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-1.5">
-                      <span class="font-mono font-semibold text-[var(--accent-text)]">{t.name}</span>
-                      <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[10px]">{t.method}</span>
-                      <span class="truncate text-[var(--text-secondary)]">{t.description}</span>
-                    </div>
-                    <div class="mt-0.5 truncate font-mono text-[10px] text-[var(--text-faint)]">{t.url}</div>
-                  </div>
-                  <button
-                    type="button"
-                    onclick={() => handleDeleteCustomTool(t)}
-                    class="ui-btn-danger shrink-0 px-2 py-0.5 text-[11px]"
-                  >
-                    删除
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-          <form onsubmit={handleAddCustomTool} class="grid grid-cols-1 gap-2 sm:grid-cols-12">
-            <input
-              type="text"
-              bind:value={toolName}
-              placeholder="工具名 (如 check_vps)"
-              class="ui-input px-2.5 py-1.5 font-mono text-xs sm:col-span-3"
-            />
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div class="sm:col-span-2">
-              <CustomSelect
-                size="sm"
-                options={[
-                  { value: 'GET', label: 'GET' },
-                  { value: 'POST', label: 'POST' },
-                ]}
-                value={toolMethod}
-                onchange={(v) => (toolMethod = v as 'GET' | 'POST')}
+              <label for="cfg-img-model" class="mb-1 block text-xs text-[var(--text-muted)]">
+                生图 / 改图模型
+              </label>
+              <input
+                id="cfg-img-model"
+                type="text"
+                bind:value={form.image_model}
+                disabled={!form.image_gen_enabled}
+                class="ui-input w-full px-2.5 py-1.5 font-mono text-xs"
               />
             </div>
+            <div>
+              <label for="cfg-ilim" class="mb-1 block text-xs text-[var(--text-muted)]">
+                单人日生图上限
+              </label>
+              <input
+                id="cfg-ilim"
+                type="number"
+                min="0"
+                max="200"
+                bind:value={form.daily_image_limit}
+                disabled={!form.image_gen_enabled}
+                class="ui-input w-full px-2.5 py-1.5 text-sm"
+              />
+            </div>
+            <div>
+              <label for="cfg-ulim" class="mb-1 block text-xs text-[var(--text-muted)]">
+                单人日限 (轮, 0=不限)
+              </label>
+              <input
+                id="cfg-ulim"
+                type="number"
+                min="0"
+                max="2000"
+                bind:value={form.daily_user_limit}
+                class="ui-input w-full px-2.5 py-1.5 text-sm"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3 border-t border-[var(--border-subtle)] pt-3">
+          <div>
+            <label for="cfg-tlim" class="mb-1 block text-xs text-[var(--text-muted)]">
+              全服日 Token 熔断 (0=不限)
+            </label>
             <input
-              type="text"
-              bind:value={toolUrl}
-              placeholder="https://api.example.com/status"
-              class="ui-input px-2.5 py-1.5 font-mono text-xs sm:col-span-7"
+              id="cfg-tlim"
+              type="number"
+              min="0"
+              step="10000"
+              bind:value={form.daily_token_limit}
+              class="ui-input w-full px-2.5 py-1.5 text-sm"
             />
+          </div>
+          <div title="按优先级（重置 > 提醒 > 天气 > 惦记）控制每个会话每日主动推送条数，0=不限">
+            <label for="cfg-plim" class="mb-1 block text-xs text-[var(--text-muted)]">
+              主动推送日配额 (条/会话)
+            </label>
             <input
-              type="text"
-              bind:value={toolDesc}
-              placeholder="工具用途说明（模型据此判断何时调用）"
-              class="ui-input px-2.5 py-1.5 text-xs sm:col-span-9"
+              id="cfg-plim"
+              type="number"
+              min="0"
+              max="50"
+              bind:value={form.proactive_daily_limit}
+              class="ui-input w-full px-2.5 py-1.5 text-sm"
             />
-            <button
-              type="submit"
-              disabled={toolSaving || !toolName.trim() || !toolDesc.trim() || !toolUrl.trim()}
-              class="ui-btn-accent-soft px-3 py-1.5 text-xs sm:col-span-3"
-            >
-              {toolSaving ? '添加中…' : '+ 添加工具'}
-            </button>
-          </form>
+          </div>
         </div>
       </div>
     </section>
+
+    <!-- Collapsible Advanced Capabilities: Embeddings, Voice (STT/TTS) & Custom Webhook Tools -->
+    <section class="ui-panel overflow-hidden">
+      <button
+        type="button"
+        aria-expanded={showAdvancedPanel}
+        onclick={() => (showAdvancedPanel = !showAdvancedPanel)}
+        class="flex w-full cursor-pointer items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-[var(--bg-hover)]"
+      >
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+              进阶能力（语义向量、语音与自定义工具）
+            </h2>
+            {#if form.tool_calling_enabled}
+              <span class="ui-badge ui-badge-emerald rounded-full px-2 py-0.5 text-[11px]">工具已开</span>
+            {/if}
+            {#if form.voice_stt_enabled || form.voice_tts_enabled}
+              <span class="ui-badge ui-badge-sky rounded-full px-2 py-0.5 text-[11px]">语音已开</span>
+            {/if}
+            {#if customTools.length > 0}
+              <span class="ui-badge ui-badge-neutral rounded-full px-2 py-0.5 text-[11px]">
+                {customTools.length} 个 Webhook
+              </span>
+            {/if}
+          </div>
+          <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+            按需展开配置；未启用时不产生额外模型调用
+          </p>
+        </div>
+        <svg
+          class="h-4 w-4 shrink-0 text-[var(--text-muted)] transition-transform duration-150 {showAdvancedPanel
+            ? 'rotate-180'
+            : ''}"
+          viewBox="0 0 20 20"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path
+            fill-rule="evenodd"
+            d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+            clip-rule="evenodd"
+          />
+        </svg>
+      </button>
+
+      {#if showAdvancedPanel}
+        <div class="space-y-4 border-t border-[var(--border-subtle)] px-5 py-4">
+          <!-- Lightweight Embedding Vector Recall -->
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <span class="mb-1 block text-xs text-[var(--text-muted)]">语义向量供应商</span>
+              <CustomSelect
+                ariaLabel="语义向量供应商"
+                options={memProviderOptions}
+                value={form.embedding_provider_id ? String(form.embedding_provider_id) : ''}
+                onchange={(v) => {
+                  form.embedding_provider_id = v ? Number(v) : null;
+                }}
+              />
+            </div>
+            <div>
+              <label for="cfg-emb-model" class="mb-1 block text-xs text-[var(--text-muted)]">
+                语义向量模型（留空则关闭）
+              </label>
+              <input
+                id="cfg-emb-model"
+                type="text"
+                bind:value={form.embedding_model}
+                placeholder="如 text-embedding-3-small / text-embedding-004"
+                class="ui-input w-full px-2.5 py-2 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <!-- Voice STT / TTS -->
+          <div class="grid grid-cols-1 gap-3 border-t border-[var(--border-subtle)] pt-3.5 sm:grid-cols-2">
+            <div class="ui-well space-y-2 p-3">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-medium text-[var(--text-primary)]">语音转文字 (STT)</span>
+                <Switch bind:checked={form.voice_stt_enabled} label="启用 QQ 语音听写" />
+              </div>
+              <input
+                type="text"
+                bind:value={form.stt_model}
+                disabled={!form.voice_stt_enabled}
+                aria-label="STT 转写模型"
+                placeholder="gpt-4o-mini-transcribe / whisper-1"
+                class="ui-input w-full bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs"
+              />
+            </div>
+            <div class="ui-well space-y-2 p-3">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-medium text-[var(--text-primary)]">按需语音回复 (TTS)</span>
+                <Switch bind:checked={form.voice_tts_enabled} label="启用按需 TTS 语音回复" />
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  bind:value={form.tts_model}
+                  disabled={!form.voice_tts_enabled}
+                  aria-label="TTS 语音模型"
+                  placeholder="gpt-4o-mini-tts"
+                  class="ui-input w-full bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-xs"
+                />
+                <input
+                  type="text"
+                  bind:value={form.tts_voice}
+                  disabled={!form.voice_tts_enabled}
+                  aria-label="TTS 音色"
+                  placeholder="alloy"
+                  class="ui-input w-full bg-[var(--bg-surface)] px-2 py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+          </div>
+
+          <!-- Co-located Tool Calling Toggle + Custom Webhook Tools -->
+          <div class="space-y-2.5 border-t border-[var(--border-subtle)] pt-3.5">
+            <div class="ui-list text-xs">
+              <div class="ui-list-row">
+                <span class="font-medium text-[var(--text-primary)]">原生工具调用（天气 / 提醒 / 搜索 / 收藏）</span>
+                <Switch bind:checked={form.tool_calling_enabled} label="原生工具调用" />
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-1">
+              <span class="text-xs font-medium text-[var(--text-secondary)]">
+                自定义 HTTP Webhook 工具 ({customTools.length})
+              </span>
+              <span class="text-[11px] text-[var(--text-faint)]">供模型按需调用，内置内网安全防护</span>
+            </div>
+            {#if customTools.length > 0}
+              <div class="ui-list text-xs">
+                {#each customTools as t (t.id)}
+                  <div class="ui-list-row">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-1.5">
+                        <span class="font-mono font-semibold text-[var(--accent-text)]">{t.name}</span>
+                        <span class="ui-badge ui-badge-sky px-1.5 py-0.5 text-[11px]">{t.method}</span>
+                        <span class="truncate text-[var(--text-secondary)]">{t.description}</span>
+                      </div>
+                      <div class="mt-0.5 truncate font-mono text-[11px] text-[var(--text-faint)]">{t.url}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onclick={() => handleDeleteCustomTool(t)}
+                      class="ui-btn-danger shrink-0 px-2 py-1 text-[11px]"
+                    >
+                      删除
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            <form onsubmit={handleAddCustomTool} class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+              <input
+                type="text"
+                bind:value={toolName}
+                aria-label="自定义工具名称"
+                placeholder="工具名 (如 check_vps)"
+                class="ui-input px-2.5 py-1.5 font-mono text-xs sm:col-span-3"
+              />
+              <div class="sm:col-span-2">
+                <CustomSelect
+                  size="sm"
+                  ariaLabel="HTTP 请求方法"
+                  options={[
+                    { value: 'GET', label: 'GET' },
+                    { value: 'POST', label: 'POST' },
+                  ]}
+                  value={toolMethod}
+                  onchange={(v) => (toolMethod = v as 'GET' | 'POST')}
+                />
+              </div>
+              <input
+                type="text"
+                bind:value={toolUrl}
+                aria-label="Webhook 接口地址"
+                placeholder="https://api.example.com/status"
+                class="ui-input px-2.5 py-1.5 font-mono text-xs sm:col-span-7"
+              />
+              <input
+                type="text"
+                bind:value={toolDesc}
+                aria-label="工具用途说明"
+                placeholder="工具用途说明（模型据此判断何时调用）"
+                class="ui-input px-2.5 py-1.5 text-xs sm:col-span-9"
+              />
+              <button
+                type="submit"
+                disabled={toolSaving || !toolName.trim() || !toolDesc.trim() || !toolUrl.trim()}
+                class="ui-btn-accent-soft px-3 py-1.5 text-xs sm:col-span-3"
+              >
+                <svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                  <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
+                </svg>
+                <span>{toolSaving ? '添加中…' : '添加工具'}</span>
+              </button>
+            </form>
+          </div>
+        </div>
+      {/if}
+    </section>
+
+    <!-- Single Unified Sticky Save Bar -->
+    <div
+      class="sticky bottom-3 z-20 flex items-center justify-between gap-3 rounded-2xl px-4 py-2.5 transition-all duration-150 {formDirty
+        ? 'bg-[var(--bg-elevated)]'
+        : 'ui-panel'}"
+      style={formDirty ? 'box-shadow: var(--shadow-float);' : ''}
+    >
+      <div class="flex items-center gap-2 text-xs">
+        {#if formDirty}
+          <span class="h-2 w-2 rounded-full bg-[var(--tone-amber-text)]"></span>
+          <span class="font-medium text-[var(--text-primary)]">有未保存的设置更改</span>
+        {:else}
+          <span class="text-[var(--text-muted)]">所有聊天配置均已同步</span>
+        {/if}
+      </div>
+      <div class="flex items-center gap-2">
+        {#if formDirty}
+          <button
+            type="button"
+            disabled={saving}
+            onclick={handleDiscardSettings}
+            class="ui-btn-ghost px-3 py-1.5 text-xs"
+          >
+            放弃更改
+          </button>
+        {/if}
+        <button
+          type="button"
+          disabled={saving || !formDirty}
+          onclick={handleSaveSettings}
+          class="{formDirty ? 'ui-btn-primary' : 'ui-btn-secondary'} px-4 py-1.5 text-xs"
+        >
+          {saving ? '保存中…' : formDirty ? '保存设置' : '已同步'}
+        </button>
+      </div>
+    </div>
   </div>
 
-  <!-- Right: Live Playground -->
-  <section class="ui-panel flex h-[680px] flex-col overflow-hidden lg:col-span-5">
+  <!-- Right: Sticky Live Playground -->
+  <section class="ui-panel flex h-[640px] flex-col overflow-hidden lg:sticky lg:top-16 lg:col-span-5 lg:h-[calc(100vh-5.5rem)] lg:min-h-[540px]">
     <div class="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-4 py-3">
       <div>
         <h2 class="text-sm font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
           实时对话演练场
         </h2>
         <p class="text-[11px] text-[var(--text-muted)]">
-          独立会话 web:playground，支持发图、多气泡与表情包测试
+          独立演练会话，支持发图、多气泡与表情包测试
         </p>
       </div>
       <div class="flex items-center gap-1.5">
@@ -1058,7 +1173,7 @@
             <div
               class="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-[13.5px] leading-relaxed {m.role === 'user'
                 ? 'rounded-br-md'
-                : 'rounded-bl-md border border-[var(--border-subtle)]'}"
+                : 'rounded-bl-md'}"
               style={m.role === 'user'
                 ? 'background-color: var(--accent); color: var(--accent-fg);'
                 : 'background-color: var(--bg-bubble-bot); color: var(--text-primary);'}
@@ -1084,7 +1199,7 @@
               {/if}
             </div>
             {#if m.model}
-              <span class="mt-1 px-1 text-[10px] text-[var(--text-faint)]">
+              <span class="mt-1 px-1 text-[11px] text-[var(--text-faint)]">
                 {m.provider_name} / {m.model}
               </span>
             {/if}
@@ -1111,7 +1226,7 @@
                 type="button"
                 aria-label="移除图片"
                 onclick={() => (pgImages = pgImages.filter((_, j) => j !== i))}
-                class="absolute -right-1.5 -top-1.5 flex h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full bg-rose-600 text-white shadow"
+                class="absolute -right-1.5 -top-1.5 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full bg-[var(--danger-solid)] text-white"
               >
                 <svg class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                   <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
@@ -1123,7 +1238,7 @@
       {/if}
       <div class="flex items-center gap-2">
         <label
-          class="ui-btn-secondary px-2.5 py-2 text-xs"
+          class="ui-btn-secondary px-2.5 py-2 text-xs focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--focus-ring)]"
           title="添加图片（最多 4 张）"
         >
           <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1132,11 +1247,12 @@
             <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
           </svg>
           <span>图片</span>
-          <input type="file" accept="image/*" multiple class="hidden" onchange={onPickImages} />
+          <input type="file" accept="image/*" multiple class="sr-only" onchange={onPickImages} />
         </label>
         <input
           type="text"
           bind:value={pgInput}
+          aria-label="演练场输入消息"
           placeholder="和坤坤聊两句…"
           class="ui-input flex-1 px-3 py-2 text-sm"
         />

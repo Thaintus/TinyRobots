@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#080d18" />
+    <meta name="theme-color" content="#0b0b0d" />
     <script>
       (function () {
         try {
@@ -17,7 +17,7 @@
           document.documentElement.dataset.theme = theme;
           document.documentElement.style.colorScheme = theme;
           var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute('content', theme === 'light' ? '#f4f6f9' : '#080d18');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#f5f5f7' : '#0b0b0d');
         } catch (_) {}
       })();
     </script>

@@ -27,7 +27,7 @@ function applyThemeToDom(mode: ThemeMode) {
   document.documentElement.style.colorScheme = mode;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute('content', mode === 'light' ? '#f4f6f9' : '#080d18');
+    meta.setAttribute('content', mode === 'light' ? '#f5f5f7' : '#0b0b0d');
   }
 }
 
