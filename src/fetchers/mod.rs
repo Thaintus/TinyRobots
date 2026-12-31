@@ -110,6 +110,65 @@ pub struct RawFetched {
     pub last_modified: Option<String>,
 }
 
+pub fn summarize_http_error_body(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Extract concise human-readable reason from RFC 9457 / JSON API error payloads
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            let pick = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            let title = pick("title");
+            let detail = pick("detail")
+                .or_else(|| pick("message"))
+                .or_else(|| pick("msg"));
+            let nested_err = obj
+                .get("error")
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("message").and_then(Value::as_str))
+                        .or_else(|| v.get("title").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let combined = match (title, detail) {
+                (Some(t), Some(d)) if !d.eq_ignore_ascii_case(t) => format!("{t} — {d}"),
+                (Some(t), _) => t.to_string(),
+                (None, Some(d)) => d.to_string(),
+                (None, None) => nested_err.or_else(|| pick("reason")).unwrap_or("").to_string(),
+            };
+            if !combined.is_empty() {
+                return truncate_chars(&crate::models::collapse_whitespace(&combined), 180);
+            }
+        }
+    }
+    // Extract <title> from HTML gateway/CDN error pages instead of dumping raw markup
+    if trimmed.starts_with('<') {
+        let low = trimmed.to_ascii_lowercase();
+        if let Some(s) = low.find("<title") {
+            if let Some(gt) = trimmed[s..].find('>') {
+                let start = s + gt + 1;
+                if let Some(end_rel) = low[start..].find("</title>") {
+                    let decoded = html_escape::decode_html_entities(&trimmed[start..start + end_rel]);
+                    let title = crate::models::collapse_whitespace(&decoded);
+                    if !title.is_empty() {
+                        return truncate_chars(&title, 180);
+                    }
+                }
+            }
+        }
+    }
+    truncate_chars(&crate::models::collapse_whitespace(trimmed), 180)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn http_get_capped(
     client: &Client,
@@ -279,20 +338,21 @@ async fn http_get_capped(
             let mut snippet_bytes = Vec::new();
             let mut st = resp.bytes_stream();
             while let Some(Ok(chunk)) = st.next().await {
-                let take = 1024usize.saturating_sub(snippet_bytes.len());
+                let take = 2048usize.saturating_sub(snippet_bytes.len());
                 snippet_bytes.extend_from_slice(&chunk[..take.min(chunk.len())]);
-                if snippet_bytes.len() >= 1024 {
+                if snippet_bytes.len() >= 2048 {
                     break;
                 }
             }
-            let body_str = String::from_utf8_lossy(&snippet_bytes[..snippet_bytes.len().min(512)]);
-            let snippet = truncate_chars(body_str.trim(), 200);
+            let snippet = summarize_http_error_body(&snippet_bytes);
             let msg = if snippet.is_empty() {
                 format!("HTTP {status}")
             } else {
                 format!("HTTP {status}: {snippet}")
             };
-            if attempt == 0 && matches!(status, 429 | 500 | 502 | 503 | 504) {
+            if attempt == 0
+                && matches!(status, 429 | 500 | 502 | 503 | 504 | 520..=524 | 530)
+            {
                 last_err = msg;
                 continue;
             }

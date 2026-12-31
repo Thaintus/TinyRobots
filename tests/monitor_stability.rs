@@ -1488,3 +1488,95 @@ async fn test_resetbeacon_retroactive_fulfilled_same_source_tweet_and_age_suppre
     assert_eq!(s2.new_events, 0, "no retroactive/duplicate alerts allowed");
     assert_eq!(s2.suppressed, 2, "same-source dup_tweet + 30h too_old must both be suppressed");
 }
+
+#[tokio::test]
+async fn test_http_530_retry_problem_json_and_html_error_summary() {
+    use tinyrobots::fetchers::summarize_http_error_body;
+
+    // 1. RFC 9457 Cloudflare Tunnel 530 JSON extracts clean title + detail instead of long URL prefix
+    let cf_json = br#"{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1033/","title":"Error 1033: Cloudflare Tunnel error","status":530,"detail":"The host is unreachable."}"#;
+    let sum_cf = summarize_http_error_body(cf_json);
+    assert_eq!(
+        sum_cf,
+        "Error 1033: Cloudflare Tunnel error — The host is unreachable."
+    );
+    assert!(!sum_cf.contains("developers.cloudflare.com"));
+
+    // 2. HTML CDN error page extracts decoded <title> cleanly
+    let html_err = b"<!DOCTYPE html><html><head><TITLE>502 Bad Gateway &amp; Origin Down</TITLE></head><body>oops</body></html>";
+    assert_eq!(
+        summarize_http_error_body(html_err),
+        "502 Bad Gateway & Origin Down"
+    );
+
+    // 3. Single transient HTTP 530 recovers transparently on the automatic 2nd attempt,
+    //    while persistent HTTP 530 surfaces clean readable reason instead of raw JSON.
+    let flaky_hits = Arc::new(Mutex::new(0usize));
+    let fh_c = flaky_hits.clone();
+    let app = Router::new()
+        .route(
+            "/flaky_530",
+            get(move || {
+                let fh = fh_c.clone();
+                async move {
+                    let mut n = fh.lock().unwrap();
+                    *n += 1;
+                    if *n == 1 {
+                        (
+                            StatusCode::from_u16(530).unwrap(),
+                            cf_json.as_slice(),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({
+                            "items": [{
+                                "id": "2138000000000000530",
+                                "phase": "action_claimed",
+                                "eventKind": "completed",
+                                "status": "completed",
+                                "operativeSentence": "Codex reset done.",
+                                "announcedAt": Utc::now().to_rfc3339()
+                            }]
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/hard_530",
+            get(move || async move {
+                (StatusCode::from_u16(530).unwrap(), cf_json.as_slice()).into_response()
+            }),
+        );
+    let base = spawn_mock_server(app).await;
+    let hc = Client::builder().no_proxy().build().unwrap();
+
+    let src_flaky = SourceConfig {
+        name: "rb_530_flaky".into(),
+        label: "RB 530".into(),
+        source_type: "resetbeacon".into(),
+        tier: Tier::Official,
+        enabled: true,
+        interval_seconds: 60,
+        url: format!("{base}/flaky_530"),
+        options: Map::new(),
+    };
+    let ok_res = fetch_source(&hc, &src_flaky, None, false, 10.0).await;
+    assert!(
+        ok_res.error.is_none(),
+        "transient HTTP 530 should recover on retry, got: {:?}",
+        ok_res.error
+    );
+    assert_eq!(ok_res.events.len(), 1);
+    assert_eq!(*flaky_hits.lock().unwrap(), 2);
+
+    let mut src_hard = src_flaky;
+    src_hard.url = format!("{base}/hard_530");
+    let err_res = fetch_source(&hc, &src_hard, None, false, 10.0).await;
+    let err_msg = err_res.error.expect("persistent 530 must report error");
+    assert_eq!(
+        err_msg,
+        "HTTP 530: Error 1033: Cloudflare Tunnel error — The host is unreachable."
+    );
+}

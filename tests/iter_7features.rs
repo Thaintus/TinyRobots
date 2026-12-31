@@ -1197,7 +1197,7 @@ async fn test_item7_failover_chain_hot_backup_custom_sources_and_failure_alerts(
     assert!(restored.get_provider(p_backup.id).unwrap().is_some());
     assert!(store.resolve_backup_path("../tinyrobots.db").is_err());
 
-    // 4. Consecutive failure owner alert on official source (fires on 3rd failure, silent on 4th due to 12h cooldown)
+    // 4. Consecutive failure owner alert on official source (silent for first 4, fires on 5th, silent on 6th due to 12h cooldown)
     let qq = Arc::new(QQBotClient::with_client(
         cfg.qq.clone(),
         cfg.app.timezone.clone(),
@@ -1216,9 +1216,21 @@ async fn test_item7_failover_chain_hot_backup_custom_sources_and_failure_alerts(
     for _ in 0..4 {
         let _ = svc.poll_once(true, false, false, None).await;
     }
+    assert_eq!(
+        qq_alerts.lock().unwrap().len(),
+        0,
+        "Transient failures below streak=5 must not spam owner alerts"
+    );
+    for _ in 0..2 {
+        let _ = svc.poll_once(true, false, false, None).await;
+    }
     {
         let alerts = qq_alerts.lock().unwrap();
-        assert_eq!(alerts.len(), 1, "Must alert exactly once at streak=3 and respect 12h cooldown");
+        assert_eq!(
+            alerts.len(),
+            1,
+            "Must alert exactly once at streak=5 and respect 12h cooldown"
+        );
         assert!(alerts[0].contains("监控源故障告警"));
         assert!(alerts[0].contains("权威测试源"));
     }

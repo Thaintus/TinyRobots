@@ -1339,7 +1339,7 @@ impl MonitorService {
         let is_schema_err = err.starts_with("Schema anomaly");
         let opt_notify = crate::fetchers::opt_bool(src, "notify_on_error", false);
         let should_watch = src.tier == Tier::Official || opt_notify;
-        if !should_watch || (consecutive_errors < 3 && !is_schema_err) {
+        if !should_watch || (consecutive_errors < 5 && !is_schema_err) {
             return;
         }
         if self.is_in_quiet_hours(Some(now)) {
@@ -1363,7 +1363,7 @@ impl MonitorService {
         if targets.is_empty() {
             return;
         }
-        let safe_err = strip_all_domains_for_qq(&crate::models::truncate_chars(err, 140));
+        let safe_err = crate::models::truncate_chars(&strip_all_domains_for_qq(err), 140);
         let msg = format!(
             "【监控源故障告警】{}（{}）已连续失败 {} 次\n原因：{}\n建议到 Web 控制台监控概览检查或单源测试。",
             src.label, src.name, consecutive_errors, safe_err
